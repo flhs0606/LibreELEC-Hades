@@ -1,0 +1,67 @@
+From e8ee9e3cbd499b2a2858785373547a630f9bc55c Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 1 Dec 2026 13:48:34 +0800
+Subject: [PATCH] FileItem: read the art of a library item loaded by its tag
+
+LoadDetails() copies the video info tag into the item but leaves the art
+empty when the library was asked only for the tag, so a file reopened from
+its record lost its cover art in the lists. Where the item has no art and
+the tag names a record in the database, read that record's art and append
+it to the item.
+
+A bluray:// path, a udf:// one, or an .mpls/.bdmv playlist is an unpacked
+stream rather than a disc image; a path marked as one by the HTTP probe is
+believed. IsDiscImage() says no to those, so the player does not try to open
+a virtual Blu-ray path as an ISO.
+---
+ xbmc/FileItem.cpp | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index fa8e8f3..077d459 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -961,6 +961,14 @@ bool CFileItem::IsNFO() const
+ 
+ bool CFileItem::IsDiscImage() const
+ {
++  // A bluray:// virtual path or playlist represents an unpacked stream, not a raw disc image
++  if (URIUtils::IsBlurayPath(GetDynPath()) || GetDynURL().IsProtocol("udf") ||
++      IsType(".mpls") || IsType(".bdmv"))
++    return false;
++
++  if (HasProperty("httpurl.disc_image"))
++    return GetProperty("httpurl.disc_image").asBoolean(false);
++
+   return GetDynURL().IsDiscImage();
+ }
+ 
+@@ -2227,6 +2235,12 @@ bool CFileItem::LoadDetails()
+     {
+       const CFileItem loadedItem{*tag};
+       UpdateInfo(loadedItem);
++      if (GetArt().empty() && tag->m_iDbId >= 0 && !tag->m_type.empty())
++      {
++        KODI::ART::Artwork artwork;
++        if (db.GetArtForItem(tag->m_iDbId, tag->m_type, artwork))
++          AppendArt(artwork);
++      }
+ 
+       // The record names the file a videodb:// path plays, and nothing later resolves it
+       if (!HasDynPath())
+@@ -2265,6 +2279,12 @@ bool CFileItem::LoadDetails()
+     {
+       const CFileItem loadedItem{*tag};
+       UpdateInfo(loadedItem);
++      if (GetArt().empty() && tag->m_iDbId >= 0 && !tag->m_type.empty())
++      {
++        KODI::ART::Artwork artwork;
++        if (db.GetArtForItem(tag->m_iDbId, tag->m_type, artwork))
++          AppendArt(artwork);
++      }
+       return true;
+     }
+ 
+-- 
+2.43.0
+

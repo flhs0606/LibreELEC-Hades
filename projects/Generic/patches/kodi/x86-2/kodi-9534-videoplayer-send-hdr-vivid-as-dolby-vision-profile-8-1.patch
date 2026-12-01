@@ -1,0 +1,1661 @@
+From 77a7667028dffd70b00f5d2a2d88392d460faf46 Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 1 Dec 2026 13:33:02 +0800
+Subject: [PATCH] VideoPlayer: send HDR Vivid as Dolby Vision Profile 8.1, as
+ an option
+
+HDR Vivid carries its own MaxRGB metadata but no Dolby Vision RPU. For a
+display that takes Dolby Vision, a player otherwise sends the picture as
+ordinary HDR10, so the display manages it as HDR and the HDR Vivid metadata
+of the film is lost.
+
+A new setting under System > Display > Other videos as Dolby Vision,
+"HDR Vivid as Dolby Vision" (videoscreen.hadesdvfromhdrvivid), makes the
+demuxer and the bridge build a Dolby Vision Profile 8.1 record for such a
+stream: the P8.1 base layer is the picture Kodi already decodes, and the
+RPU carries the minimum, average and maximum brightness of each scene,
+made from the MaxRGB metadata of that scene. HDR10+ wins where a stream
+carries both. The choice for the video can still override the setting, and
+a display without native Dolby Vision is not affected.
+
+The parser of HEVC SEI messages is extended to read the HDR Vivid record,
+CDVDStreamInfo keeps the flag through its copies, and the demuxer probes
+the packets as it already does for HDR10+. ChoiceSource gains HDR_VIVID
+beside HLG, so the player information and the output list name what the
+video is and offer "Dolby Vision made from its HDR Vivid metadata"
+(core #64020, Estuary #56020) alongside the existing choices. The
+dvbridge encoder gains dvbridge_hdrvivid.c to write the RPU.
+
+The setting has its label and help at #64021 and #64022, in the block this
+fork keeps for its own strings; the player information dialogs gained a
+row of the Dolby Vision origin for HDR Vivid.
+---
+ .../resources/strings.po                      |  18 ++
+ .../resource.language.en_gb/strings.po        |  12 +
+ .../resource.language.zh_cn/strings.po        |   8 +
+ .../xml/DialogPlayerProcessInfo.xml           |  10 +
+ system/hades/DialogHadesPlayerInfo.xml        |  43 +++
+ system/settings/settings.xml                  |  17 ++
+ tools/dvbridge/CMakeLists.txt                 |   2 +-
+ tools/dvbridge/dvbridge_hdrvivid.c            | 259 ++++++++++++++++++
+ tools/dvbridge/dvbridge_hdrvivid.h            |  66 +++++
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  66 ++++-
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |  10 +
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |  29 +-
+ .../VideoPlayer/DVDDemuxers/CMakeLists.txt    |   4 +-
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h |   6 +
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 127 ++++++++-
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |   9 +
+ .../VideoPlayer/DVDDemuxers/DVHdrVivid.cpp    | 119 ++++++++
+ .../VideoPlayer/DVDDemuxers/DVHdrVivid.h      |  50 ++++
+ xbmc/cores/VideoPlayer/DVDStreamInfo.cpp      |  12 +-
+ xbmc/cores/VideoPlayer/DVDStreamInfo.h        |   4 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |   2 +-
+ xbmc/guilib/guiinfo/CoreELECLabels.h          |  17 +-
+ xbmc/settings/Settings.h                      |   3 +
+ xbmc/utils/HevcSei.cpp                        |  32 +++
+ xbmc/utils/HevcSei.h                          |   4 +
+ xbmc/video/dialogs/GUIDialogVideoSettings.cpp |  16 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  43 ++-
+ 27 files changed, 954 insertions(+), 34 deletions(-)
+ create mode 100644 tools/dvbridge/dvbridge_hdrvivid.c
+ create mode 100644 tools/dvbridge/dvbridge_hdrvivid.h
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/DVHdrVivid.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/DVHdrVivid.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index fb1c277..8301e6b 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29146,3 +29146,21 @@ msgstr ""
+ msgctxt "#64017"
+ msgid "Which track identification selects when a video has more than one Chinese PGS track: simplified or traditional, with or without the English line."
+ msgstr ""
++
++#. Hades: value of #59820 for an HDR Vivid video: native Dolby Vision made from its HDR Vivid metadata; translated in Estuary (#56020)
++#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++msgctxt "#64020"
++msgid "Dolby Vision made from its HDR Vivid metadata"
++msgstr ""
++
++#. Hades: label of setting "videoscreen.hadesdvfromhdrvivid" (group "Other videos as Dolby Vision")
++#: system/settings/settings.xml
++msgctxt "#64021"
++msgid "HDR Vivid as Dolby Vision"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadesdvfromhdrvivid"
++#: system/settings/settings.xml
++msgctxt "#64022"
++msgid "For a display that takes Dolby Vision. An HDR Vivid video is sent as Dolby Vision, with metadata made from its own HDR Vivid MaxRGB metadata, scene by scene: the minimum, average, and maximum brightness of each scene. The picture is the same HDR10 picture. Tone curves are left to Dolby Vision display management. Dolby Vision and HDR10+ videos are not affected. Applies from the next video."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index e603b7d..d875da7 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -6919,3 +6919,15 @@ msgstr ""
+ msgctxt "#54970"
+ msgid "Its own HDR10+ is more faithful here: choose \"Where the display has no HDR10+\" in \"Play HDR10+ videos as Dolby Vision\"."
+ msgstr ""
++
++#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++#. Value of the output of the HDR Vivid video that plays: native Dolby Vision made from its HDR Vivid metadata (core #39817)
++msgctxt "#56020"
++msgid "Dolby Vision made from its HDR Vivid metadata"
++msgstr ""
++
++#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++#. Native Dolby Vision RPU made from the HDR Vivid metadata of the video
++msgctxt "#56021"
++msgid "made from the HDR Vivid metadata"
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.zh_cn/strings.po b/addons/skin.estuary/language/resource.language.zh_cn/strings.po
+index 86578ba..6d0f621 100644
+--- a/addons/skin.estuary/language/resource.language.zh_cn/strings.po
++++ b/addons/skin.estuary/language/resource.language.zh_cn/strings.po
+@@ -843,6 +843,14 @@ msgstr "字幕语言"
+ #~ msgid "PVR info"
+ #~ msgstr "PVR 信息"
+ 
++msgctxt "#56020"
++msgid "Dolby Vision made from its HDR Vivid metadata"
++msgstr "由其 HDR Vivid 元数据生成的杜比视界"
++
++msgctxt "#56021"
++msgid "made from the HDR Vivid metadata"
++msgstr "由 HDR Vivid 元数据生成"
++
+ #~ msgctxt "#31138"
+ #~ msgid "Player process info"
+ #~ msgstr "播放器处理信息"
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index 13cd01b..34991de 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -2449,6 +2449,16 @@
+ 					</include>
+ 					<include content="HadesPanelRow">
+ 						<param name="name" value="RPU"/>
++					<include content="HadesPanelRow">
++						<param name="name" value="RPU"/>
++						<param name="value" value="$ADDON[skin.estuary 56021]"/>
++						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.origin),hdrvivid)"/>
++						<param name="font" value="font10"/>
++						<param name="namewidth" value="60"/>
++						<param name="valuewidth" value="470"/>
++						<param name="height" value="30"/>
++						<param name="width" value="530"/>
++					</include>
+ 						<param name="value" value="$ADDON[skin.estuary 52632]"/>
+ 						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.origin),measuredhlg)"/>
+ 						<param name="font" value="font10"/>
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index 8123f10..c7790b9 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -8384,6 +8384,49 @@
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+ 					</control>
++					<control type="group">
++						<width>530</width>
++						<height>30</height>
++						<visible>String.IsEqual(Window(Home).Property(hades.dv.origin),hdrvivid)</visible>
++						<control type="label">
++							<left>0</left>
++							<top>0</top>
++							<width>60</width>
++							<height>30</height>
++							<aligny>center</aligny>
++							<font>font10</font>
++							<textcolor>FF8C93A1</textcolor>
++							<label>RPU</label>
++							<align>left</align>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scroll estuary="false">true</scroll>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="label">
++							<left>60</left>
++							<top>0</top>
++							<width>470</width>
++							<height>30</height>
++							<align>right</align>
++							<aligny>center</aligny>
++							<font>font10</font>
++							<textcolor>FFEEF1F6</textcolor>
++							<label>$ADDON[skin.estuary 56021]</label>
++							<scroll estuary="false">true</scroll>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="image">
++							<left>0</left>
++							<bottom>0</bottom>
++							<width>530</width>
++							<height>1</height>
++							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
++							<aspectratio>stretch</aspectratio>
++						</control>
++					</control>
+ 					<control type="group">
+ 						<width>530</width>
+ 						<height>30</height>
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 4716845..20a2aa6 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4406,6 +4406,23 @@
+         <default>false</default>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: an HDR Vivid video is sent as Dolby Vision, with metadata made from its own
++           HDR Vivid MaxRGB metadata (DVBRIDGE::HdrVividAsDolbyVision()) -->
++      <setting id="videoscreen.hadesdvfromhdrvivid" type="boolean" label="64021" help="64022">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <dependencies>
++          <dependency type="visible" on="property" name="supportsdv"/>
++          <dependency type="enable" setting="videoscreen.hadesdvnative">true</dependency>
++        </dependencies>
++        <level>2</level>
++        <default>true</default>
++        <control type="toggle" />
++      </setting>
+       <!-- Hades: an HLG video is sent as Dolby Vision (converted to PQ, measured from the picture): by
+            itself only where this output cannot send HLG (automatic, the default), always (on), or never (off) -->
+       <setting id="videoscreen.hadeshlgasdv" type="integer" label="61150" help="61151">
+diff --git a/tools/dvbridge/CMakeLists.txt b/tools/dvbridge/CMakeLists.txt
+index 82bf9f4..8555f07 100644
+--- a/tools/dvbridge/CMakeLists.txt
++++ b/tools/dvbridge/CMakeLists.txt
+@@ -16,7 +16,7 @@ find_package(Threads REQUIRED)
+ add_library(dvbridge_core STATIC dvbridge_core.c dvbridge_placebo.c dvbridge_render.c
+                                 dvbridge_gl_frame.c dvbridge_gl_pack.c dvbridge_fel.c dvbridge_dmabuf.c
+                                 dvbridge_cache.c dvbridge_verify.c dvbridge_guimask.c
+-                                dvbridge_source.c dvbridge_probe.c dvbridge_hdr10plus.c
++                                dvbridge_source.c dvbridge_probe.c dvbridge_hdr10plus.c dvbridge_hdrvivid.c
+                                 dvbridge_measure.c dvbridge_measured.c
+                                 dvbridge_dvplus.c dvbridge_dvplus_gl.c dvbridge_graphics.c
+                                 dvbridge_upscale.c dvbridge_scene_map.c dvbridge_l5area.c
+diff --git a/tools/dvbridge/dvbridge_hdrvivid.c b/tools/dvbridge/dvbridge_hdrvivid.c
+new file mode 100644
+index 0000000..1016679
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_hdrvivid.c
+@@ -0,0 +1,259 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#include "dvbridge_hdrvivid.h"
++#include "dvbridge_hdr10plus.h"
++
++#include <string.h>
++#include <libavutil/mem.h>
++#include <libavutil/rational.h>
++
++/* Scale a rational luminance into the 12-bit PQ range Hades writes into level 1.
++ * num/den must be a value between zero and one; anything else is not metadata. */
++static bool normalize_q(AVRational q, unsigned* out)
++{
++    if (!out || q.den <= 0 || q.num < 0 || q.num > q.den)
++        return false;
++    const uint64_t scaled =
++        ((uint64_t)q.num * 4095 + (uint64_t)q.den / 2) / (uint64_t)q.den;
++    *out = (unsigned)scaled;
++    return true;
++}
++
++static bool same_q_scaled(AVRational a, AVRational b)
++{
++    unsigned left = 0, right = 0;
++    return normalize_q(a, &left) && normalize_q(b, &right) && left == right;
++}
++
++bool dvbridge_hdrvivid_level1(const AVDynamicHDRVivid* m, struct dvbridge_hdrvivid_l1* l1)
++{
++    if (!m || !l1 || m->num_windows < 1)
++        return false;
++    if (m->system_start_code < 1 || m->system_start_code > 7)
++        return false;
++
++    memset(l1, 0, sizeof(*l1));
++    const AVHDRVividColorTransformParams* w = &m->params[0];
++
++    unsigned min_raw = 0, avg_raw = 0, max_raw = 0;
++    if (!normalize_q(w->minimum_maxrgb, &min_raw) ||
++        !normalize_q(w->average_maxrgb, &avg_raw) ||
++        !normalize_q(w->maximum_maxrgb, &max_raw))
++        return false;
++
++    if (min_raw > avg_raw || avg_raw > max_raw || max_raw > 4095)
++        return false;
++
++    l1->min_raw = min_raw;
++    l1->avg_raw = avg_raw;
++    l1->max_raw = max_raw;
++
++    l1->min_pq = min_raw <= 12 ? min_raw : 12;
++    l1->max_pq = max_raw < 2081 ? 2081 : max_raw;
++    l1->avg_pq = avg_raw < 819 ? 819 : avg_raw;
++    if (l1->avg_pq > l1->max_pq - 1)
++        l1->avg_pq = l1->max_pq - 1;
++    if (l1->min_pq > l1->avg_pq)
++        l1->min_pq = l1->avg_pq;
++
++    return true;
++}
++
++bool dvbridge_hdrvivid_level1_from_t35(const uint8_t* t35, size_t size,
++                                       struct dvbridge_hdrvivid_l1* l1)
++{
++    if (!t35 || size < 12 || !l1)
++        return false;
++    if (t35[0] != 0x26 || t35[1] != 0x00 || t35[2] != 0x04 || t35[3] != 0x00 || t35[4] != 0x05)
++        return false;
++    const uint8_t start_code = t35[5];
++    if (start_code < 1 || start_code > 7)
++        return false;
++
++    const unsigned min_raw = ((unsigned)t35[6] << 4) | ((unsigned)t35[7] >> 4);
++    const unsigned avg_raw = (((unsigned)t35[7] & 0x0F) << 8) | (unsigned)t35[8];
++    const unsigned max_raw = (((unsigned)t35[10] & 0x0F) << 8) | (unsigned)t35[11];
++
++    if (min_raw > avg_raw || avg_raw > max_raw || max_raw > 4095)
++        return false;
++
++    l1->min_raw = min_raw;
++    l1->avg_raw = avg_raw;
++    l1->max_raw = max_raw;
++
++    l1->min_pq = min_raw <= 12 ? min_raw : 12;
++    l1->max_pq = max_raw < 2081 ? 2081 : max_raw;
++    l1->avg_pq = avg_raw < 819 ? 819 : avg_raw;
++    if (l1->avg_pq > l1->max_pq - 1)
++        l1->avg_pq = l1->max_pq - 1;
++    if (l1->min_pq > l1->avg_pq)
++        l1->min_pq = l1->avg_pq;
++
++    return true;
++}
++
++bool dvbridge_hdrvivid_same_scene(const AVDynamicHDRVivid* a, const AVDynamicHDRVivid* b)
++{
++    if (!a || !b || a->system_start_code != b->system_start_code || a->num_windows != b->num_windows)
++        return false;
++    const int windows = a->num_windows < 1 ? 1 : a->num_windows > 3 ? 3 : a->num_windows;
++    for (int i = 0; i < windows; ++i) {
++        const AVHDRVividColorTransformParams* p = &a->params[i];
++        const AVHDRVividColorTransformParams* q = &b->params[i];
++        /* Compare the values Hades writes, not the numerators of two ratios. */
++        if (!same_q_scaled(p->minimum_maxrgb, q->minimum_maxrgb) ||
++            !same_q_scaled(p->average_maxrgb, q->average_maxrgb) ||
++            !same_q_scaled(p->maximum_maxrgb, q->maximum_maxrgb) ||
++            p->tone_mapping_mode_flag != q->tone_mapping_mode_flag)
++            return false;
++    }
++    return true;
++}
++
++struct dvbridge_hdrvivid_scene* dvbridge_hdrvivid_scene_create(void)
++{
++    return av_mallocz(sizeof(struct dvbridge_hdrvivid_scene));
++}
++
++void dvbridge_hdrvivid_scene_reset(struct dvbridge_hdrvivid_scene* s)
++{
++    if (!s)
++        return;
++    av_freep(&s->first);
++    av_freep(&s->made);
++    memset(s, 0, sizeof(*s));
++}
++
++void dvbridge_hdrvivid_scene_destroy(struct dvbridge_hdrvivid_scene* s)
++{
++    dvbridge_hdrvivid_scene_reset(s);
++    av_free(s);
++}
++
++static bool usable_mastering(const AVMasteringDisplayMetadata* m)
++{
++    return m && m->has_luminance && m->max_luminance.den > 0 && m->min_luminance.den > 0 &&
++           av_cmp_q(m->max_luminance, m->min_luminance) > 0;
++}
++
++static void default_mastering(AVMasteringDisplayMetadata* m)
++{
++    memset(m, 0, sizeof(*m));
++    m->has_luminance = 1;
++    m->max_luminance = (AVRational){4000, 1};
++    m->min_luminance = (AVRational){1, 10000};
++}
++
++/* A scene is now the clamped level 1 plus a snapshot of the static metadata that went into it.
++ * This is shared by the parsed side data and the raw t35 paths: a tail-curve change that leaves
++ * level 1 alone, or a small movement in the dark, does not refresh the scene, but a mastering or
++ * light change that arrives late does. */
++static void scene_key_of(struct dvbridge_hdrvivid_scene_key* key,
++                         const struct dvbridge_hdrvivid_l1* l1,
++                         const AVMasteringDisplayMetadata* mastering,
++                         const AVContentLightMetadata* light)
++{
++    memset(key, 0, sizeof(*key));
++    key->min_pq = l1->min_pq;
++    key->avg_pq = l1->avg_pq;
++    key->max_pq = l1->max_pq;
++    if (usable_mastering(mastering)) {
++        key->mastering_luminance = true;
++        key->max_luminance = mastering->max_luminance;
++        key->min_luminance = mastering->min_luminance;
++    }
++    if (light) {
++        key->light = true;
++        key->max_cll = light->MaxCLL;
++        key->max_fall = light->MaxFALL;
++    }
++}
++
++static bool same_scene_key(const struct dvbridge_hdrvivid_scene* s,
++                           const struct dvbridge_hdrvivid_scene_key* key)
++{
++    if (!s->have_key)
++        return false;
++    if (s->key.min_pq != key->min_pq || s->key.avg_pq != key->avg_pq ||
++        s->key.max_pq != key->max_pq || s->key.mastering_luminance != key->mastering_luminance ||
++        s->key.light != key->light)
++        return false;
++    if (s->key.mastering_luminance &&
++        (av_cmp_q(s->key.max_luminance, key->max_luminance) != 0 ||
++         av_cmp_q(s->key.min_luminance, key->min_luminance) != 0))
++        return false;
++    if (s->key.light &&
++        (s->key.max_cll != key->max_cll || s->key.max_fall != key->max_fall))
++        return false;
++    return true;
++}
++
++const AVDOVIMetadata* dvbridge_hdrvivid_next(struct dvbridge_hdrvivid_scene* s,
++                                             const AVDynamicHDRVivid* vivid,
++                                             const uint8_t* t35, size_t t35_size,
++                                             const AVMasteringDisplayMetadata* mastering,
++                                             const AVContentLightMetadata* light,
++                                             size_t* size, bool* repeated)
++{
++    if (!s || !size || !repeated)
++        return NULL;
++    *repeated = false;
++
++    struct dvbridge_hdrvivid_l1 l1;
++    bool has_l1 = false;
++    if (vivid)
++        has_l1 = dvbridge_hdrvivid_level1(vivid, &l1);
++    if (!has_l1 && t35 && t35_size >= 12)
++        has_l1 = dvbridge_hdrvivid_level1_from_t35(t35, t35_size, &l1);
++
++    if (has_l1) {
++        struct dvbridge_hdrvivid_scene_key key;
++        scene_key_of(&key, &l1, mastering, light);
++        if (s->made && same_scene_key(s, &key)) {
++            *size = s->size;
++            return s->made;
++        }
++
++        AVMasteringDisplayMetadata fallback;
++        if (!usable_mastering(mastering)) {
++            default_mastering(&fallback);
++            mastering = &fallback;
++        }
++
++        size_t bytes = 0;
++        AVDOVIMetadata* first = dvbridge_profile81_metadata(
++            l1.min_pq, l1.max_pq, l1.avg_pq, NULL, mastering, light, true, &bytes);
++        AVDOVIMetadata* made = first ? av_malloc(bytes) : NULL;
++        if (made) {
++            AVDOVIColorMetadata* color = av_dovi_get_color(made);
++            if (!color) {
++                av_free(made);
++                av_free(first);
++                return NULL;
++            }
++            memcpy(made, first, bytes);
++            color->scene_refresh_flag = 0;
++            av_free(s->first);
++            av_free(s->made);
++            s->first = first;
++            s->made = made;
++            s->size = bytes;
++            s->key = key;
++            s->have_key = true;
++            *size = bytes;
++            return s->first;
++        }
++        av_free(first);
++    }
++
++    if (!s->made)
++        return NULL;
++    *repeated = true;
++    *size = s->size;
++    return s->made;
++}
+diff --git a/tools/dvbridge/dvbridge_hdrvivid.h b/tools/dvbridge/dvbridge_hdrvivid.h
+new file mode 100644
+index 0000000..a1718b0
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_hdrvivid.h
+@@ -0,0 +1,66 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#ifndef DVBRIDGE_HDRVIVID_H
++#define DVBRIDGE_HDRVIVID_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include <libavutil/dovi_meta.h>
++#include <libavutil/hdr_dynamic_vivid_metadata.h>
++#include <libavutil/mastering_display_metadata.h>
++#include <libavutil/rational.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct dvbridge_hdrvivid_l1 {
++    unsigned min_pq, max_pq, avg_pq;
++    unsigned min_raw, max_raw, avg_raw;
++};
++
++bool dvbridge_hdrvivid_level1(const AVDynamicHDRVivid* metadata, struct dvbridge_hdrvivid_l1* l1);
++bool dvbridge_hdrvivid_level1_from_t35(const uint8_t* t35, size_t size,
++                                       struct dvbridge_hdrvivid_l1* l1);
++bool dvbridge_hdrvivid_same_scene(const AVDynamicHDRVivid* a, const AVDynamicHDRVivid* b);
++
++/* The clamped level 1 and the static metadata that made this scene. */
++struct dvbridge_hdrvivid_scene_key {
++    unsigned min_pq, max_pq, avg_pq;
++    bool mastering_luminance;
++    AVRational max_luminance, min_luminance;
++    bool light;
++    unsigned max_cll, max_fall;
++};
++
++struct dvbridge_hdrvivid_scene {
++    struct dvbridge_hdrvivid_scene_key key;
++    bool have_key;
++    AVDOVIMetadata* first;
++    AVDOVIMetadata* made;
++    size_t size;
++};
++
++struct dvbridge_hdrvivid_scene* dvbridge_hdrvivid_scene_create(void);
++void dvbridge_hdrvivid_scene_reset(struct dvbridge_hdrvivid_scene* s);
++void dvbridge_hdrvivid_scene_destroy(struct dvbridge_hdrvivid_scene* s);
++
++const AVDOVIMetadata* dvbridge_hdrvivid_next(struct dvbridge_hdrvivid_scene* s,
++                                             const AVDynamicHDRVivid* vivid,
++                                             const uint8_t* t35, size_t t35_size,
++                                             const AVMasteringDisplayMetadata* mastering,
++                                             const AVContentLightMetadata* light,
++                                             size_t* size, bool* repeated);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DVBRIDGE_HDRVIVID_H */
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 2162b3d..9feec2f 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -48,6 +48,7 @@ extern "C"
+ {
+ #include "dvbridge_fel.h"
+ #include "dvbridge_hdr10plus.h"
++#include "dvbridge_hdrvivid.h"
+ #include "dvbridge_measured.h"
+ #include <libavutil/hwcontext.h>
+ #include <libavutil/hwcontext_vaapi.h>
+@@ -511,6 +512,8 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+   // that for native output only: elsewhere it plays as the HDR10+ stream it is, never rebuilt as HDR10
+   // (it is HDR10)
+   m_dvFromHdr10Plus = hints.doviFromHdr10Plus;
++  m_dvFromHdrVivid = hints.doviFromHdrVivid;
++  m_dvHdrVividT35 = hints.doviHdrVividT35;
+   // Hades: ... whose pictures without HDR10+ statistics of their own are measured from the picture
+   // (CDVHdr10PlusFill), unless advancedsettings.xml says otherwise (<video><dvhdr10plusfill>)
+   {
+@@ -523,7 +526,7 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+   // (DVBRIDGE::OutputChoice::MEASURED): its own RPU and its enhancement layer are left aside
+   m_dvMeasuredInPlace = DVBRIDGE::MeasuredInPlaceOfOwn(
+       DVBRIDGE::GetOutputChoice(), hints.dovi.dv_profile, hints.dovi.dv_bl_signal_compatibility_id,
+-      !hints.doviMeasured && !hints.doviFromHdr10Plus);
++      !hints.doviMeasured && !hints.doviFromHdr10Plus && !hints.doviFromHdrVivid);
+   m_dvMeasured = hints.doviMeasured || m_dvMeasuredInPlace;
+   // Hades: ... an HLG one converted to PQ, only where the demuxer measured it so (a stream of HDR10
+   // that
+@@ -543,12 +546,21 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+     if (!m_dvHdr10PlusScene)
+       m_dvHdr10PlusScene = dvbridge_hdr10plus_scene_create();
+   }
++  if (m_dvFromHdrVivid)
++  {
++    m_dvHdrVividMasteringFallbackLogged = false;
++    m_dvConvert = false;
++    m_dvConvertSdr = false;
++    if (!m_dvHdrVividScene)
++      m_dvHdrVividScene = dvbridge_hdrvivid_scene_create();
++  }
+   dvbridge_hdr10plus_scene_reset(m_dvHdr10PlusScene);
++  dvbridge_hdrvivid_scene_reset(m_dvHdrVividScene);
+   // Hades: single-layer Dolby Vision with its own RPU, decoded for native output or for the
+   // reconstruction: where the processor decodes it, its pictures go to the bridge all the same
+   m_dvCpuPictures = (m_dvNativeOutput || m_dvConvert) &&
+                     DVBRIDGE::CpuPicturesEligible(hints.dovi.dv_profile, hints.dovi.el_present_flag,
+-                                                  !m_dvMeasured && !m_dvFromHdr10Plus);
++                                                  !m_dvMeasured && !m_dvFromHdr10Plus && !m_dvFromHdrVivid);
+   m_dvDecoderTold = false;
+   m_dvBaseTold = false;
+   // Hades: what the stream says it is, in the log without debugging, with the metadata of its
+@@ -613,6 +625,10 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+                                   "none, measured from the picture"
+                                 : "",
+               m_dvNativeOutput ? "" : " (not now: it is not sent natively, and plays as HDR10+)");
++  if (m_dvFromHdrVivid)
++    CLog::Log(LOGINFO, "DV: its Dolby Vision metadata are made from its HDR Vivid metadata, picture "
++                       "by picture{}",
++              m_dvNativeOutput ? "" : " (not now: it is not sent natively, and plays as HDR10)");
+   if (m_dvHlg)
+     CLog::Log(LOGINFO,
+               "DV: this is an HLG video sent as Dolby Vision profile 8.1 (HLG as Dolby Vision, "
+@@ -1390,9 +1406,14 @@ void CDVDVideoCodecFFmpeg::Dispose()
+   m_dvProfileNotNative = false;
+   m_hdrAsSdrChosen = false;
+   m_dvFromHdr10Plus = false;
++  m_dvFromHdrVivid = false;
++  m_dvHdrVividT35 = FFmpegExtraData{};
++  m_dvHdrVividMasteringFallbackLogged = false;
+   m_dvHdr10PlusFill = false;
+   dvbridge_hdr10plus_scene_destroy(m_dvHdr10PlusScene);
++  dvbridge_hdrvivid_scene_destroy(m_dvHdrVividScene);
+   m_dvHdr10PlusScene = nullptr;
++  m_dvHdrVividScene = nullptr;
+   m_dvMeasured = false;
+   m_dvHlg = false;
+   m_dvMeasuredInPlace = false;
+@@ -1922,6 +1943,40 @@ void CDVDVideoCodecFFmpeg::MakeHdr10PlusMetadata(VideoPicture* picture)
+   }
+ }
+ 
++void CDVDVideoCodecFFmpeg::MakeHdrVividMetadata(VideoPicture* picture)
++{
++  const AVFrameSideData* sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DYNAMIC_HDR_VIVID);
++  const auto* vivid = sd && sd->size >= sizeof(AVDynamicHDRVivid)
++                          ? reinterpret_cast<const AVDynamicHDRVivid*>(sd->data)
++                          : nullptr;
++  // Hades: FFmpeg may refuse to parse an HDR Vivid SEI with an unusual tail curve. The demuxer
++  // kept the raw T.35 with which it recognised the stream; hand it to the bridge as a fallback.
++  const uint8_t* t35 = m_dvHdrVividT35 ? m_dvHdrVividT35.GetData() : nullptr;
++  const size_t t35Size = m_dvHdrVividT35 ? m_dvHdrVividT35.GetSize() : 0;
++  const AVMasteringDisplayMetadata* mastering =
++      picture->hasDisplayMetadata ? &picture->displayMetadata : nullptr;
++  const AVContentLightMetadata* light =
++      picture->hasLightMetadata ? &picture->lightMetadata : nullptr;
++  // D3: no MDCV is not a reason to stop. The bridge uses a 4000 cd/m2 master; say so once.
++  if ((!mastering || !mastering->has_luminance || mastering->max_luminance.den <= 0 ||
++       mastering->min_luminance.den <= 0) &&
++      !m_dvHdrVividMasteringFallbackLogged)
++  {
++    m_dvHdrVividMasteringFallbackLogged = true;
++    CLog::Log(LOGINFO,
++              "DV HDR Vivid: the source has no mastering display luminance; continuing as Dolby "
++              "Vision profile 8.1 with a default 4000 cd/m2 master (noted once)");
++  }
++  size_t size = 0;
++  bool repeated = false;
++  const AVDOVIMetadata* made = dvbridge_hdrvivid_next(
++      m_dvHdrVividScene, vivid, t35, t35Size, mastering, light, &size, &repeated);
++  picture->doviMeasured = false;
++  picture->doviHdr10Plus = 0;
++  if (made && picture->doviMetadata.Assign(reinterpret_cast<const uint8_t*>(made), size))
++    picture->doviRpuRepeated = repeated;
++}
++
+ // Hades: the metadata of a picture of HDR10 measured as Dolby Vision as it leaves the decoder: profile
+ // 8.1 over the picture, the mastering display as the source range, level 1 from the static metadata
+ // (dvbridge_measured_placeholder()). The window system makes its level 1, level 5 and scene refresh
+@@ -2799,6 +2854,7 @@ void CDVDVideoCodecFFmpeg::Reset()
+   m_dvLateInRow = 0;
+   // (Hades: the first picture after it refreshes the scene, and none gets metadata from before)
+   dvbridge_hdr10plus_scene_reset(m_dvHdr10PlusScene);
++  dvbridge_hdrvivid_scene_reset(m_dvHdrVividScene);
+ #endif
+   m_hdr10PlusGap.Flush(); // Hades
+   m_hdr10PlusHold.Flush(); // Hades
+@@ -3026,8 +3082,8 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+   pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_NONE;
+   pVideoPicture->strDVELType.clear();
+ #ifdef HAVE_DVBRIDGE
+-  // Hades: Dolby Vision made from HDR10+ or measured is that for native output only (Open())
+-  if ((m_dvFromHdr10Plus || m_dvMeasured) && !m_dvNativeOutput)
++  // Hades: Dolby Vision made from HDR10+, HDR Vivid or measured is that for native output only (Open())
++  if ((m_dvFromHdr10Plus || m_dvFromHdrVivid || m_dvMeasured) && !m_dvNativeOutput)
+     pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HDR10;
+ #endif
+ 
+@@ -3197,6 +3253,8 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+     // Hades: made from the picture's own HDR10+ metadata (FFmpeg makes none of an RPU there is not)
+     else if (m_dvFromHdr10Plus)
+       MakeHdr10PlusMetadata(pVideoPicture);
++    else if (m_dvFromHdrVivid)
++      MakeHdrVividMetadata(pVideoPicture);
+     else if (m_dvMeasured)
+       MakeMeasuredMetadata(pVideoPicture);
+ #endif
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index 50dcf27..551a260 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -28,6 +28,7 @@
+ #include <deque>
+ struct dvbridge_fel;
+ struct dvbridge_hdr10plus_scene;
++struct dvbridge_hdrvivid_scene;
+ #endif
+ 
+ extern "C"
+@@ -181,6 +182,15 @@ protected:
+   bool m_dvHdr10PlusFill{false};
+   dvbridge_hdr10plus_scene* m_dvHdr10PlusScene{nullptr};
+   void MakeHdr10PlusMetadata(VideoPicture* picture);
++  //! Hades: the Dolby Vision of the stream is made from its HDR Vivid metadata
++  //! (CDVDStreamInfo::doviFromHdrVivid), picture by picture (MakeHdrVividMetadata())
++  bool m_dvFromHdrVivid{false};
++  //! Hades: raw HDR Vivid T.35 from the demuxer, used when the decoder has no parsed side data
++  FFmpegExtraData m_dvHdrVividT35;
++  //! Hades: the default-mastering fallback is announced once per stream, not once per picture
++  bool m_dvHdrVividMasteringFallbackLogged{false};
++  struct dvbridge_hdrvivid_scene* m_dvHdrVividScene{nullptr};
++  void MakeHdrVividMetadata(VideoPicture* picture);
+   //! Hades: HDR10 measured as Dolby Vision (CDVDStreamInfo::doviMeasured): the metadata that each
+   //! picture carries until the window system measures it (dvbridge_measured_placeholder()), made once
+   bool m_dvMeasured{false};
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 9cd49c5..633c944 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -586,6 +586,7 @@ enum class ChoiceSource
+   HDR10, //!< HDR10 without HDR10+ (also once it is measured as Dolby Vision)
+   HDR10PLUS, //!< HDR10+ (also once its HDR10+ metadata are sent as Dolby Vision)
+   HLG, //!< HLG (also once it is converted to PQ and sent as Dolby Vision)
++  HDR_VIVID, //!< HDR Vivid (also once its metadata are sent as Dolby Vision)
+ };
+ 
+ /*!
+@@ -599,15 +600,20 @@ enum class ChoiceSource
+  * \param hdr10Plus HDR10+ metadata were found in its packets (CDVDDemuxFFmpeg::ProbeHdr10Plus())
+  * \param hlg Hades: the stream is coded with the HLG transfer, or its HDR type is HLG (up to 1.0 an
+  *        HLG video had no choice: HLG sent as Dolby Vision was the setting's alone)
++ * \param hdrVivid Hades: HDR Vivid metadata were found (CDVDDemuxFFmpeg::ProbeHdrVivid()). HDR10+
++ *        wins where both are present (D6).
+  */
+-constexpr ChoiceSource ChoiceSourceOf(
+-    int profile, int origin, bool pq, bool hdr10Plus, bool hlg = false)
++constexpr ChoiceSource ChoiceSourceOf(int profile, int origin, bool pq, bool hdr10Plus,
++                                      bool hlg = false, bool hdrVivid = false)
+ {
+-  return origin == 3   ? ChoiceSource::HLG
++  return origin == 4   ? (hdr10Plus ? ChoiceSource::HDR10PLUS : ChoiceSource::HDR_VIVID)
++         : origin == 3 ? ChoiceSource::HLG
+          : origin == 1 ? ChoiceSource::HDR10PLUS
+-         : origin == 2 ? (hdr10Plus ? ChoiceSource::HDR10PLUS : ChoiceSource::HDR10)
++         : origin == 2 ? (hdr10Plus ? ChoiceSource::HDR10PLUS
++                                    : hdrVivid ? ChoiceSource::HDR_VIVID : ChoiceSource::HDR10)
+          : profile > 0 ? ChoiceSource::DOLBY_VISION
+          : hdr10Plus   ? ChoiceSource::HDR10PLUS
++         : hdrVivid    ? ChoiceSource::HDR_VIVID
+          : pq          ? ChoiceSource::HDR10
+          : hlg         ? ChoiceSource::HLG
+                        : ChoiceSource::NONE;
+@@ -833,6 +839,7 @@ constexpr bool ChoiceOffered(OutputChoice choice,
+       return choice == OutputChoice::MEASURED || choice == OutputChoice::KODI;
+     case ChoiceSource::HDR10PLUS:
+     case ChoiceSource::HLG:
++    case ChoiceSource::HDR_VIVID:
+       return choice == OutputChoice::DOLBY_VISION || choice == OutputChoice::KODI;
+     default:
+       return false;
+@@ -1701,6 +1708,9 @@ ChoiceSource ChoiceSourceNow();
+ //! Hades: the demuxer found HDR10+ metadata in the packets of the video stream that plays
+ //! (CDVDDemuxFFmpeg::ProbeHdr10Plus()), whether or not they are sent as Dolby Vision
+ void Hdr10PlusFound();
++//! Hades: the demuxer found HDR Vivid metadata in the packets of the video stream that plays
++//! (CDVDDemuxFFmpeg::ProbeHdrVivid()), whether or not they are sent as Dolby Vision
++void HdrVividFound();
+ //! Hades: the demuxer found HDR10+ metadata of its own in the packets of a Dolby Vision video stream
+ //! (CDVDDemuxFFmpeg::ProbeDualHdr10Plus()), or the user chose another output for such a video: what it is
+ //! sent with now (DualVerdictOf(), as the settings, the choice of the video and the display say), told in
+@@ -1773,6 +1783,17 @@ inline bool Hdr10PlusModeToOld(int mode)
+ //! the setting is ALWAYS, the display is not sent HDR10+ (CHDRCapabilities::SupportsHDR10Plus()).
+ //! Asked by the demuxer when a stream's packets bring HDR10+ metadata and no RPU (CDVHdr10Plus).
+ bool Hdr10PlusAsDolbyVision();
++//! Hades: whether an HDR Vivid stream is sent as native Dolby Vision
++//! (videoscreen.hadesdvfromhdrvivid): the setting is on, the user chose no other output for the
++//! video, and the display takes native Dolby Vision in a mode that carries it.
++bool HdrVividAsDolbyVision();
++
++inline bool HdrVividAsDolbyVisionFor(bool settingOn,
++                                     bool nativeAllowed,
++                                     bool nativeOutput)
++{
++  return settingOn && nativeAllowed && nativeOutput;
++}
+ //! Hades: what Hdr10PlusAsDolbyVision() decides on what it reads: with NO_HDR10PLUS never for a
+ //! display that takes HDR10+ (it declares HDR10+ and its driver sends the metadata of each frame,
+ //! CWinSystemGbm::GetDisplayHDRCapabilities()), which keeps the video's own dynamic metadata; with
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+index 5e8cebc..66806b6 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+@@ -53,9 +53,11 @@ endif()
+ 
+ if(ENABLE_DVBRIDGE)
+   list(APPEND SOURCES DVLayerMerge.cpp
+-                      DVHdr10Plus.cpp)
++                      DVHdr10Plus.cpp
++                      DVHdrVivid.cpp)
+   list(APPEND HEADERS DVLayerMerge.h
+                       DVHdr10Plus.h
++                      DVHdrVivid.h
+                       StreamGroupStreams.h)
+ endif()
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+index 94081a7..6ec3c07 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h
+@@ -221,6 +221,12 @@ public:
+   //! Hades: the stream was HDR10 and is Dolby Vision with metadata measured from the picture
+   //! (CDVHdr10Plus, DVBRIDGE::Hdr10AsDolbyVision())
+   bool doviMeasured = false;
++  //! Hades: the stream was HDR Vivid and is Dolby Vision with metadata made from its HDR Vivid metadata
++  //! (CDVHdrVivid, DVBRIDGE::HdrVividAsDolbyVision())
++  bool doviFromHdrVivid = false;
++  //! Hades: the HDR Vivid T.35 payload the stream was recognised with, used by the decoder as a
++  //! fallback where FFmpeg does not parse the SEI (for example an unusual tail curve)
++  FFmpegExtraData doviHdrVividT35;
+   //! Hades: ... and the stream is HLG, sent as Dolby Vision profile 8.1 with its picture converted
+   //! to PQ
+   //! (with doviMeasured; CDVHdr10Plus::HlgMeasurable(), DVBRIDGE::HlgAsDolbyVision(),
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index b9c6c4e..b58db58 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -76,6 +76,7 @@ extern "C"
+ 
+ #ifdef HAVE_DVBRIDGE
+ #include "DVHdr10Plus.h"
++#include "DVHdrVivid.h"
+ #include "StreamGroupStreams.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "dvbridge_probe.h"
+@@ -946,6 +947,7 @@ void CDVDDemuxFFmpeg::Dispose()
+   m_dvDualProbed.clear();
+   m_dvPromoted.clear();
+   m_dvFromHdr10Plus.clear();
++  m_dvFromHdrVivid.clear();
+   m_dvHdrBefore.clear();
+   m_dvMeasured.clear();
+   m_dvMeasuredHlg.clear();
+@@ -1614,13 +1616,18 @@ void CDVDDemuxFFmpeg::ProbeDolbyVision(CDemuxStream* stream,
+                             CDVLayerMerge::LengthSize(avStream->codecpar), &probe);
+   if (!probe.rpu)
+   {
+-    // Hades: or its HDR10+ metadata are sent as Dolby Vision, or it is measured
++    // Hades: or its HDR10+ or HDR Vivid metadata are sent as Dolby Vision, or it is measured
++    // Hades: HDR10+ wins where both dynamic metadata are present (D6)
+     ProbeHdr10Plus(stream, streamIdx, data, size, probed, PROBED_PACKETS);
++    if (!m_dvFromHdr10Plus.count(streamIdx))
++      ProbeHdrVivid(stream, streamIdx, data, size, probed, PROBED_PACKETS);
+     return;
+   }
+   probed = PROBED_PACKETS;
+   if (measured)
+     UnmakeMeasured(stream, streamIdx, "its packets have Dolby Vision RPUs");
++  if (m_dvFromHdrVivid.count(streamIdx))
++    UnmakeFromHdrVivid(stream, streamIdx, "its packets have Dolby Vision RPUs");
+ 
+   AVRational rate = av_guess_frame_rate(m_pFormatContext, const_cast<AVStream*>(avStream), nullptr);
+   AVDOVIDecoderConfigurationRecord record{};
+@@ -1663,7 +1670,7 @@ void CDVDDemuxFFmpeg::ProbeDualHdr10Plus(CDemuxStream* stream,
+     return;
+   auto* video = static_cast<CDemuxStreamVideo*>(stream);
+   if (video->doviHdr10Plus || !video->dovi.dv_profile || video->doviMeasured ||
+-      video->doviFromHdr10Plus || m_dvMeasured.count(streamIdx))
++      video->doviFromHdr10Plus || video->doviFromHdrVivid || m_dvMeasured.count(streamIdx))
+     return;
+   unsigned int& probed = m_dvDualProbed[streamIdx];
+   if (probed >= PROBED_PACKETS)
+@@ -1923,6 +1930,9 @@ void CDVDDemuxFFmpeg::ProbeHdr10Plus(CDemuxStream* stream,
+       av_guess_frame_rate(m_pFormatContext, const_cast<AVStream*>(avStream), nullptr);
+   if (!CDVHdr10Plus::Record(avStream->codecpar, rate, record))
+     return;
++  // Hades: HDR10+ wins over HDR Vivid where both took the stream in the same probe window
++  if (m_dvFromHdrVivid.count(streamIdx))
++    UnmakeFromHdrVivid(stream, streamIdx, "it has HDR10+ metadata of its own");
+   if (withoutStatistics)
+     CLog::Log(LOGINFO,
+               "CDVDDemuxFFmpeg: stream {} is HDR10+ without Dolby Vision, and its HDR10+ metadata give "
+@@ -2017,6 +2027,84 @@ void CDVDDemuxFFmpeg::UnmakeMeasured(CDemuxStream* stream, int streamIdx, const
+   video->changes++;
+ }
+ 
++
++bool CDVDDemuxFFmpeg::ProbeHdrVivid(CDemuxStream* stream,
++                                    int streamIdx,
++                                    const uint8_t* data,
++                                    int size,
++                                    unsigned int& probed,
++                                    unsigned int done)
++{
++  if (!data || size <= 0)
++    return false;
++  if (m_dvFromHdrVivid.count(streamIdx))
++    return true;
++  if (m_dvFromHdr10Plus.count(streamIdx))
++    return false;
++  const AVStream* avStream = m_pFormatContext->streams[streamIdx];
++  const CDVHdrVivid::AccessUnit unit = CDVHdrVivid::Read(
++      data, static_cast<size_t>(size), CDVLayerMerge::LengthSize(avStream->codecpar));
++  auto* video = static_cast<CDemuxStreamVideo*>(stream);
++
++  if (unit.t35.empty())
++    return false;
++
++  // Hades: found means found, whether or not Hades sends this stream as Dolby Vision, and even
++  // where its colour is HLG+Vivid: the choice for the video, its label and HDR10+ arbitration
++  // all read this.
++  DVBRIDGE::HdrVividFound();
++
++  const CDVHdrVivid::Verdict verdict = CDVHdrVivid::Judge(unit, avStream->codecpar);
++  if (verdict == CDVHdrVivid::Verdict::NOT_YET)
++    return false;
++  if (verdict != CDVHdrVivid::Verdict::HDR_VIVID)
++  {
++    // Hades: NOT_PQ is not a terminal verdict. HLG+Vivid still leaves the HDR10+/HLG probe its
++    // window, so no probed = done here.
++    if (probed == done)
++      CLog::Log(LOGDEBUG, "CDVDDemuxFFmpeg: stream {} has HDR Vivid metadata; not as Dolby Vision: {}",
++                streamIdx, CDVHdrVivid::Why(unit, avStream->codecpar));
++    return false;
++  }
++
++  if (!DVBRIDGE::HdrVividAsDolbyVision())
++  {
++    // Hades: the setting is off (or native Dolby Vision is unavailable), but packets that follow
++    // may still carry HDR10+: leave the outer probe open for them.
++    if (probed == done)
++      CLog::Log(LOGDEBUG,
++                "CDVDDemuxFFmpeg: stream {} has HDR Vivid metadata; not sent as Dolby Vision (the "
++                "setting is off, or no native Dolby Vision)",
++                streamIdx);
++    return false;
++  }
++
++  AVDOVIDecoderConfigurationRecord record{};
++  const AVRational rate =
++      av_guess_frame_rate(m_pFormatContext, const_cast<AVStream*>(avStream), nullptr);
++  if (!CDVHdrVivid::Record(avStream->codecpar, rate, record))
++    return false;
++
++  // Hades: only a stream that is actually taken over gives up a measured state.
++  if (m_dvMeasured.count(streamIdx))
++    UnmakeMeasured(stream, streamIdx, "it has HDR Vivid metadata of its own");
++
++  CLog::Log(LOGINFO,
++            "CDVDDemuxFFmpeg: stream {} is HDR Vivid without Dolby Vision: it is Dolby Vision profile "
++            "8.1 from here on, with metadata made from its HDR Vivid metadata (HDR Vivid as Dolby Vision)",
++            streamIdx);
++  m_dvPromoted[streamIdx] = record;
++  m_dvFromHdrVivid[streamIdx] = true;
++  m_dvHdrBefore[streamIdx] = video->hdr_type;
++  video->doviFromHdrVivid = true;
++  if (!unit.t35.empty())
++    video->doviHdrVividT35 = FFmpegExtraData(unit.t35.data(), unit.t35.size());
++  // Hades: keep looking inside the window. A later native RPU must be able to take the stream
++  // back through UnmakeFromHdrVivid(); marking probed done here would make that unreachable.
++  PromoteDolbyVision(stream, record, nullptr);
++  return true;
++}
++
+ void CDVDDemuxFFmpeg::UnmakeFromHdr10Plus(CDemuxStream* stream, int streamIdx, const char* why)
+ {
+   m_dvFromHdr10Plus.erase(streamIdx);
+@@ -2043,6 +2131,28 @@ void CDVDDemuxFFmpeg::UnmakeFromHdr10Plus(CDemuxStream* stream, int streamIdx, c
+ // made so is given back where the choice now says no; one that it looked at and left as it was is
+ // looked at again where it may now say yes (the packets after the seek that VideoPlayer makes).
+ // A stream's own Dolby Vision is never touched.
++
++void CDVDDemuxFFmpeg::UnmakeFromHdrVivid(CDemuxStream* stream, int streamIdx, const char* why)
++{
++  m_dvFromHdrVivid.erase(streamIdx);
++  m_dvPromoted.erase(streamIdx);
++  const auto before = m_dvHdrBefore.find(streamIdx);
++  const StreamHdrType type =
++      before != m_dvHdrBefore.end() ? before->second : StreamHdrType::HDR_TYPE_HDR10;
++  m_dvHdrBefore.erase(streamIdx);
++  auto* video = dynamic_cast<CDemuxStreamVideo*>(stream);
++  if (!video)
++    return;
++  CLog::Log(LOGINFO,
++            "CDVDDemuxFFmpeg: stream {} is not made Dolby Vision from its HDR Vivid metadata any "
++            "more: {}; it plays as it is",
++            streamIdx, why);
++  video->doviFromHdrVivid = false;
++  video->dovi = {};
++  video->hdr_type = type;
++  video->changes++;
++}
++
+ void CDVDDemuxFFmpeg::DVOutputChoiceChanged()
+ {
+   if (!m_pFormatContext)
+@@ -2050,6 +2160,7 @@ void CDVDDemuxFFmpeg::DVOutputChoiceChanged()
+   const bool measured = DVBRIDGE::Hdr10AsDolbyVision();
+   const bool fromHdr10Plus = DVBRIDGE::Hdr10PlusAsDolbyVision();
+   const bool fromHlg = DVBRIDGE::HlgAsDolbyVision();
++  const bool fromHdrVivid = DVBRIDGE::HdrVividAsDolbyVision();
+   for (unsigned int i = 0; i < m_pFormatContext->nb_streams; ++i)
+   {
+     const int streamIdx = static_cast<int>(i);
+@@ -2085,12 +2196,21 @@ void CDVDDemuxFFmpeg::DVOutputChoiceChanged()
+       }
+       continue;
+     }
++    if (m_dvFromHdrVivid.count(streamIdx))
++    {
++      if (!fromHdrVivid)
++      {
++        UnmakeFromHdrVivid(stream, streamIdx, "the user chose another output for this video");
++        m_dvProbed[streamIdx] = std::numeric_limits<unsigned int>::max();
++      }
++      continue;
++    }
+     // its own Dolby Vision (from the container or its RPUs), or not HEVC: not this demuxer's to make
+     if (video->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION || video->dovi.dv_profile ||
+         stream->codec != AV_CODEC_ID_HEVC || streamIdx == m_dvBaseIndex ||
+         streamIdx == m_dvEnhancementIndex)
+       continue;
+-    if (measured || fromHdr10Plus || fromHlg)
++    if (measured || fromHdr10Plus || fromHlg || fromHdrVivid)
+     {
+       m_dvProbed[streamIdx] = 0;
+       CLog::Log(LOGINFO,
+@@ -3962,6 +4082,7 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+           st->hdr_type = StreamHdrType::HDR_TYPE_DOLBYVISION;
+           st->dovi = promoted->second;
+           st->doviFromHdr10Plus = m_dvFromHdr10Plus.count(streamIdx) != 0;
++          st->doviFromHdrVivid = m_dvFromHdrVivid.count(streamIdx) != 0;
+           st->doviMeasured = m_dvMeasured.count(streamIdx) != 0;
+           st->doviFromHlg = m_dvMeasuredHlg.count(streamIdx) != 0;
+         }
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index 04584e2..556157b 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -389,6 +389,8 @@ protected:
+   //! Hades: ... or whose packets bring HDR10+ metadata and no RPU, where the HDR10+ metadata are to be
+   //! sent as Dolby Vision (CDVHdr10Plus, DVBRIDGE::Hdr10PlusAsDolbyVision()): the streams made so
+   std::map<int, bool> m_dvFromHdr10Plus;
++  //! Hades: ... or whose packets bring HDR Vivid metadata and no RPU (CDVHdrVivid)
++  std::map<int, bool> m_dvFromHdrVivid;
+   //! Hades: ... or measured from the picture (HDR10 measured as Dolby Vision): the streams made so,
+   //! which the probe goes on looking at (their HDR10+ metadata or Dolby Vision give them back)
+   std::map<int, bool> m_dvMeasured;
+@@ -406,6 +408,7 @@ protected:
+   //! Hades: ... and a stream whose HDR10+ metadata were sent as Dolby Vision, given back as it was
+   //! when the user chose that it is not (DVOutputChoiceChanged()); the HDR type it had before
+   void UnmakeFromHdr10Plus(CDemuxStream* stream, int streamIdx, const char* why);
++  void UnmakeFromHdrVivid(CDemuxStream* stream, int streamIdx, const char* why);
+   std::map<int, StreamHdrType> m_dvHdrBefore;
+   //! Hades: a Dolby Vision stream with HDR10+ metadata of its own, and which of them it is sent with
+   void ProbeDualHdr10Plus(CDemuxStream* stream, int streamIdx, const uint8_t* data, int size);
+@@ -423,6 +426,12 @@ protected:
+                       int size,
+                       unsigned int& probed,
+                       unsigned int done);
++  bool ProbeHdrVivid(CDemuxStream* stream,
++                     int streamIdx,
++                     const uint8_t* data,
++                     int size,
++                     unsigned int& probed,
++                     unsigned int done);
+   //! the stream is Dolby Vision from here on: VideoPlayer opens its codec again
+   void PromoteDolbyVision(CDemuxStream* stream, const AVDOVIDecoderConfigurationRecord& record,
+                           const AVCodecParameters* enhancement);
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdrVivid.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdrVivid.cpp
+new file mode 100644
+index 0000000..ad82d62
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdrVivid.cpp
+@@ -0,0 +1,119 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "DVHdrVivid.h"
++
++#include "DVLayerMerge.h"
++#include "utils/HevcSei.h"
++
++extern "C"
++{
++#include "dvbridge_hdr10plus.h"
++#include "dvbridge_hdrvivid.h"
++#include "dvbridge_probe.h"
++}
++
++namespace
++{
++bool TakeUnit(const uint8_t* unit, size_t size, void* context)
++{
++  auto* au = static_cast<CDVHdrVivid::AccessUnit*>(context);
++  if (size < 2 || (unit[0] & 0x80))
++    return true;
++  const unsigned int type = unit[0] >> 1 & 0x3f;
++  const unsigned int layer = (unit[0] & 1) << 5 | unit[1] >> 3;
++  if (type == 62 || type == 63)
++    au->dolbyVision = true;
++  else if (type < 32 && layer == 0)
++    au->picture = true;
++  // Hades: HDR Vivid can travel in a prefix (39) or a suffix (40) SEI NAL.
++  else if ((type == 39 || type == 40) && layer == 0 && size > 2)
++  {
++    std::vector<uint8_t> buf;
++    const std::vector<CHevcSei> messages = CHevcSei::ParseSeiRbspUnclearedEmulation(unit, size, buf);
++    if (au->t35.empty())
++    {
++      if (const auto vivid = CHevcSei::FindHdrVividSeiMessage(buf, messages))
++      {
++        const CHevcSei* sei = *vivid;
++        // Hades: subtract rather than add, so a corrupt offset cannot wrap past the end.
++        if (sei->m_payloadOffset <= buf.size() &&
++            sei->m_payloadSize <= buf.size() - sei->m_payloadOffset)
++          au->t35.assign(buf.begin() + sei->m_payloadOffset,
++                         buf.begin() + sei->m_payloadOffset + sei->m_payloadSize);
++      }
++    }
++  }
++  return true;
++}
++
++bool Pq(const AVCodecParameters* parameters)
++{
++  return parameters && parameters->color_trc == AVCOL_TRC_SMPTE2084 &&
++         parameters->color_primaries == AVCOL_PRI_BT2020;
++}
++} // namespace
++
++CDVHdrVivid::AccessUnit CDVHdrVivid::Read(const uint8_t* data, size_t size, int lengthSize)
++{
++  AccessUnit au;
++  dvbridge_hdr10plus_units(data, size, lengthSize, TakeUnit, &au);
++  return au;
++}
++
++bool CDVHdrVivid::MakesLevel1(const std::vector<uint8_t>& t35)
++{
++  if (t35.size() < 12)
++    return false;
++  struct dvbridge_hdrvivid_l1 l1;
++  return dvbridge_hdrvivid_level1_from_t35(t35.data(), t35.size(), &l1);
++}
++
++CDVHdrVivid::Verdict CDVHdrVivid::Judge(const AccessUnit& unit,
++                                        const AVCodecParameters* parameters)
++{
++  if (unit.dolbyVision)
++    return Verdict::DOLBY_VISION;
++  if (!Pq(parameters))
++    return Verdict::NOT_PQ;
++  if (!unit.picture || unit.t35.empty() || !MakesLevel1(unit.t35))
++    return Verdict::NOT_YET;
++  return Verdict::HDR_VIVID;
++}
++
++const char* CDVHdrVivid::Why(const AccessUnit& unit,
++                             const AVCodecParameters* parameters)
++{
++  if (unit.dolbyVision)
++    return "it has units of Dolby Vision";
++  if (!Pq(parameters))
++    return "its colour is not BT.2020 PQ";
++  if (!unit.picture)
++    return "no picture in the access unit";
++  if (unit.t35.empty())
++    return "no HDR Vivid metadata in the access unit";
++  if (!MakesLevel1(unit.t35))
++    return "its HDR Vivid metadata are invalid or unreadable";
++  return "";
++}
++
++bool CDVHdrVivid::Record(const AVCodecParameters* parameters,
++                         AVRational rate,
++                         AVDOVIDecoderConfigurationRecord& record)
++{
++  if (!Pq(parameters))
++    return false;
++  dvbridge_rpu_probe probe{};
++  probe.rpu = true;
++  probe.rpu_profile = 1;
++  probe.vdr_bit_depth = 12;
++  probe.residual_disabled = true;
++  probe.profile = 8;
++  return CDVLayerMerge::RecordFromRpu(probe, parameters, rate, record) && record.dv_profile == 8 &&
++         record.dv_bl_signal_compatibility_id == 1;
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdrVivid.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdrVivid.h
+new file mode 100644
+index 0000000..76f94b0
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdrVivid.h
+@@ -0,0 +1,50 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++extern "C"
++{
++#include <libavcodec/codec_par.h>
++#include <libavutil/dovi_meta.h>
++#include <libavutil/rational.h>
++}
++
++class CDVHdrVivid
++{
++public:
++  struct AccessUnit
++  {
++    bool picture = false;     //!< a unit of a coded picture (VCL, nuh_layer_id 0)
++    bool dolbyVision = false; //!< a unit of type 62 or 63 (an RPU, or the enhancement layer)
++    std::vector<uint8_t> t35; //!< payload of HDR Vivid SEI, from country code on
++  };
++
++  static AccessUnit Read(const uint8_t* data, size_t size, int lengthSize);
++
++  enum class Verdict
++  {
++    HDR_VIVID,    //!< can be sent as Dolby Vision from HDR Vivid
++    NOT_YET,      //!< nothing in this access unit says
++    DOLBY_VISION, //!< has native Dolby Vision RPU
++    NOT_PQ,       //!< colour is not BT.2020 PQ
++  };
++
++  static Verdict Judge(const AccessUnit& unit, const AVCodecParameters* parameters);
++  static const char* Why(const AccessUnit& unit, const AVCodecParameters* parameters);
++
++  static bool Record(const AVCodecParameters* parameters,
++                     AVRational rate,
++                     AVDOVIDecoderConfigurationRecord& record);
++
++  static bool MakesLevel1(const std::vector<uint8_t>& t35);
++};
+diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp b/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
+index 69733ab..8a20657 100644
+--- a/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
++++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
+@@ -84,6 +84,8 @@ void CDVDStreamInfo::Clear()
+ #ifdef HAVE_DVBRIDGE
+   doviELConfig = {};
+   doviFromHdr10Plus = false;
++  doviFromHdrVivid = false;
++  doviHdrVividT35 = {};
+   doviMeasured = false;
+   doviFromHlg = false;
+ #endif
+@@ -185,8 +187,10 @@ bool CDVDStreamInfo::Equal(const CDVDStreamInfo& right, int compare)
+   if (0 != std::memcmp(&dovi, &right.dovi, sizeof(AVDOVIDecoderConfigurationRecord)))
+     return false;
+ #ifdef HAVE_DVBRIDGE
+-  if (doviFromHdr10Plus != right.doviFromHdr10Plus || doviMeasured != right.doviMeasured ||
+-      doviFromHlg != right.doviFromHlg || doviHdr10PlusWins != right.doviHdr10PlusWins)
++  if (doviFromHdr10Plus != right.doviFromHdr10Plus || doviFromHdrVivid != right.doviFromHdrVivid ||
++      doviHdrVividT35 != right.doviHdrVividT35 || doviMeasured != right.doviMeasured ||
++      doviFromHlg != right.doviFromHlg ||
++      doviHdr10PlusWins != right.doviHdr10PlusWins)
+     return false;
+ #endif
+ 
+@@ -284,6 +288,8 @@ void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
+ #ifdef HAVE_DVBRIDGE
+   doviELConfig = withextradata ? right.doviELConfig : FFmpegExtraData{};
+   doviFromHdr10Plus = right.doviFromHdr10Plus;
++  doviFromHdrVivid = right.doviFromHdrVivid;
++  doviHdrVividT35 = right.doviHdrVividT35;
+   doviMeasured = right.doviMeasured;
+   doviFromHlg = right.doviFromHlg;
+   doviHdr10Plus = right.doviHdr10Plus;
+@@ -399,6 +405,8 @@ void CDVDStreamInfo::Assign(const CDemuxStream& right, bool withextradata)
+ #ifdef HAVE_DVBRIDGE
+     doviELConfig = withextradata ? stream->doviELConfig : FFmpegExtraData{};
+     doviFromHdr10Plus = stream->doviFromHdr10Plus;
++    doviFromHdrVivid = stream->doviFromHdrVivid;
++    doviHdrVividT35 = stream->doviHdrVividT35;
+     doviMeasured = stream->doviMeasured;
+     doviFromHlg = stream->doviFromHlg;
+     doviHdr10Plus = stream->doviHdr10Plus;
+diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.h b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+index c39221a..c169d19 100644
+--- a/xbmc/cores/VideoPlayer/DVDStreamInfo.h
++++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+@@ -112,6 +112,10 @@ public:
+   FFmpegExtraData doviELConfig;
+   //! Hades: Dolby Vision made from the stream's HDR10+ metadata (CDemuxStreamVideo::doviFromHdr10Plus)
+   bool doviFromHdr10Plus{false};
++  //! Hades: Dolby Vision made from the stream's HDR Vivid metadata (CDemuxStreamVideo::doviFromHdrVivid)
++  bool doviFromHdrVivid{false};
++  //! Hades: raw HDR Vivid T.35 payload for the decoder's fallback (CDemuxStreamVideo::doviHdrVividT35)
++  FFmpegExtraData doviHdrVividT35;
+   //! Hades: Dolby Vision measured from the picture (CDemuxStreamVideo::doviMeasured)
+   bool doviMeasured{false};
+   //! Hades: ... of an HLG stream, whose picture is converted to PQ (CDemuxStreamVideo::doviFromHlg)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index ee0a58d..a6195cc 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -6264,7 +6264,7 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+                        hint.dovi.dv_profile != 0;
+     bool hdr10Plus = hint.hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS;
+ #ifdef HAVE_DVBRIDGE
+-    dolbyVision = dolbyVision || hint.doviMeasured || hint.doviFromHdr10Plus;
++    dolbyVision = dolbyVision || hint.doviMeasured || hint.doviFromHdr10Plus || hint.doviFromHdrVivid;
+     // (HDR10+ metadata that the demuxer found in the first packets of the stream)
+     hdr10Plus = hdr10Plus || DVBRIDGE::ChoiceSourceNow() == DVBRIDGE::ChoiceSource::HDR10PLUS;
+     asSdr = DVBRIDGE::HdrAsSdrOfStream(
+diff --git a/xbmc/guilib/guiinfo/CoreELECLabels.h b/xbmc/guilib/guiinfo/CoreELECLabels.h
+index 3e19c60..c7a258a 100644
+--- a/xbmc/guilib/guiinfo/CoreELECLabels.h
++++ b/xbmc/guilib/guiinfo/CoreELECLabels.h
+@@ -203,22 +203,29 @@ enum class StreamHdr
+ //! that Hades measures from its HDR10 picture (CDVDStreamInfo::doviFromHdr10Plus, doviMeasured);
+ //! hdr10PlusNow: the frame drawn now passes on HDR10+ metadata of its own (the demuxer says HDR10 of
+ //! such a stream; CWinSystemGbm::HDR10PlusInVideo(), as the player information of Hades says it).
++//! hdrVividNow: the stream was found to carry HDR Vivid metadata, also where it is not sent as
++//! Dolby Vision (DVBRIDGE::HdrVividFound()). HDR10+ wins where both are present.
+ //! Empty while not known.
+-inline std::string StreamHdrName(StreamHdr hint, int origin, bool hdr10PlusNow)
++inline std::string StreamHdrName(StreamHdr hint,
++                                 int origin,
++                                 bool hdr10PlusNow,
++                                 bool hdrVividNow = false)
+ {
+   if (origin == 1)
+     return "hdr10plus";
+   if (origin == 2)
+-    return hdr10PlusNow ? "hdr10plus" : "hdr10";
++    return hdr10PlusNow ? "hdr10plus" : hdrVividNow ? "hdrvivid" : "hdr10";
+   // (Hades: 3, an HLG stream sent as Dolby Vision, with its picture converted to PQ: it is HLG)
+   if (origin == 3)
+     return "hlg";
++  if (origin == 4)
++    return hdr10PlusNow ? "hdr10plus" : "hdrvivid";
+   switch (hint)
+   {
+     case StreamHdr::NONE:
+-      return "sdr";
++      return hdr10PlusNow ? "hdr10plus" : hdrVividNow ? "hdrvivid" : "sdr";
+     case StreamHdr::HDR10:
+-      return hdr10PlusNow ? "hdr10plus" : "hdr10";
++      return hdr10PlusNow ? "hdr10plus" : hdrVividNow ? "hdrvivid" : "hdr10";
+     case StreamHdr::HDR10PLUS:
+       return "hdr10plus";
+     case StreamHdr::DOLBYVISION:
+@@ -251,6 +258,8 @@ inline std::string HdrText(std::string_view type)
+     return "HDR10";
+   if (type == "hdr10plus")
+     return "HDR10+";
++  if (type == "hdrvivid")
++    return "HDR Vivid";
+   if (type == "dolbyvision")
+     return "Dolby Vision";
+   if (type == "hlg")
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index b727d89..439491f 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -545,6 +545,9 @@ public:
+   //! Hades: the boolean that it took over (on was "where the display has no HDR10+"), kept hidden for
+   //! earlier builds
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVFROMHDR10PLUS = "videoscreen.hadesdvfromhdr10plus";
++  //! Hades: an HDR Vivid video is sent as native Dolby Vision, with metadata made from its HDR Vivid
++  //! metadata (DVBRIDGE::HdrVividAsDolbyVision())
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVFROMHDRVIVID = "videoscreen.hadesdvfromhdrvivid";
+   //! Hades: which of its own metadata a video with both Dolby Vision and HDR10+ is sent with
+   //! (DVBRIDGE::DualHdr)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDUALHDR = "videoscreen.hadesdualhdr";
+diff --git a/xbmc/utils/HevcSei.cpp b/xbmc/utils/HevcSei.cpp
+index 36a034a..f032dc5 100644
+--- a/xbmc/utils/HevcSei.cpp
++++ b/xbmc/utils/HevcSei.cpp
+@@ -150,6 +150,38 @@ std::optional<const CHevcSei*> CHevcSei::FindHdr10PlusSeiMessage(
+   return {};
+ }
+ 
++std::optional<const CHevcSei*> CHevcSei::FindHdrVividSeiMessage(
++    const std::vector<uint8_t>& buf, const std::vector<CHevcSei>& messages)
++{
++  for (const CHevcSei& sei : messages)
++  {
++    // Hades: a subtraction check cannot wrap around as offset + size can.
++    if (sei.m_payloadType == 4 && sei.m_payloadSize >= 6 &&
++        sei.m_payloadOffset <= buf.size() &&
++        sei.m_payloadSize <= buf.size() - sei.m_payloadOffset)
++    {
++      CBitstreamReader br(buf.data() + sei.m_payloadOffset, sei.m_payloadSize);
++      const auto itu_t_t35_country_code = br.ReadBits(8);
++      const auto itu_t_t35_terminal_provider_code = br.ReadBits(16);
++      const auto itu_t_t35_terminal_provider_oriented_code = br.ReadBits(16);
++
++      if (itu_t_t35_country_code == 0x26 &&
++          itu_t_t35_terminal_provider_code == 0x0004 &&
++          itu_t_t35_terminal_provider_oriented_code == 0x0005)
++      {
++        if (br.AvailableBits() >= 8)
++        {
++          const auto system_start_code = br.ReadBits(8);
++          if (system_start_code >= 1 && system_start_code <= 7)
++            return &sei;
++        }
++      }
++    }
++  }
++
++  return {};
++}
++
+ std::pair<bool, const std::vector<uint8_t>> CHevcSei::RemoveHdr10PlusFromSeiNalu(
+     const uint8_t* inData, const size_t inDataLen)
+ {
+diff --git a/xbmc/utils/HevcSei.h b/xbmc/utils/HevcSei.h
+index 7379c69..a3f4dd2 100644
+--- a/xbmc/utils/HevcSei.h
++++ b/xbmc/utils/HevcSei.h
+@@ -49,6 +49,10 @@ public:
+   static std::optional<const CHevcSei*> FindHdr10PlusSeiMessage(
+       const std::vector<uint8_t>& buf, const std::vector<CHevcSei>& messages);
+ 
++  // Returns an HDR Vivid SEI message if present in the list
++  static std::optional<const CHevcSei*> FindHdrVividSeiMessage(
++      const std::vector<uint8_t>& buf, const std::vector<CHevcSei>& messages);
++
+   // Returns a pair with:
+   //   1) a bool for whether or not the NALU SEI payload contains a HDR10+ SEI message.
+   //   2) a vector of bytes:
+diff --git a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+index 3181a4c..8218897 100644
+--- a/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+@@ -599,7 +599,8 @@ bool DVOutputCanBeChosen()
+     return true;
+   const DVBRIDGE::ChoiceSource source = DVBRIDGE::ChoiceSourceNow();
+   return (source == DVBRIDGE::ChoiceSource::HDR10 || source == DVBRIDGE::ChoiceSource::HDR10PLUS ||
+-          source == DVBRIDGE::ChoiceSource::HLG) &&
++          source == DVBRIDGE::ChoiceSource::HLG ||
++          source == DVBRIDGE::ChoiceSource::HDR_VIVID) &&
+          (DVBRIDGE::NativeOutputAvailable() ||
+           DVBRIDGE::OutputChoiceAvailable(DVBRIDGE::OutputChoice::SDR));
+ }
+@@ -658,12 +659,13 @@ std::vector<IntegerSettingOption> CGUIDialogVideoSettings::DVOutputChoices()
+   if (!DVOutputCanBeChosen())
+     return list;
+   // (the strings of Hades are translated in Estuary: CGUIUtils::GetHadesString())
+-  // Hades: an HDR10, HDR10+ or HLG video: as the settings say, as Dolby Vision (measured from the
+-  // picture, made from its HDR10+ metadata, or converted from HLG) or as Kodi plays it, where the
+-  // display takes native Dolby Vision; and as SDR, where the output would send its HDR
++  // Hades: an HDR10, HDR10+, HLG or HDR Vivid video: as the settings say, as Dolby Vision (measured
++  // from the picture, made from its HDR10+ or HDR Vivid metadata, or converted from HLG) or as Kodi
++  // plays it, where the display takes native Dolby Vision; and as SDR, where the output would send
++  // its HDR
+   const DVBRIDGE::ChoiceSource source = DVBRIDGE::ChoiceSourceNow();
+   if (source == DVBRIDGE::ChoiceSource::HDR10 || source == DVBRIDGE::ChoiceSource::HDR10PLUS ||
+-      source == DVBRIDGE::ChoiceSource::HLG)
++      source == DVBRIDGE::ChoiceSource::HLG || source == DVBRIDGE::ChoiceSource::HDR_VIVID)
+   {
+     list.emplace_back(CGUIUtils::GetHadesString(59822, 51764),
+                       static_cast<int>(OutputChoice::AUTOMATIC));
+@@ -679,6 +681,10 @@ std::vector<IntegerSettingOption> CGUIDialogVideoSettings::DVOutputChoices()
+         DVBRIDGE::OutputChoiceAvailable(OutputChoice::DOLBY_VISION))
+       list.emplace_back(CGUIUtils::GetHadesString(61941, 53941),
+                         static_cast<int>(OutputChoice::DOLBY_VISION));
++    if (source == DVBRIDGE::ChoiceSource::HDR_VIVID &&
++        DVBRIDGE::OutputChoiceAvailable(OutputChoice::DOLBY_VISION))
++      list.emplace_back(CGUIUtils::GetHadesString(64020, 56020),
++                        static_cast<int>(OutputChoice::DOLBY_VISION));
+     if (DVBRIDGE::OutputChoiceAvailable(OutputChoice::KODI))
+       list.emplace_back(CGUIUtils::GetHadesString(59825, 51767),
+                         static_cast<int>(OutputChoice::KODI));
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 46f6dac..535f6c2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -3475,7 +3475,8 @@ std::atomic<int> g_dvStreamProfile{0};
+ std::atomic<bool> g_dvStreamStereo{false};
+ std::atomic<int> g_dvStreamCompatibility{0};
+ // ... and what its Dolby Vision is made from where it is not its own: 1 its HDR10+ metadata
+-// (CDVDStreamInfo::doviFromHdr10Plus), 2 the picture, measured (CDVDStreamInfo::doviMeasured)
++// (CDVDStreamInfo::doviFromHdr10Plus), 2 the picture, measured (CDVDStreamInfo::doviMeasured),
++// 3 its HDR Vivid metadata (CDVDStreamInfo::doviFromHdrVivid)
+ std::atomic<int> g_dvStreamOrigin{0};
+ // Hades: ... and 2 because this output cannot send HDR10 (DVBRIDGE::Hdr10AsDolbyVision()); 3 an
+ // HLG picture converted to PQ and measured (CDVDStreamInfo::doviFromHlg,
+@@ -3593,6 +3594,8 @@ std::string g_dvFileKey;
+ std::atomic<bool> g_dvChoiceKept{false};
+ // Hades: the demuxer found HDR10+ metadata in the video stream that plays (DVBRIDGE::Hdr10PlusFound())
+ std::atomic<bool> g_dvStreamHdr10Plus{false};
++// Hades: the demuxer found HDR Vivid metadata in the video stream that plays (DVBRIDGE::HdrVividFound())
++std::atomic<bool> g_dvStreamHdrVivid{false};
+ // ... and it is coded with the PQ transfer or its HDR type is HDR10 or HDR10+ (VideoStreamOpened())
+ std::atomic<bool> g_dvStreamPq{false};
+ // Hades: ... or with the HLG transfer, or its HDR type is HLG (VideoStreamOpened())
+@@ -3645,8 +3648,9 @@ const char* DVChoiceName(DVBRIDGE::OutputChoice choice)
+          : choice == OutputChoice::KODI ? "no Dolby Vision (as Kodi plays it)"
+          : choice == OutputChoice::MEASURED
+              ? "Dolby Vision measured from the HDR10 picture (in place of its own metadata, if any)"
+-         : choice == OutputChoice::DOLBY_VISION ? "Dolby Vision (for an HDR10+ video, made from "
+-                                                  "its HDR10+ metadata; for one with both, its own)"
++         : choice == OutputChoice::DOLBY_VISION
++             ? "Dolby Vision (for an HDR10+ or HDR Vivid video, made from its metadata; for one "
++               "with both, its own)"
+          : choice == OutputChoice::HDR10PLUS
+              ? "HDR10+, its own metadata (for a video with both: its Dolby Vision left aside)"
+          : choice == OutputChoice::SDR
+@@ -3692,6 +3696,7 @@ void DVBRIDGE::NewVideo()
+   // Hades: the automatic choice of the content mapping v4.0 is made again, once, for this video
+   CDVBridgeGLES::ContentMappingNewVideo();
+   g_dvStreamHdr10Plus = false;
++  g_dvStreamHdrVivid = false;
+   g_dvStreamPq = false;
+   g_dvStreamHlg = false;
+   g_dvHlgTold = false;
+@@ -3798,7 +3803,7 @@ void DVBRIDGE::KeepOutputChoice()
+ DVBRIDGE::ChoiceSource DVBRIDGE::ChoiceSourceNow()
+ {
+   return ChoiceSourceOf(g_dvStreamProfile, g_dvStreamOrigin, g_dvStreamPq, g_dvStreamHdr10Plus,
+-                        g_dvStreamHlg);
++                        g_dvStreamHlg, g_dvStreamHdrVivid);
+ }
+ 
+ void DVBRIDGE::Hdr10PlusFound()
+@@ -3806,6 +3811,11 @@ void DVBRIDGE::Hdr10PlusFound()
+   g_dvStreamHdr10Plus = true;
+ }
+ 
++void DVBRIDGE::HdrVividFound()
++{
++  g_dvStreamHdrVivid = true;
++}
++
+ DVBRIDGE::DualVerdict DVBRIDGE::DualHdr10PlusFound(int profile, int compatibility)
+ {
+   g_dvStreamDual = true;
+@@ -3879,7 +3889,8 @@ void DVBRIDGE::VideoStreamOpened(const CDVDStreamInfo& stream)
+   // Hades: 3D, which native output never carries (StreamIs3D())
+   g_dvStreamStereo = KODI::UTILS::STEREO3D::IsStereo(stream.stereo_mode);
+   g_dvStreamCompatibility = static_cast<int>(stream.dovi.dv_bl_signal_compatibility_id);
+-  g_dvStreamOrigin = stream.doviFromHlg         ? 3
++  g_dvStreamOrigin = stream.doviFromHdrVivid    ? 4
++                     : stream.doviFromHlg       ? 3
+                      : stream.doviMeasured      ? 2
+                      : stream.doviFromHdr10Plus ? 1
+                                                 : 0;
+@@ -3920,7 +3931,7 @@ void DVBRIDGE::VideoStreamOpened(const CDVDStreamInfo& stream)
+                 DVChoiceName(kept));
+     }
+     else
+-      g_dvChoiceKept = !ownDV; // (HDR10 or HDR10+: checked again when it is made Dolby Vision)
++      g_dvChoiceKept = !ownDV; // (HDR10, HDR10+ or HDR Vivid: checked again when it is made Dolby Vision)
+   }
+   std::unique_lock lock(g_dvStreamLabelsLock);
+   g_dvStreamHdr = LabelsStreamHdr(stream.hdrType);
+@@ -4048,7 +4059,7 @@ bool DVBRIDGE::OutputChoiceAvailable(OutputChoice choice)
+   // (Hades: a 3D video has no choice of native Dolby Vision, nor of "as Kodi plays it" that would
+   // be the same as the settings' then: StreamIs3D())
+   if (source == ChoiceSource::HDR10 || source == ChoiceSource::HDR10PLUS ||
+-      source == ChoiceSource::HLG)
++      source == ChoiceSource::HLG || source == ChoiceSource::HDR_VIVID)
+     return choice == OutputChoice::AUTOMATIC || (!StreamIs3D() && NativeOutputAvailable());
+   if (StreamIs3D() && (NativeChoice(choice) || choice == OutputChoice::HDR10PLUS))
+     return false;
+@@ -4416,6 +4427,19 @@ std::string DVBRIDGE::MadeDolbyVisionFromNow()
+                        : "";
+ }
+ 
++bool DVBRIDGE::HdrVividAsDolbyVision()
++{
++  const OutputChoice choice = GetOutputChoice();
++  const bool chosen = choice == OutputChoice::DOLBY_VISION;
++  if (!chosen && (choice != OutputChoice::AUTOMATIC ||
++                  !BoolSetting(SettingsNow(), CSettings::SETTING_VIDEOSCREEN_HADESDVFROMHDRVIVID,
++                               true)))
++    return false;
++  auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  return window && HdrVividAsDolbyVisionFor(
++                       true, true, window->SupportsNativeDVOutput(true));
++}
++
+ bool DVBRIDGE::WantsConversion(const VideoPicture* picture, int toneMapMethod)
+ {
+   // Not by whether this picture has its metadata: one without it is only not reconstructed, and
+@@ -10689,7 +10713,7 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+     // (Hades: an HLG stream sent as Dolby Vision is named as the HLG it is: StreamHdrName())
+     info["hades.src.hdrtype"] = KODI::UTILS::PLAYERINFO::SourceHdrType(
+         KODI::GUILIB::GUIINFO::COREELEC::StreamHdrName(g_dvStreamHdr, g_dvStreamOrigin,
+-                                                       HDR10PlusInVideo()),
++                                                       HDR10PlusInVideo(), g_dvStreamHdrVivid),
+         g_dvStreamRecord.profile, decodedTransfer, HDR10PlusInVideo());
+     if (info["hades.src.hdrtype"] == "dolbyvision" && g_dvStreamRecord.profile != 0)
+       info["hades.src.dv"] = KODI::GUILIB::GUIINFO::COREELEC::FormatStreamDV(g_dvStreamRecord);
+@@ -10754,7 +10778,8 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+     // (Hades: measured because this output cannot send HDR10: DVBRIDGE::Hdr10AsDolbyVision())
+     // (Hades: made from HDR10+, and in Low-Latency mapped by the tone curve of the picture's HDR10+ metadata)
+     if (origin)
+-      info["hades.dv.origin"] = origin == 3   ? "measuredhlg"
++      info["hades.dv.origin"] = origin == 4   ? "hdrvivid"
++                                : origin == 3 ? "measuredhlg"
+                                 : origin == 2 ? (g_dvHdr10Needed ? "measuredauto" : "measured")
+                                 : d.hdr10PlusCurve ? "hdr10pluscurve"
+                                                    : "hdr10plus";
+-- 
+2.43.0
+

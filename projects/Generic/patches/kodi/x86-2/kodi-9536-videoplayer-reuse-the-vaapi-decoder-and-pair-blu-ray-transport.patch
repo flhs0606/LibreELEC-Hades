@@ -1,0 +1,767 @@
+From be680c6507cba0424d9c9d94f15253abec3a0076 Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 1 Dec 2026 13:39:40 +0800
+Subject: [PATCH] VideoPlayer: reuse the VAAPI decoder and pair Blu-ray
+ transport layers
+
+FFmpeg calls get_format() again every few seconds on HEVC streams with
+in-band parameter sets (Dolby Vision Profile 5 carries VPS and PPS with
+varying trailer metadata in every GOP). Kodi destroyed the hardware decoder
+each time, reallocating surfaces, thrashing the DMA-BUF identity cache and
+dropping every reference frame in flight. IHardwareDecoder gains Reopen(),
+which VAAPI implements for a stream of the same size, depth, profile,
+visible shape and chroma, and whose pool still holds the references: only a
+new AVHWFramesContext over the existing surfaces is attached to the codec
+context, and the array of surface ids it owns is freed on its own without
+touching the pool.
+
+UHD Blu-ray Profile 7 puts the base layer on PID 0x1011 and the enhancement
+layer on PID 0x1015. When the PMT has no HDMV registration descriptor (a
+clip remuxed by tsMuxer), libavformat makes no stream group and Kodi played
+the base layer alone as HDR10. DVLayerMerge now looks for that pair among
+the HEVC streams of the program and joins it as Profile 7 with compatibility
+ID 6, only where the sizes, the depth and colour, the program, the frame
+rate and the start-code framing all agree; anything else keeps the old
+rules and a debug line, since two ordinary HEVC tracks are not layers.
+---
+ .../DVDCodecs/Video/DVDVideoCodec.h           |   1 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  16 +
+ .../VideoPlayer/DVDCodecs/Video/VAAPI.cpp     | 434 ++++++++++++------
+ .../cores/VideoPlayer/DVDCodecs/Video/VAAPI.h |   4 +
+ .../VideoPlayer/DVDDemuxers/DVLayerMerge.cpp  | 158 +++++++
+ 5 files changed, 478 insertions(+), 135 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index ccdad71..18e966c 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -383,6 +383,7 @@ public:
+   IHardwareDecoder() = default;
+   ~IHardwareDecoder() override = default;
+   virtual bool Open(AVCodecContext* avctx, AVCodecContext* mainctx, const enum AVPixelFormat) = 0;
++  virtual bool Reopen(AVCodecContext* avctx, AVCodecContext* mainctx, const enum AVPixelFormat fmt) { return false; }
+   virtual CDVDVideoCodec::VCReturn Decode(AVCodecContext* avctx, AVFrame* frame) = 0;
+   virtual bool GetPicture(AVCodecContext* avctx, VideoPicture* picture) = 0;
+   virtual CDVDVideoCodec::VCReturn Check(AVCodecContext* avctx) = 0;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 5f19313..93b190e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -422,6 +422,22 @@ enum AVPixelFormat CDVDVideoCodecFFmpeg::GetFormat(struct AVCodecContext * avctx
+   // hardware decoder de-selected, restore standard ffmpeg
+   if (ctx->HasHardware())
+   {
++    const AVPixelFormat* cur = fmt;
++    while (*cur != AV_PIX_FMT_NONE)
++    {
++      if (ctx->m_pHardware->Reopen(avctx, ctx->m_pCodecContext, *cur))
++      {
++        // Hades: what the player information and the log are read for is the format that the
++        // decoder writes (nv12, p010), not the hardware one it is offered with ("vaapi"): the
++        // software format of the same list ([A-04])
++        const char* software = av_get_pix_fmt_name(avctx->sw_pix_fmt);
++        pixFmtName = software ? software : av_get_pix_fmt_name(*cur);
++        ctx->m_processInfo.SetVideoPixelFormat(pixFmtName ? pixFmtName : "");
++        return *cur;
++      }
++      cur++;
++    }
++
+     ctx->SetHardware(nullptr);
+     avctx->get_buffer2 = avcodec_default_get_buffer2;
+     avctx->slice_flags = 0;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+index fa84d04..b166da1 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+@@ -25,6 +25,7 @@
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+@@ -70,6 +71,48 @@ std::atomic<bool> g_hevcFullPool{false};
+ // ... frames without a surface in a row after which that is taken to be so (about ten seconds at
+ // 60 Hz; a pool that is only busy gives one back within a few frames)
+ constexpr int HEVC_STARVED_FRAMES = 600;
++
++// Hades: what CDecoder::Open() sizes the surface pool for, before the six that a stream keeping
++// its enhancement pictures adds: the DPB of the level of an HEVC stream and a spare
++// (CHevcDpb::References()), the references of an H.264 stream (five at the fewest, sixteen at the
++// most), and the fixed ones of the other codecs, and the spare of six for faulty material.
++// CDecoder::Reopen() takes no stream that needs more surfaces than the pool has (GLM-01).
++int PoolReferences(const AVCodecContext& avctx)
++{
++  int references = 2;
++  switch (avctx.codec_id)
++  {
++    case AV_CODEC_ID_H264:
++      references = std::clamp(avctx.refs > 0 ? avctx.refs : 5, 5, 16);
++      break;
++    case AV_CODEC_ID_HEVC:
++      references = g_hevcFullPool.load(std::memory_order_relaxed)
++                       ? 16
++                       : CHevcDpb::References(avctx.profile, avctx.level, avctx.coded_width,
++                                              avctx.coded_height);
++      break;
++    case AV_CODEC_ID_VP9:
++      references = 8;
++      break;
++    case AV_CODEC_ID_AV1:
++      references = 21;
++      break;
++    default:
++      break;
++  }
++  return references + 6;
++}
++
++// Hades: the software format of the surfaces of a decoder (AVHWFramesContext::sw_format): the one
++// that the decoder writes, as ff_get_format() offers it to get_format() (sw_pix_fmt), or the depth
++// of the stream where that is not known (the pool that ConfigVAAPI() makes is NV12 or P010).
++AVPixelFormat SoftwareFormat(const AVCodecContext& avctx, int bitDepth)
++{
++  const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(avctx.sw_pix_fmt);
++  if (desc && !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL))
++    return avctx.sw_pix_fmt;
++  return bitDepth >= 10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
++}
+ } // namespace
+ 
+ #define NUM_RENDER_PICS 7
+@@ -617,19 +660,7 @@ bool CDecoder::Open(AVCodecContext* avctx, AVCodecContext* mainctx, const enum A
+   m_presentPicture = nullptr;
+   m_getBufferError = 0;
+ 
+-  // Bitstream chroma subsampling, used by HEVC and VP9 dispatch below to
+-  // pick the right VA profile. log2_chroma_{w,h} encodes the subsampling
+-  // factor: (1,1) = 4:2:0, (1,0) = 4:2:2, (0,0) = 4:4:4.
+-  int chroma = 0;
+-  if (const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(avctx->pix_fmt))
+-  {
+-    if (d->log2_chroma_w == 1 && d->log2_chroma_h == 1)
+-      chroma = 420;
+-    else if (d->log2_chroma_w == 1 && d->log2_chroma_h == 0)
+-      chroma = 422;
+-    else if (d->log2_chroma_w == 0 && d->log2_chroma_h == 0)
+-      chroma = 444;
+-  }
++  int chroma = GetChromaSubsampling(avctx);
+ 
+   auto declineUnsupported = [&]
+   {
+@@ -638,128 +669,7 @@ bool CDecoder::Open(AVCodecContext* avctx, AVCodecContext* mainctx, const enum A
+     return false;
+   };
+ 
+-  std::optional<VAProfile> profile;
+-  switch (avctx->codec_id)
+-  {
+-    case AV_CODEC_ID_MPEG2VIDEO:
+-      profile = VAProfileMPEG2Main;
+-      break;
+-    case AV_CODEC_ID_MPEG4:
+-    case AV_CODEC_ID_H263:
+-      profile = VAProfileMPEG4AdvancedSimple;
+-      break;
+-    case AV_CODEC_ID_H264:
+-    {
+-      if (avctx->profile == AV_PROFILE_H264_CONSTRAINED_BASELINE)
+-        profile = VAProfileH264ConstrainedBaseline;
+-#if VA_CHECK_VERSION(1, 18, 0)
+-      else if (avctx->profile == AV_PROFILE_H264_HIGH_10 && m_vaapiConfig.bitDepth == 10 &&
+-               m_capFormats.Supports(AV_PIX_FMT_P010))
+-        profile = VAProfileH264High10;
+-#endif
+-      // Prefer Main when the driver has it, otherwise High (a superset of Main).
+-      else if (avctx->profile == AV_PROFILE_H264_MAIN &&
+-               m_vaapiConfig.context->SupportsProfile(VAProfileH264Main))
+-        profile = VAProfileH264Main;
+-      else
+-        profile = VAProfileH264High;
+-      break;
+-    }
+-    case AV_CODEC_ID_HEVC:
+-    {
+-      // VAAPI HEVC profile naming: VAProfileHEVCMain<N> is N-bit 4:2:0,
+-      // VAProfileHEVCMain422_<N> is N-bit 4:2:2.
+-      if (avctx->profile == AV_PROFILE_HEVC_MAIN_10 && m_capFormats.Supports(AV_PIX_FMT_P010))
+-        profile = VAProfileHEVCMain10;
+-      else if (avctx->profile == AV_PROFILE_HEVC_MAIN)
+-        profile = VAProfileHEVCMain;
+-      else if (avctx->profile == AV_PROFILE_HEVC_REXT && m_vaapiConfig.bitDepth == 12 &&
+-               chroma == 420 &&
+-               (m_capFormats.Supports(AV_PIX_FMT_P012) || m_capFormats.Supports(AV_PIX_FMT_P016)))
+-        profile = VAProfileHEVCMain12;
+-      else if (avctx->profile == AV_PROFILE_HEVC_REXT && m_vaapiConfig.bitDepth == 10 &&
+-               chroma == 422 && m_capFormats.Supports(AV_PIX_FMT_Y210))
+-        profile = VAProfileHEVCMain422_10;
+-      else if (avctx->profile == AV_PROFILE_HEVC_REXT && m_vaapiConfig.bitDepth == 12 &&
+-               chroma == 422 &&
+-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 45, 100)
+-               (m_capFormats.Supports(AV_PIX_FMT_Y212) || m_capFormats.Supports(AV_PIX_FMT_Y216)))
+-#else
+-               m_capFormats.Supports(AV_PIX_FMT_Y212))
+-#endif
+-        profile = VAProfileHEVCMain422_12;
+-      else if (avctx->profile == AV_PROFILE_HEVC_REXT && m_vaapiConfig.bitDepth == 8 &&
+-               chroma == 444 &&
+-               (m_capFormats.Supports(AV_PIX_FMT_VUYA) || m_capFormats.Supports(AV_PIX_FMT_VUYX)))
+-        profile = VAProfileHEVCMain444;
+-      else if (avctx->profile == AV_PROFILE_HEVC_REXT && m_vaapiConfig.bitDepth == 10 &&
+-               chroma == 444 && m_capFormats.Supports(AV_PIX_FMT_XV30))
+-        profile = VAProfileHEVCMain444_10;
+-      else if (avctx->profile == AV_PROFILE_HEVC_REXT && m_vaapiConfig.bitDepth == 12 &&
+-               chroma == 444 &&
+-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 46, 100)
+-               (m_capFormats.Supports(AV_PIX_FMT_XV36) || m_capFormats.Supports(AV_PIX_FMT_XV48)))
+-#else
+-               m_capFormats.Supports(AV_PIX_FMT_XV36))
+-#endif
+-        profile = VAProfileHEVCMain444_12;
+-      break;
+-    }
+-    case AV_CODEC_ID_VP8:
+-      profile = VAProfileVP8Version0_3;
+-      break;
+-    case AV_CODEC_ID_VP9:
+-    {
+-      // VP9 profiles vary chroma subsampling and bit depth orthogonally:
+-      //   Profile 0: 4:2:0  8-bit
+-      //   Profile 1: 4:2:2 / 4:4:4  8-bit
+-      //   Profile 2: 4:2:0  10/12-bit
+-      //   Profile 3: 4:2:2 / 4:4:4  10/12-bit
+-      // VAAPI does not split by chroma; the VP9 profile constants cover both
+-      // 4:2:2 and 4:4:4 inside Profile 1 / Profile 3, with the surface fourcc
+-      // selected per the actual content's pix_fmt. Intel iHD only produces
+-      // 4:4:4 surfaces for VP9 1/3, so 4:2:2 VP9 falls through to SW.
+-      if (avctx->profile == AV_PROFILE_VP9_0)
+-        profile = VAProfileVP9Profile0;
+-      else if (avctx->profile == AV_PROFILE_VP9_2)
+-        profile = VAProfileVP9Profile2;
+-      else if (avctx->profile == AV_PROFILE_VP9_1 && chroma == 444 &&
+-               (m_capFormats.Supports(AV_PIX_FMT_VUYA) || m_capFormats.Supports(AV_PIX_FMT_VUYX)))
+-        profile = VAProfileVP9Profile1;
+-      else if (avctx->profile == AV_PROFILE_VP9_3 && chroma == 444 &&
+-               ((m_vaapiConfig.bitDepth == 10 && m_capFormats.Supports(AV_PIX_FMT_XV30)) ||
+-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 46, 100)
+-                (m_vaapiConfig.bitDepth == 12 && (m_capFormats.Supports(AV_PIX_FMT_XV36) ||
+-                                                  m_capFormats.Supports(AV_PIX_FMT_XV48)))))
+-#else
+-                (m_vaapiConfig.bitDepth == 12 && (m_capFormats.Supports(AV_PIX_FMT_XV36)))))
+-#endif
+-        profile = VAProfileVP9Profile3;
+-      break;
+-    }
+-    case AV_CODEC_ID_WMV3:
+-      profile = VAProfileVC1Main;
+-      break;
+-    case AV_CODEC_ID_VC1:
+-      profile = VAProfileVC1Advanced;
+-      break;
+-    case AV_CODEC_ID_AV1:
+-    {
+-      // AV1 Profile 1 is 4:4:4 only per spec, 8 or 10-bit. Intel iHD (Xe3+)
+-      // outputs AYUV (8-bit) or Y410 (10-bit) for this profile.
+-      if (avctx->profile == AV_PROFILE_AV1_MAIN)
+-        profile = VAProfileAV1Profile0;
+-      else if (avctx->profile == AV_PROFILE_AV1_HIGH && m_vaapiConfig.bitDepth == 8 &&
+-               (m_capFormats.Supports(AV_PIX_FMT_VUYA) || m_capFormats.Supports(AV_PIX_FMT_VUYX)))
+-        profile = VAProfileAV1Profile1;
+-      else if (avctx->profile == AV_PROFILE_AV1_HIGH && m_vaapiConfig.bitDepth == 10 &&
+-               m_capFormats.Supports(AV_PIX_FMT_XV30))
+-        profile = VAProfileAV1Profile1;
+-      break;
+-    }
+-    default:
+-      return false;
+-  }
++  std::optional<VAProfile> profile = DetermineProfile(avctx, m_vaapiConfig.bitDepth);
+ 
+   if (!profile || !m_vaapiConfig.context->SupportsProfile(*profile))
+     return declineUnsupported();
+@@ -887,6 +797,260 @@ bool CDecoder::Open(AVCodecContext* avctx, AVCodecContext* mainctx, const enum A
+   return true;
+ }
+ 
++bool CDecoder::Reopen(AVCodecContext* avctx, AVCodecContext* mainctx, const enum AVPixelFormat fmt)
++{
++  if (fmt != AV_PIX_FMT_VAAPI)
++    return false;
++
++  std::unique_lock lock(m_DecoderSection);
++
++  if (m_DisplayState != VAAPI_OPEN || !m_vaapiConfigured || !m_deviceRef)
++    return false;
++
++  if (avctx->coded_width <= 0 || avctx->coded_height <= 0)
++    return false;
++
++  // Hades: the surface pool is the one that the decoder that opened made for the size of its
++  // pictures, their depth and their profile (Open()): a stream of another size, another depth or
++  // another profile is not that stream, and it makes a decoder and a pool of its own.
++  if (m_vaapiConfig.surfaceWidth != avctx->coded_width ||
++      m_vaapiConfig.surfaceHeight != avctx->coded_height)
++    return false;
++
++  const int bitDepth = VAAPI::StreamBitDepth(*avctx);
++  if (m_vaapiConfig.bitDepth != bitDepth)
++    return false;
++
++  // Hades: the visible size of the picture and its shape are what the output was made with (the
++  // COutput, the buffers that the renderer draws): a frame that is cropped or shaped otherwise
++  // would be drawn through buffers of the old crop, off the picture on screen, and writing the new
++  // ones here is a race with the thread that draws them. Such a frame goes through Open(), which
++  // makes the output again (GLM-02).
++  if (avctx->width > 0 && avctx->height > 0 &&
++      (avctx->width != m_vaapiConfig.vidWidth || avctx->height != m_vaapiConfig.vidHeight))
++    return false;
++  if (avctx->sample_aspect_ratio.num > 0 && avctx->sample_aspect_ratio.den > 0 &&
++      av_cmp_q(avctx->sample_aspect_ratio, m_vaapiConfig.aspect) != 0)
++    return false;
++
++  // Hades: the chroma of what the decoder writes (GLM-01). The descriptor of a hardware pixel
++  // format says nothing of it (GetChromaSubsampling() reads the software one), and the H.264
++  // decoder of VAAPI writes 4:2:0 only, High 10 included: another subsampling is a decoder of its
++  // own, which Open() takes as it can or declines.
++  const int chroma = GetChromaSubsampling(avctx);
++  if (avctx->codec_id == AV_CODEC_ID_H264 && chroma != 420)
++    return false;
++
++  std::optional<VAProfile> profile = DetermineProfile(avctx, bitDepth);
++  if (!profile || *profile != m_vaapiConfig.profile)
++    return false;
++
++  // Hades: and the pool must hold the pictures that this stream keeps in flight - the DPB of its
++  // level, which can rise between parameter sets, and the spare that Open() adds to it (GLM-01).
++  // A stream that needs more surfaces than the pool has starves for them: the surface that another
++  // picture still holds is never given back, and the decoder is left waiting for one.
++  if (static_cast<uint32_t>(PoolReferences(*avctx)) > m_vaapiConfig.maxReferences)
++    return false;
++
++  const int surfaces = m_videoSurfaces.Size();
++  if (surfaces <= 0)
++    return false;
++
++  AVBufferRef* framesRef = av_hwframe_ctx_alloc(m_deviceRef.get());
++  if (!framesRef)
++  {
++    CLog::Log(LOGERROR, "VAAPI::Reopen - failed to allocate hwframe ctx");
++    return false;
++  }
++
++  AVHWFramesContext* framesCtx = reinterpret_cast<AVHWFramesContext*>(framesRef->data);
++  AVVAAPIFramesContext* vaapiFramesCtx = reinterpret_cast<AVVAAPIFramesContext*>(framesCtx->hwctx);
++  VASurfaceID* surfaceIds =
++      static_cast<VASurfaceID*>(av_malloc(surfaces * sizeof(VASurfaceID)));
++  if (!surfaceIds)
++  {
++    av_buffer_unref(&framesRef);
++    return false;
++  }
++
++  for (int i = 0; i < surfaces; ++i)
++    surfaceIds[i] = m_videoSurfaces.GetAtIndex(i);
++
++  vaapiFramesCtx->nb_attributes = 0;
++  vaapiFramesCtx->nb_surfaces = surfaces;
++  vaapiFramesCtx->surface_ids = surfaceIds;
++  framesCtx->format = AV_PIX_FMT_VAAPI;
++  // Hades: the format of the surfaces that the context carries. The one that Open() makes leaves it
++  // out, as ffmpeg fills it in for the contexts that it makes itself: ff_decode_get_hw_frames_ctx()
++  // returns at once for one that is handed to it, and a frames context without it cannot describe
++  // what it carries (GLB-02).
++  framesCtx->sw_format = SoftwareFormat(*avctx, bitDepth);
++  framesCtx->width = avctx->coded_width;
++  framesCtx->height = avctx->coded_height;
++  // Hades: the surface ids are the pool's (CVideoSurfaces), not this context's: the callback
++  // releases the array that carries them, and never a surface. av_freep() leaves a null pointer
++  // alone, so it does no harm where vaapi_frames_uninit() has freed the array first (GLB-02).
++  framesCtx->free = [](AVHWFramesContext* ctx)
++  {
++    if (ctx && ctx->hwctx)
++      av_freep(&reinterpret_cast<AVVAAPIFramesContext*>(ctx->hwctx)->surface_ids);
++  };
++
++  av_buffer_unref(&avctx->hw_frames_ctx);
++  avctx->hw_frames_ctx = framesRef;
++  avctx->get_buffer2 = CDecoder::FFGetBuffer;
++  avctx->slice_flags = SLICE_FLAG_CODED_ORDER | SLICE_FLAG_ALLOW_FIELD;
++
++  CLog::Log(LOGDEBUG, LOGVIDEO,
++            "VAAPI::Reopen - reused the decoder that plays ({}x{}, {} surfaces, profile {}, {})",
++            avctx->coded_width, avctx->coded_height, surfaces,
++            static_cast<int>(m_vaapiConfig.profile), av_get_pix_fmt_name(framesCtx->sw_format));
++  return true;
++}
++
++int CDecoder::GetChromaSubsampling(const AVCodecContext* avctx)
++{
++  if (!avctx)
++    return 0;
++  // Hades: the software format of the list that get_format() is offered, which ff_get_format()
++  // sets (sw_pix_fmt), first: at the time a decoder opens, pix_fmt is AV_PIX_FMT_VAAPI, whose
++  // descriptor reads as 4:4:4 and says nothing of what the decoder writes (GLM-01). A hardware
++  // format is skipped either way.
++  const AVPixelFormat formats[] = {avctx->sw_pix_fmt, avctx->pix_fmt};
++  for (const AVPixelFormat format : formats)
++  {
++    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(format);
++    if (!d || (d->flags & AV_PIX_FMT_FLAG_HWACCEL))
++      continue;
++    if (d->log2_chroma_w == 1 && d->log2_chroma_h == 1)
++      return 420;
++    if (d->log2_chroma_w == 1 && d->log2_chroma_h == 0)
++      return 422;
++    if (d->log2_chroma_w == 0 && d->log2_chroma_h == 0)
++      return 444;
++  }
++  return 0;
++}
++
++std::optional<VAProfile> CDecoder::DetermineProfile(AVCodecContext* avctx, int bitDepth)
++{
++  int chroma = GetChromaSubsampling(avctx);
++
++  std::optional<VAProfile> profile;
++  switch (avctx->codec_id)
++  {
++    case AV_CODEC_ID_MPEG2VIDEO:
++      profile = VAProfileMPEG2Main;
++      break;
++    case AV_CODEC_ID_MPEG4:
++    case AV_CODEC_ID_H263:
++      profile = VAProfileMPEG4AdvancedSimple;
++      break;
++    case AV_CODEC_ID_H264:
++    {
++      if (avctx->profile == AV_PROFILE_H264_CONSTRAINED_BASELINE)
++        profile = VAProfileH264ConstrainedBaseline;
++#if VA_CHECK_VERSION(1, 18, 0)
++      else if (avctx->profile == AV_PROFILE_H264_HIGH_10 && bitDepth == 10 &&
++               m_capFormats.Supports(AV_PIX_FMT_P010))
++        profile = VAProfileH264High10;
++#endif
++      // Prefer Main when the driver has it, otherwise High (a superset of Main).
++      else if (avctx->profile == AV_PROFILE_H264_MAIN &&
++               m_vaapiConfig.context && m_vaapiConfig.context->SupportsProfile(VAProfileH264Main))
++        profile = VAProfileH264Main;
++      else
++        profile = VAProfileH264High;
++      break;
++    }
++    case AV_CODEC_ID_HEVC:
++    {
++      // VAAPI HEVC profile naming: VAProfileHEVCMain<N> is N-bit 4:2:0,
++      // VAProfileHEVCMain422_<N> is N-bit 4:2:2.
++      if (avctx->profile == AV_PROFILE_HEVC_MAIN_10 && m_capFormats.Supports(AV_PIX_FMT_P010))
++        profile = VAProfileHEVCMain10;
++      else if (avctx->profile == AV_PROFILE_HEVC_MAIN)
++        profile = VAProfileHEVCMain;
++      else if (avctx->profile == AV_PROFILE_HEVC_REXT && bitDepth == 12 &&
++               chroma == 420 &&
++               (m_capFormats.Supports(AV_PIX_FMT_P012) || m_capFormats.Supports(AV_PIX_FMT_P016)))
++        profile = VAProfileHEVCMain12;
++      else if (avctx->profile == AV_PROFILE_HEVC_REXT && bitDepth == 10 &&
++               chroma == 422 && m_capFormats.Supports(AV_PIX_FMT_Y210))
++        profile = VAProfileHEVCMain422_10;
++      else if (avctx->profile == AV_PROFILE_HEVC_REXT && bitDepth == 12 &&
++               chroma == 422 &&
++#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 45, 100)
++               (m_capFormats.Supports(AV_PIX_FMT_Y212) || m_capFormats.Supports(AV_PIX_FMT_Y216)))
++#else
++               m_capFormats.Supports(AV_PIX_FMT_Y212))
++#endif
++        profile = VAProfileHEVCMain422_12;
++      else if (avctx->profile == AV_PROFILE_HEVC_REXT && bitDepth == 8 &&
++               chroma == 444 &&
++               (m_capFormats.Supports(AV_PIX_FMT_VUYA) || m_capFormats.Supports(AV_PIX_FMT_VUYX)))
++        profile = VAProfileHEVCMain444;
++      else if (avctx->profile == AV_PROFILE_HEVC_REXT && bitDepth == 10 &&
++               chroma == 444 && m_capFormats.Supports(AV_PIX_FMT_XV30))
++        profile = VAProfileHEVCMain444_10;
++      else if (avctx->profile == AV_PROFILE_HEVC_REXT && bitDepth == 12 &&
++               chroma == 444 &&
++#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 46, 100)
++               (m_capFormats.Supports(AV_PIX_FMT_XV36) || m_capFormats.Supports(AV_PIX_FMT_XV48)))
++#else
++               m_capFormats.Supports(AV_PIX_FMT_XV36))
++#endif
++        profile = VAProfileHEVCMain444_12;
++      break;
++    }
++    case AV_CODEC_ID_VP8:
++      profile = VAProfileVP8Version0_3;
++      break;
++    case AV_CODEC_ID_VP9:
++    {
++      if (avctx->profile == AV_PROFILE_VP9_0)
++        profile = VAProfileVP9Profile0;
++      else if (avctx->profile == AV_PROFILE_VP9_2)
++        profile = VAProfileVP9Profile2;
++      else if (avctx->profile == AV_PROFILE_VP9_1 && chroma == 444 &&
++               (m_capFormats.Supports(AV_PIX_FMT_VUYA) || m_capFormats.Supports(AV_PIX_FMT_VUYX)))
++        profile = VAProfileVP9Profile1;
++      else if (avctx->profile == AV_PROFILE_VP9_3 && chroma == 444 &&
++               ((bitDepth == 10 && m_capFormats.Supports(AV_PIX_FMT_XV30)) ||
++#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(59, 46, 100)
++                (bitDepth == 12 && (m_capFormats.Supports(AV_PIX_FMT_XV36) ||
++                                    m_capFormats.Supports(AV_PIX_FMT_XV48)))))
++#else
++                (bitDepth == 12 && (m_capFormats.Supports(AV_PIX_FMT_XV36)))))
++#endif
++        profile = VAProfileVP9Profile3;
++      break;
++    }
++    case AV_CODEC_ID_WMV3:
++      profile = VAProfileVC1Main;
++      break;
++    case AV_CODEC_ID_VC1:
++      profile = VAProfileVC1Advanced;
++      break;
++    case AV_CODEC_ID_AV1:
++    {
++      if (avctx->profile == AV_PROFILE_AV1_MAIN)
++        profile = VAProfileAV1Profile0;
++      else if (avctx->profile == AV_PROFILE_AV1_HIGH && bitDepth == 8 &&
++               (m_capFormats.Supports(AV_PIX_FMT_VUYA) || m_capFormats.Supports(AV_PIX_FMT_VUYX)))
++        profile = VAProfileAV1Profile1;
++      else if (avctx->profile == AV_PROFILE_AV1_HIGH && bitDepth == 10 &&
++               m_capFormats.Supports(AV_PIX_FMT_XV30))
++        profile = VAProfileAV1Profile1;
++      break;
++    }
++    default:
++      break;
++  }
++
++  return profile;
++}
++
+ void CDecoder::Close()
+ {
+   CLog::Log(LOGINFO, "VAAPI::{}", __FUNCTION__);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+index f8b0fe1..4ed17d8 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+@@ -25,6 +25,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <utility>
+@@ -555,6 +556,7 @@ public:
+   ~CDecoder() override;
+ 
+   bool Open (AVCodecContext* avctx, AVCodecContext* mainctx, const enum AVPixelFormat) override;
++  bool Reopen(AVCodecContext* avctx, AVCodecContext* mainctx, const enum AVPixelFormat fmt) override;
+   CDVDVideoCodec::VCReturn Decode (AVCodecContext* avctx, AVFrame* frame) override;
+   bool GetPicture(AVCodecContext* avctx, VideoPicture* picture) override;
+   void Reset() override;
+@@ -587,6 +589,8 @@ protected:
+   void ReturnRenderPicture(CVaapiRenderPicture *renderPic);
+   long ReleasePicReference();
+   bool CheckSuccess(VAStatus status, const std::string& function);
++  int GetChromaSubsampling(const AVCodecContext* avctx);
++  std::optional<VAProfile> DetermineProfile(AVCodecContext* avctx, int bitDepth);
+ 
+   enum EDisplayState
+   { VAAPI_OPEN
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
+index 630e31c..ca6b3f1 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
+@@ -11,6 +11,7 @@
+ #include "StreamGroupStreams.h"
+ 
+ #include "dvbridge_probe.h"
++#include "utils/log.h"
+ 
+ #include <algorithm>
+ #include <charconv>
+@@ -29,6 +30,7 @@ extern "C"
+ #include <libavutil/dict.h>
+ #include <libavutil/mathematics.h>
+ #include <libavutil/mem.h>
++#include <libavutil/pixdesc.h>
+ }
+ 
+ namespace
+@@ -150,6 +152,57 @@ bool KnownTimeBase(AVRational a)
+ {
+   return a.num > 0 && a.den > 0;
+ }
++
++// Hades: whether a track is the base layer of a UHD Blu-ray: 10-bit HEVC Main 10, 4:2:0. The
++// profile says it; the format, where the parser has filled it in, says how deep it is.
++bool Main10(const AVCodecParameters* parameters)
++{
++  if (!parameters || parameters->codec_id != AV_CODEC_ID_HEVC ||
++      parameters->profile != AV_PROFILE_HEVC_MAIN_10)
++    return false;
++  const AVPixFmtDescriptor* desc =
++      av_pix_fmt_desc_get(static_cast<AVPixelFormat>(parameters->format));
++  if (!desc || (desc->flags & AV_PIX_FMT_FLAG_HWACCEL))
++    return true; // (not known before the first packet: the profile says it)
++  return desc->comp[0].depth == 10 && desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1;
++}
++
++// Hades: whether a track carries a Dolby Vision configuration record of its own - the descriptor
++// of a transport stream, or the record of a container. A base layer that has one is a Dolby Vision
++// stream of a track, whole: libavformat groups it, and a second HEVC track next to it is none of
++// its layers.
++bool HasDoviConf(const AVCodecParameters* parameters)
++{
++  return parameters && av_packet_side_data_get(parameters->coded_side_data,
++                                              parameters->nb_coded_side_data,
++                                              AV_PKT_DATA_DOVI_CONF) != nullptr;
++}
++
++// Hades: whether two tracks play in the same program. An MPTS carries several, and the base layer
++// of one with the enhancement layer of another is no pair; a stream without a program table says
++// nothing of them, and they are taken to be of one.
++bool SameProgram(const AVFormatContext* context, const AVStream* a, const AVStream* b)
++{
++  if (context->nb_programs == 0)
++    return true;
++  for (unsigned int p = 0; p < context->nb_programs; ++p)
++  {
++    const AVProgram* program = context->programs[p];
++    if (!program)
++      continue;
++    bool hasA = false;
++    bool hasB = false;
++    for (unsigned int i = 0; i < program->nb_stream_indexes; ++i)
++    {
++      const unsigned int index = program->stream_index[i];
++      hasA |= index == static_cast<unsigned int>(a->index);
++      hasB |= index == static_cast<unsigned int>(b->index);
++    }
++    if (hasA && hasB)
++      return true;
++  }
++  return false;
++}
+ } // unnamed namespace
+ 
+ int CDVLayerMerge::LengthSize(const AVCodecParameters* parameters)
+@@ -391,6 +444,111 @@ CDVLayerMerge::Layers CDVLayerMerge::Find(AVFormatContext* context, unsigned int
+     return refused;
+   if (groups > reversed)
+     return refused;
++  if (container == Container::TRANSPORT_STREAM)
++  {
++    // The discs themselves have no Dolby Vision descriptor: libavformat knows the pair by the
++    // stream numbers (PIDs 0x1011 and 0x1015) that the Blu-ray format gives to the two layers.
++    // Where it made no group of them (a PMT without the "HDMV" registration descriptor, as a clip
++    // remuxed by tsMuxer has it), the pair is looked for among the streams of the program, and
++    // joined only where nothing of it is in doubt: two ordinary HEVC tracks of a transport stream
++    // (a PiP, a second angle) are not the layers of a Dolby Vision film, and joining them would
++    // play the second track's pictures as if they were the film (GLM-03).
++    //
++    // A track of another size, of another depth or colour, of another rate, of another program, or
++    // a base layer that already says what it is by a record of its own, is no layer of this pair:
++    // the pair is left to the rules below, with a line at the debug level - not with a structural
++    // error, which is for what the container itself says is wrong (A-07).
++    AVStream* base = nullptr;
++    AVStream* enhancement = nullptr;
++    unsigned int bases = 0;
++    unsigned int enhancements = 0;
++    for (unsigned int i = 0; i < context->nb_streams; ++i)
++    {
++      AVStream* stream = context->streams[i];
++      if (!stream || !stream->codecpar || stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
++          stream->codecpar->codec_id != AV_CODEC_ID_HEVC ||
++          (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) || !played(stream))
++        continue;
++      if (stream->id == 0x1011)
++      {
++        base = stream;
++        ++bases;
++      }
++      else if (stream->id == 0x1015)
++      {
++        enhancement = stream;
++        ++enhancements;
++      }
++    }
++    if (bases == 1 && enhancements == 1)
++    {
++      const AVCodecParameters* b = base->codecpar;
++      const AVCodecParameters* e = enhancement->codecpar;
++      // (the sizes first: EnhancementSize() takes a track without one for the layer of anything)
++      const char* why = nullptr;
++      if (b->width <= 0 || b->height <= 0 || e->width <= 0 || e->height <= 0)
++        why = "a track of the stream numbers of the layers has no picture size";
++      else if (!EnhancementSize(b->width, b->height, e->width, e->height))
++        why = "the second track has not the size of an enhancement layer";
++      else if (!Main10(b))
++        why = "the base layer is not 10-bit 4:2:0 HEVC Main 10";
++      else if (b->color_trc != AVCOL_TRC_SMPTE2084 || b->color_primaries != AVCOL_PRI_BT2020)
++        why = "the base layer does not say PQ and BT.2020";
++      else if (HasDoviConf(b))
++        why = "the base layer carries a Dolby Vision record of its own";
++      else if (!SameProgram(context, base, enhancement))
++        why = "the tracks are not of the same program";
++
++      AVRational rate = av_guess_frame_rate(context, base, nullptr);
++      if (!why && KnownTimeBase(rate))
++      {
++        // (a second track whose packets have no timestamps yet says nothing of its rate: the base
++        // layer's stands for it)
++        const AVRational enhancementRate = av_guess_frame_rate(context, enhancement, nullptr);
++        if (KnownTimeBase(enhancementRate) && av_cmp_q(rate, enhancementRate) != 0)
++          why = "the tracks are not of the same frame rate";
++      }
++
++      Layers layers;
++      if (!why)
++      {
++        layers.container = container;
++        layers.base = base->index;
++        layers.enhancement = enhancement->index;
++        // (the rate of the base layer, or none: the level that the record is made with is 0 then)
++        layers.rate = KnownTimeBase(rate) ? rate : AVRational{0, 1};
++        layers.baseLengthSize = LengthSize(b);
++        layers.enhancementLengthSize = LengthSize(e);
++        // (a transport stream frames its units with start codes; a record where they belong says
++        // that the track is not one of this container, and it is no layer of this pair)
++        if (layers.baseLengthSize != 0 || layers.enhancementLengthSize != 0)
++          why = "the units of a track are not framed with start codes";
++      }
++      if (!why)
++      {
++        layers.decodingTimes = true;
++        layers.record.dv_version_major = 1;
++        layers.record.dv_version_minor = 0;
++        layers.record.dv_profile = 7;
++        layers.record.dv_level = Level(b->width, b->height, layers.rate);
++        layers.record.rpu_present_flag = 1;
++        layers.record.el_present_flag = 1;
++        layers.record.bl_present_flag = 1;
++        layers.record.dv_bl_signal_compatibility_id = 6; // the base layer of a Blu-ray is HDR10
++        layers.record.dv_md_compression = AV_DOVI_COMPRESSION_NONE;
++        layers.result = Layers::Result::JOINED;
++        return layers;
++      }
++      CLog::Log(LOGDEBUG, "CDVLayerMerge: no Blu-ray pair of layers in the stream numbers 0x1011 "
++                          "and 0x1015: {}",
++                why);
++    }
++    else if (bases != 0 || enhancements != 0)
++      CLog::Log(LOGDEBUG,
++                "CDVLayerMerge: no Blu-ray pair of layers in the stream numbers 0x1011 and 0x1015: "
++                "{} track(s) of one, {} of the other",
++                bases, enhancements);
++  }
+   if (container != Container::MATROSKA)
+   {
+     refused.reason = container == Container::MP4
+-- 
+2.43.0
+
