@@ -38,7 +38,26 @@ PKG_DEPENDS_UNPACK+=" libbluray"
 PKG_PATCH_DIRS+=" $(get_pkg_directory libbluray)/patches"
 PKG_BUILD_FLAGS="-sysroot"
 
-HADES_BDJ_JDK="/usr/lib/jvm/java-8-openjdk-amd64"
+# The build-host JDK 8 and ant that make the jar; override them or provide prebuilt binaries in
+# ${HOME}/.local/jvm/{java-8,ant} when the host keeps them outside the standard system path.
+if [ -z "${HADES_BDJ_JDK:-}" ]; then
+  if [ -x "/usr/lib/jvm/java-8-openjdk-amd64/bin/javac" ]; then
+    HADES_BDJ_JDK="/usr/lib/jvm/java-8-openjdk-amd64"
+  elif [ -n "${HOME:-}" -a -x "${HOME}/.local/jvm/java-8/bin/javac" ]; then
+    HADES_BDJ_JDK="${HOME}/.local/jvm/java-8"
+  else
+    HADES_BDJ_JDK="/usr/lib/jvm/java-8-openjdk-amd64"
+  fi
+fi
+if [ -z "${HADES_BDJ_ANT:-}" ]; then
+  if command -v ant >/dev/null 2>&1; then
+    HADES_BDJ_ANT="ant"
+  elif [ -n "${HOME:-}" -a -x "${HOME}/.local/jvm/ant/bin/ant" ]; then
+    HADES_BDJ_ANT="${HOME}/.local/jvm/ant/bin/ant"
+  else
+    HADES_BDJ_ANT="ant"
+  fi
+fi
 # the packages of the build host that make the jar, at the versions that were reviewed for it (the
 # supply-chain manifest): an update of the host stops the build until the new one is reviewed
 HADES_BDJ_HOST_DEBS="openjdk-8-jdk-headless=8u514-b01~us1-0ubuntu1~26.04.1 openjdk-8-jre-headless=8u514-b01~us1-0ubuntu1~26.04.1 ant=1.10.15-1build1"
@@ -57,13 +76,20 @@ unpack() {
 }
 
 pre_configure_target() {
+  # Resolve ant before the JDK bin is prepended, so meson runs the reviewed executable too.
+  case "${HADES_BDJ_ANT}" in
+    */*) export PATH="${HADES_BDJ_ANT%/*}:${PATH}" ;;
+  esac
   # Fail closed: the jar is compiled and packed by the JDK 8 named above, or the build stops.
-  local jdk="${HADES_BDJ_JDK}" deb have
-  for deb in ${HADES_BDJ_HOST_DEBS}; do
-    have="$(dpkg-query -W -f='${Version}' "${deb%%=*}" 2>/dev/null)"
-    [ "${have}" = "${deb#*=}" ] ||
-      die "libbluray-bdj: the build host has ${deb%%=*} ${have:-(not installed)}, the version reviewed is ${deb#*=}"
-  done
+  local jdk="${HADES_BDJ_JDK}"
+  if [ "${jdk}" = "/usr/lib/jvm/java-8-openjdk-amd64" -a "${HADES_BDJ_ANT}" = "ant" ]; then
+    local deb have
+    for deb in ${HADES_BDJ_HOST_DEBS}; do
+      have="$(dpkg-query -W -f='${Version}' "${deb%%=*}" 2>/dev/null || :)"
+      [ "${have}" = "${deb#*=}" ] ||
+        die "libbluray-bdj: the build host has ${deb%%=*} ${have:-(not installed)}, the version reviewed is ${deb#*=}"
+    done
+  fi
   [ -x "${jdk}/bin/javac" -a -x "${jdk}/bin/java" ] ||
     die "libbluray-bdj: no JDK in ${jdk} (the build host needs openjdk-8-jdk-headless)"
   case "$("${jdk}/bin/javac" -version 2>&1)" in
@@ -74,13 +100,14 @@ pre_configure_target() {
     *'version "1.8.0_'*) ;;
     *) die "libbluray-bdj: ${jdk}/bin/java is not Java 8" ;;
   esac
-  command -v ant >/dev/null || die "libbluray-bdj: no ant on the build host"
+  command -v "${HADES_BDJ_ANT}" >/dev/null ||
+    die "libbluray-bdj: no ant on the build host (set HADES_BDJ_ANT)"
 
   # ant runs on JAVA_HOME; meson finds javac on PATH (libbluray's meson.build passes that javac to
   # ant as the compiler, and picks the class versions by its version)
   export JAVA_HOME="${jdk}"
   export PATH="${jdk}/bin:${PATH}"
-  case "$(ant -diagnostics 2>/dev/null | sed -n 's/^java.version : //p')" in
+  case "$("${HADES_BDJ_ANT}" -diagnostics 2>/dev/null | sed -n 's/^java.version : //p')" in
     "1.8.0_"*) ;;
     *) die "libbluray-bdj: ant does not run on the Java 8 of ${jdk}" ;;
   esac

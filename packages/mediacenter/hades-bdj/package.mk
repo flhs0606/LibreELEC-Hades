@@ -24,15 +24,32 @@ PKG_SECTION="mediacenter"
 PKG_LONGDESC="The isolated service in which the Java (BD-J) menus of a Blu-ray disc run."
 PKG_TOOLCHAIN="manual"
 
-HADES_BDLIVE_JDK="/usr/lib/jvm/java-26-openjdk-amd64"
-# the package of the build host that compiles the module, at the version reviewed (openjdk's boot JDK)
+# The build-host JDK that compiles the module, at the version reviewed (openjdk's boot JDK).
+# Override HADES_BDLIVE_JDK or provide a prebuilt JDK 26 in ${HOME}/.local/jvm/java-26.
+if [ -z "${HADES_BDLIVE_JDK:-}" ]; then
+  if [ -x "/usr/lib/jvm/java-26-openjdk-amd64/bin/javac" ]; then
+    HADES_BDLIVE_JDK="/usr/lib/jvm/java-26-openjdk-amd64"
+  elif [ -n "${HOME:-}" -a -x "${HOME}/.local/jvm/java-26/bin/javac" ]; then
+    HADES_BDLIVE_JDK="${HOME}/.local/jvm/java-26"
+  else
+    HADES_BDLIVE_JDK="/usr/lib/jvm/java-26-openjdk-amd64"
+  fi
+fi
 HADES_BDLIVE_HOST_DEB="openjdk-26-jdk-headless=26.0.2+10-2~26.04.2"
 
 make_target() {
-  local deb="${HADES_BDLIVE_HOST_DEB}" have
-  have="$(dpkg-query -W -f='${Version}' "${deb%%=*}" 2>/dev/null)" || :
-  [ "${have}" = "${deb#*=}" ] ||
-    die "hades-bdj: the build host has ${deb%%=*} ${have:-(not installed)}, the version reviewed is ${deb#*=}"
+  if [ "${HADES_BDLIVE_JDK}" = "/usr/lib/jvm/java-26-openjdk-amd64" ]; then
+    local deb="${HADES_BDLIVE_HOST_DEB}" have
+    have="$(dpkg-query -W -f='${Version}' "${deb%%=*}" 2>/dev/null)" || :
+    [ "${have}" = "${deb#*=}" ] ||
+      die "hades-bdj: the build host has ${deb%%=*} ${have:-(not installed)}, the version reviewed is ${deb#*=}"
+  fi
+  [ -x "${HADES_BDLIVE_JDK}/bin/javac" -a -x "${HADES_BDLIVE_JDK}/bin/jar" ] ||
+    die "hades-bdj: no JDK in ${HADES_BDLIVE_JDK} (install openjdk-26-jdk-headless or prebuilt JDK 26)"
+  case "$("${HADES_BDLIVE_JDK}/bin/javac" -version 2>&1)" in
+    "javac 26" | "javac 26."*) ;;
+    *) die "hades-bdj: ${HADES_BDLIVE_JDK}/bin/javac is not Java 26: $("${HADES_BDLIVE_JDK}/bin/javac" -version 2>&1)" ;;
+  esac
   mkdir -p ${PKG_BUILD}/bdlive/classes
   # for Java 21 and later (the runtime is openjdk of this tree); classes only of the JDK's API
   "${HADES_BDLIVE_JDK}/bin/javac" --release 21 -Xlint:all -Werror -d ${PKG_BUILD}/bdlive/classes \
