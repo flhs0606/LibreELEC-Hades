@@ -313,6 +313,15 @@ build() {
     case $t in
       p5always) $CXX $SAN -I $K/$VP -I $X $S/policy/p5always_test.cpp -o $D/t ;;
       policy) $CXX ${WERR:-} -I $K/$VP -I $X $S/policy/policy_test.cpp -o $D/t ;;
+      hdrvivid_policy) ff=$(ffinc) &&
+                         gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -Wno-unused-function -I$FF/include -I$K/tools/dvbridge \
+                           -c $K/tools/dvbridge/dvbridge_hdrvivid.c -o $D/hv.o &&
+                         gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -Wno-unused-function -I$FF/include -I$K/tools/dvbridge \
+                           -c $K/tools/dvbridge/dvbridge_hdr10plus.c -o $D/h10.o &&
+                         $CXX $SAN -DKODI_TREE="\"$K\"" -I$K/$VP -I$X -I$K/tools/dvbridge -isystem $ff \
+                           $S/policy/hdrvivid_test.cpp $X/cores/VideoPlayer/DVDDemuxers/DVHdrVivid.cpp \
+                           $X/utils/HevcSei.cpp $X/utils/BitstreamReader.cpp $D/hv.o $D/h10.o \
+                           $FF/lib/libavutil.a -lm -lpthread -o $D/t ;;
       # (Hades 1.2.3: "Play HDR10+ videos as Dolby Vision" in the source: the setting, its take-over and its readers)
       hdr10plus_src) cp $S/policy/hdr10plus_src.py $D/t ;;
       videopasses_missed|videopasses) $CXX ${WERR:-} $SAN -I $X/application $S/policy/${t}_test.cpp -o $D/t ;;
@@ -793,9 +802,10 @@ stage_existing() {
 }
 stage_policy() {
   # (widths: those strings where Estuary shows them, measured with its fonts by Pillow)
-  check p5always policy hdr10plus_src videopasses_missed videopasses dvconvert reachable gap_policy dualhdr anyhz strings widths
+  FF=$(rg_ff_bridge) || rg_fail "FFmpeg not built"
+  check p5always policy hdr10plus_src hdrvivid_policy videopasses_missed videopasses dvconvert reachable gap_policy dualhdr anyhz strings widths
   must_fail reachable-old-rule 6
-  mutants p5always policy hdr10plus_src videopasses_missed videopasses dvconvert reachable gap_policy dualhdr anyhz strings \
+  mutants p5always policy hdr10plus_src hdrvivid_policy videopasses_missed videopasses dvconvert reachable gap_policy dualhdr anyhz strings \
     widths
   mutants_clean
 }

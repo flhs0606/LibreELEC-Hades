@@ -162,6 +162,40 @@ stage_hdr10plus() {
   rg_rm "$O/m"
 }
 
+# --------------------------------------------------------------------------------------------------- hdrvivid
+bhv() {
+  local S=$1/tools/dvbridge O=$2.obj CF
+  rg_fresh "$O"
+  CF="-std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -I$LP/include -I$FF/include -I$S"
+  # shellcheck disable=SC2086
+  gcc $CF -c "$S/dvbridge_hdrvivid.c" -o "$O/hdrvivid.o" &&
+    gcc $CF -c "$S/dvbridge_hdrvivid_map.c" -o "$O/hdrvivid_map.o" &&
+    gcc $CF -c "$S/dvbridge_hdr10plus.c" -o "$O/hdr10plus.o" &&
+    gcc $CF -c "$S/dvbridge_measured.c" -o "$O/measured.o" &&
+    gcc $CF -c "$T/hdrvivid_test.c" -o "$O/test.o" &&
+    gcc -o "$2" "$O"/*.o "$FF/lib/libavutil.a" -lm -lpthread ||
+    { echo "BUILD FAILED"; rg_rm "$O"; return 1; }
+  rg_rm "$O"
+}
+hv_run() { bhv "$1" "$2" && "$2"; }
+hv_mut() { $MUT make "$SPEC" "$1" "$K" "$2/m" && hv_run "$2/m" "$2/hv-m"; }
+stage_hdrvivid() {
+  setup
+  local O=$RG_W/hv L v m
+  SPEC=$T/mut_meta.py
+  rg_fresh "$O"
+  L=$RG_W/logs/hdrvivid.log
+  rg_log "$L" hv_run "$K" "$O/hv"
+  v=$(rg_pass "$L" '^[0-9]+ checks, 0 failed')
+  rg_item hdrvivid "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(mutants "$SPEC" hdrvivid); do
+    L=$RG_W/logs/mut-$m.log
+    rg_log "$L" hv_mut "$m" "$O"
+    mitem "mutant-$m" "$L" "$(wanted "$SPEC" "$m")"
+  done
+  rg_rm "$O/m"
+}
+
 # --------------------------------------------------------------------------------------------------- rows, pack
 # bgl <test .c> <output> <tree root> [pack]: a GL test with dvbridge_gl_pack.c of that tree (and pack_sources.h)
 bgl() {
@@ -852,4 +886,4 @@ stage_mapping() {
 }
 
 # --------------------------------------------------------------------------------------------------- the whole run
-rg_main "inputs serializer hdr10plus rows pack cover passtimes render mutants dvplus kernel menus mapping" "$@"
+rg_main "inputs serializer hdr10plus hdrvivid rows pack cover passtimes render mutants dvplus kernel menus mapping" "$@"

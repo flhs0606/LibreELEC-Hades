@@ -1,0 +1,507 @@
+From 4bdbdbe46f11601fb81ea180cdbde98c893f0eec Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 1 Dec 2026 18:44:51 +0800
+Subject: [PATCH] hdrvivid: measure Level 1 on the GPU via dvbridge_measure
+
+Use GPU-measured Level 1 (ST 2094-10 6.1) for HDR Vivid -> Dolby Vision 8.1 via DVHdrVividMeasure and dvbridge_measured_take_cut()/apply_level1(), holding pre-built HDR Vivid L1 for 1-2 pending frames and falling back cleanly when MeasurementUnavailable().
+---
+ tools/dvbridge/dvbridge_measured.c            |  17 ++-
+ .../DVDCodecs/Video/DVDVideoCodec.cpp         |   1 +
+ .../DVDCodecs/Video/DVDVideoCodec.h           |   2 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |   6 +
+ .../HwDecRender/RendererVAAPIGLES.cpp         |   2 +-
+ .../VideoRenderers/LinuxRendererGLES.cpp      |   5 +-
+ .../VideoRenderers/LinuxRendererGLES.h        |   3 +
+ xbmc/windowing/gbm/DVHdrVividMeasure.h        | 120 ++++++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 113 ++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  22 +++-
+ 10 files changed, 280 insertions(+), 11 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/DVHdrVividMeasure.h
+
+diff --git a/tools/dvbridge/dvbridge_measured.c b/tools/dvbridge/dvbridge_measured.c
+index 89ffc81..c7a35ce 100644
+--- a/tools/dvbridge/dvbridge_measured.c
++++ b/tools/dvbridge/dvbridge_measured.c
+@@ -49,6 +49,8 @@ struct dvbridge_measured {
+     struct dvbridge_measured_l1 sent;
+     bool late_cut; /* a cut among pictures not taken: the next picture taken refreshes the scene */
+     bool given_cut; /* the next picture that goes into a scene starts one (dvbridge_measured_take_cut()) */
++    bool given_cut_at; /* whether given_cut belongs to pictures at or after given_cut_pts */
++    double given_cut_pts;
+     /* the grid differences of the last pictures (not of flashes), for the median that tells motion */
+     float changes[12];
+     unsigned changes_n, changes_at;
+@@ -308,8 +310,12 @@ static bool step(struct dvbridge_measured *m, unsigned i)
+     const struct dvbridge_measured_picture *p = &m->kept[i];
+     const struct dvbridge_measured_picture *next = i + 1 < m->count ? &m->kept[i + 1] : NULL;
+     /* (a cut given by the caller: the picture before may be of long ago, so its difference is no motion) */
+-    const bool given = m->given_cut;
+-    m->given_cut = false;
++    const double eps = 1e-6 * fabs(m->given_cut_pts) + 1e-9;
++    const bool given = m->given_cut && (!m->given_cut_at || p->pts >= m->given_cut_pts - eps);
++    if (given) {
++        m->given_cut = false;
++        m->given_cut_at = false;
++    }
+     bool cut = !m->started || given, flash = false;
+     float d = 0;
+     if (!cut) {
+@@ -383,9 +389,10 @@ bool dvbridge_measured_take(struct dvbridge_measured *m, double pts, struct dvbr
+     bool cut = false;
+     if (found)
+         cut = step(m, 0);
++    const bool waiting_cut = m->given_cut && m->given_cut_at;
+     *l1 = m->sent;
+-    l1->refresh = m->sent.measured && (cut || m->late_cut);
+-    if (m->sent.measured)
++    l1->refresh = !waiting_cut && m->sent.measured && (cut || m->late_cut);
++    if (!waiting_cut && m->sent.measured)
+         m->late_cut = false;
+     return found && m->sent.measured;
+ }
+@@ -398,6 +405,8 @@ bool dvbridge_measured_take_cut(struct dvbridge_measured *m, double pts, struct
+     while (m->count && m->kept[0].pts < pts - 1e-6 * fabs(pts) - 1e-9)
+         m->late_cut = step(m, 0) || m->late_cut;
+     m->given_cut = true;
++    m->given_cut_at = true;
++    m->given_cut_pts = pts;
+     return dvbridge_measured_take(m, pts, l1);
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+index b1e8301..4656950 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+@@ -83,6 +83,7 @@ void VideoPicture::Reset()
+   hdr10PlusDynamic.reset();
+   doviFromHdr10Plus = false;
+   doviFromHdrVivid = false;
++  doviHdrVividCut = false;
+ #endif
+ 
+   decodeOnly = false;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index df912fe..68c14aa 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -173,6 +173,8 @@ public:
+   //! Hades: the picture is of HDR Vivid sent as Dolby Vision (CDVDStreamInfo::doviFromHdrVivid):
+   //! its Dolby Vision metadata are made from its HDR Vivid metadata (or measured when available)
+   bool doviFromHdrVivid = false;
++  //! Hades: the HDR Vivid picture starts a new scene (non-repeated metadata with scene refresh)
++  bool doviHdrVividCut = false;
+ #endif
+ 
+   //! Hades: the picture of a packet that is decoded and not presented (DemuxPacket::decodeOnly):
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index fa9a676..15429ac 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -2071,8 +2071,14 @@ void CDVDVideoCodecFFmpeg::MakeHdrVividMetadata(VideoPicture* picture,
+       m_dvHdrVividScene, vivid, t35, t35Size, mastering, light, &size, &repeated);
+   picture->doviMeasured = false;
+   picture->doviHdr10Plus = 0;
++  picture->doviHdrVividCut = false;
+   if (made && picture->doviMetadata.Assign(reinterpret_cast<const uint8_t*>(made), size))
++  {
+     picture->doviRpuRepeated = repeated;
++    const AVDOVIColorMetadata* color = av_dovi_get_color(made);
++    picture->doviHdrVividCut = !repeated && color && color->scene_refresh_flag != 0;
++    picture->doviMeasured = !DVBRIDGE::MeasurementUnavailable();
++  }
+ }
+ 
+ // Hades: the metadata of a picture of HDR10 measured as Dolby Vision as it leaves the decoder: profile
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index 778a62b..c65ee1d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -558,7 +558,7 @@ bool CRendererVAAPIGLES::RenderDVBridge(int idx)
+   const bool prepared =
+       window->RenderDVBridge(layer, buffer.doviEnhancement.get(), buffer.doviMetadata, geometry,
+                              buffer.doviSerial, buffer.doviLayerNotDecoded, buffer.doviMeasured,
+-                             buffer.doviHdr10Plus);
++                             buffer.doviHdr10Plus, buffer.doviFromHdrVivid, buffer.doviHdrVividCut);
+   if (prepared && m_dvRejected.Count())
+     m_dvRejected.Reset();
+   return prepared;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 189885e..102c4fd 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1186,7 +1186,8 @@ bool CLinuxRendererGLES::RenderDVBridge(int idx)
+     return DVCpuRejected("geometry");
+   const bool prepared = window->RenderDVBridge(
+       layer, buffer.doviEnhancement.get(), buffer.doviMetadata, geometry, buffer.doviSerial,
+-      buffer.doviLayerNotDecoded, buffer.doviMeasured, buffer.doviHdr10Plus);
++      buffer.doviLayerNotDecoded, buffer.doviMeasured, buffer.doviHdr10Plus,
++      buffer.doviFromHdrVivid, buffer.doviHdrVividCut);
+   if (prepared && m_dvCpuRejected.Count())
+     m_dvCpuRejected.Reset();
+   return prepared;
+@@ -1816,6 +1817,8 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+   buf.doviFromCpu = picture.doviFromCpu;
+   buf.hdr10PlusDynamic = picture.hdr10PlusDynamic;
+   buf.doviFromHdr10Plus = picture.doviFromHdr10Plus;
++  buf.doviFromHdrVivid = picture.doviFromHdrVivid;
++  buf.doviHdrVividCut = picture.doviHdrVividCut;
+   // Hades: a PQ picture that the bridge maps by its own scene, measured (videoscreen.hadeshdr10scenes):
+   // not one with HDR10+ statistics, which guide its mapping instead
+   buf.scenePts = picture.pts;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 95b4ace..c1ff444 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -543,6 +543,9 @@ protected:
+     //! Hades: VideoPicture::hdr10PlusDynamic and VideoPicture::doviFromHdr10Plus
+     std::shared_ptr<const AVDynamicHDRPlus> hdr10PlusDynamic;
+     bool doviFromHdr10Plus = false;
++    //! Hades: VideoPicture::doviFromHdrVivid and VideoPicture::doviHdrVividCut
++    bool doviFromHdrVivid = false;
++    bool doviHdrVividCut = false;
+     //! Hades: HDR10 mapped by its own scene (videoscreen.hadeshdr10scenes): the time of the picture
+     //! (VideoPicture::pts), and whether it is measured (a PQ picture that the bridge maps, with the
+     //! setting on: CWinSystemGbmGLESContext::SceneMeasurePicture()) and was given to the measurement
+diff --git a/xbmc/windowing/gbm/DVHdrVividMeasure.h b/xbmc/windowing/gbm/DVHdrVividMeasure.h
+new file mode 100644
+index 0000000..269951f
+--- /dev/null
++++ b/xbmc/windowing/gbm/DVHdrVividMeasure.h
+@@ -0,0 +1,120 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++
++/*!
++ * \brief Hades: HDR Vivid sent as Dolby Vision (CDVDStreamInfo::doviFromHdrVivid), whose
++ *        Level 1 block is measured on the GPU (dvbridge_measure / dvbridge_measured) for
++ *        SMPTE ST 2094-10 6.1 accuracy. HDR Vivid scene cuts drive dvbridge_measured_take_cut()
++ *        while the decoder's pre-built HDR Vivid L1 holds the first 1-2 frames of a new scene
++ *        until GPU measurement completes.
++ *
++ * Pure state machine kept free of FFmpeg / GL headers so it can be unit-tested on the host.
++ */
++class CDVHdrVividMeasure
++{
++public:
++  enum class Take
++  {
++    DETECT, //!< dvbridge_measured_take(): keep current scene or detect internal visual cuts
++    CUT,    //!< dvbridge_measured_take_cut(): HDR Vivid metadata flagged a new scene
++  };
++
++  struct Measured
++  {
++    bool found = false;    //!< target PTS was measured in time (take returned true)
++    bool measured = false; //!< dvbridge_measured holds a valid L1 block
++    bool refresh = false;  //!< dvbridge_measured_l1::refresh
++    unsigned int min = 0;
++    unsigned int max = 0;
++    unsigned int avg = 0;
++  };
++
++  struct Out
++  {
++    //! true: apply min/max/avg/refresh via dvbridge_measured_apply_level1();
++    //! false: keep the decoder's pre-built HDR Vivid L1 and scene_refresh_flag
++    bool apply = false;
++    bool refresh = false;
++    unsigned int min = 0;
++    unsigned int max = 0;
++    unsigned int avg = 0;
++  };
++
++  struct Counts
++  {
++    unsigned int cuts = 0;             //!< scene cuts flagged by HDR Vivid metadata
++    unsigned int measuredPictures = 0; //!< frames that went out with GPU-measured L1
++    unsigned int fallbackPictures = 0; //!< frames keeping decoder's HDR Vivid L1 while pending
++    unsigned int measuredCuts = 0;     //!< additional scene cuts detected by GPU measurement
++  };
++
++  Take Before(bool cut) const { return cut ? Take::CUT : Take::DETECT; }
++
++  Out After(bool cut, const Measured& measured)
++  {
++    Out out;
++    if (cut)
++    {
++      ++m_counts.cuts;
++      m_sceneMeasured = false;
++    }
++    const bool given = cut || m_givenPending;
++    if (cut)
++      m_givenPending = !measured.found;
++    else if (m_givenPending && measured.refresh)
++      m_givenPending = false;
++    // Wait until a picture from the new scene (either this PTS directly, or an earlier picture
++    // of the new scene refreshing dvbridge_measured) produces a measurement before replacing the
++    // decoder's HDR Vivid L1; otherwise m->sent still holds the previous scene's L1.
++    if (measured.measured && (measured.found || (measured.refresh && !cut)))
++      m_sceneMeasured = true;
++    if (m_sceneMeasured && measured.measured)
++    {
++      out.apply = true;
++      out.min = measured.min;
++      out.max = measured.max;
++      out.avg = measured.avg;
++      out.refresh = cut || measured.refresh;
++      if (!cut && !given && measured.refresh)
++        ++m_counts.measuredCuts;
++      ++m_counts.measuredPictures;
++    }
++    else
++    {
++      ++m_counts.fallbackPictures;
++    }
++    return out;
++  }
++
++  void Reset()
++  {
++    m_sceneMeasured = false;
++    m_givenPending = false;
++  }
++  void ResetCounts() { m_counts = {}; }
++  const Counts& GetCounts() const { return m_counts; }
++  bool IsSceneMeasured() const { return m_sceneMeasured; }
++
++private:
++  bool m_sceneMeasured = false;
++  bool m_givenPending = false;
++  Counts m_counts{};
++};
++
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 725061d..b4d94a3 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -9081,6 +9081,104 @@ void CWinSystemGbmGLESContext::DVHdr10PlusMetadata(const CDVBridgeGLES::Layer& l
+     metadata = made;
+ }
+ 
++void CWinSystemGbmGLESContext::DVHdrVividMeasureTell(const char* when)
++{
++  const CDVHdrVividMeasure::Counts& c = m_dvHdrVividMeasure.GetCounts();
++  if (!c.measuredPictures && !c.fallbackPictures)
++    return;
++  CLog::Log(LOGINFO,
++            "DVBridge: HDR Vivid sent as Dolby Vision (GPU L1), {}: {} scene cuts from HDR Vivid "
++            "({} more detected by measurement); {} pictures with GPU-measured L1, {} keeping HDR "
++            "Vivid L1 placeholder while measurement was pending",
++            when, c.cuts, c.measuredCuts, c.measuredPictures, c.fallbackPictures);
++}
++
++void CWinSystemGbmGLESContext::DVHdrVividMetadata(const CDVBridgeGLES::Layer& layer,
++                                                  CDVMetadataBuffer& metadata,
++                                                  bool cut)
++{
++  if (m_dvHdrVividRestart.exchange(false))
++  {
++    DVHdrVividMeasureTell("as the video ended");
++    m_dvHdrVividMeasure.Reset();
++    m_dvHdrVividMeasure.ResetCounts();
++    m_dvHdrVividPts = DVD_NOPTS_VALUE;
++    m_dvHdrVividLast = {};
++    m_dvHdrVividHaveLast = false;
++    m_dvHdrVividFrames = 0;
++  }
++  if (DVBRIDGE::MeasurementUnavailable())
++    return;
++  CDVHdrVividMeasure::Out out;
++  const bool again = m_dvHdrVividHaveLast && layer.pts == m_dvHdrVividPts;
++  if (again)
++    out = m_dvHdrVividLast;
++  const double gap = layer.duration > 0 ? 24 * layer.duration : 0;
++  if (!again && layer.pts != DVD_NOPTS_VALUE && m_dvHdrVividPts != DVD_NOPTS_VALUE &&
++      (layer.pts < m_dvHdrVividPts || (gap > 0 && layer.pts > m_dvHdrVividPts + gap)))
++  {
++    m_dvHdrVividMeasure.Reset();
++    if (m_dvMeasure && m_dvMeasured)
++    {
++      ++m_dvMeasureEpoch;
++      m_dvMeasureSubmitted.clear();
++      m_dvMeasureEveryOther = false;
++      dvbridge_measure_reset(m_dvMeasure.get());
++      dvbridge_measured_reset(m_dvMeasured.get(), true);
++    }
++  }
++  m_dvHdrVividPts = layer.pts;
++  if (!again)
++  {
++    if (!DVMeasureReady())
++      return;
++    const CDVHdrVividMeasure::Take take = m_dvHdrVividMeasure.Before(cut);
++    DVMeasurePicture(layer);
++    dvbridge_measure_collect(
++        m_dvMeasure.get(),
++        [](const dvbridge_measured_raw* raw, uint64_t tag, void* context)
++        {
++          auto* self = static_cast<CWinSystemGbmGLESContext*>(context);
++          dvbridge_measured_picture picture;
++          if (tag == self->m_dvMeasureEpoch &&
++              dvbridge_measured_reduce(self->m_dvMeasured.get(), raw, &picture))
++            dvbridge_measured_add(self->m_dvMeasured.get(), &picture);
++        },
++        this);
++    dvbridge_measured_l1 l1{};
++    CDVHdrVividMeasure::Measured measured;
++    measured.found = take == CDVHdrVividMeasure::Take::CUT
++                         ? dvbridge_measured_take_cut(m_dvMeasured.get(), layer.pts, &l1)
++                         : dvbridge_measured_take(m_dvMeasured.get(), layer.pts, &l1);
++    measured.measured = l1.measured;
++    measured.refresh = l1.refresh;
++    measured.min = l1.min_pq;
++    measured.max = l1.max_pq;
++    measured.avg = l1.avg_pq;
++    if (DVBRIDGE::MeasurementUnavailable())
++      return;
++    out = m_dvHdrVividMeasure.After(cut, measured);
++    m_dvHdrVividLast = out;
++    m_dvHdrVividHaveLast = true;
++    if (++m_dvHdrVividFrames % 240 == 0)
++      DVHdrVividMeasureTell("so far");
++  }
++  if (!out.apply || !metadata.Data())
++    return;
++  dvbridge_measured_l1 l1{};
++  l1.measured = true;
++  l1.refresh = out.refresh;
++  l1.min_pq = out.min;
++  l1.max_pq = out.max;
++  l1.avg_pq = out.avg;
++  std::vector<uint8_t> copy(metadata.Data(), metadata.Data() + metadata.Size());
++  CDVMetadataBuffer made;
++  if (dvbridge_measured_apply_level1(reinterpret_cast<AVDOVIMetadata*>(copy.data()), copy.size(),
++                                     &l1) &&
++      made.Assign(copy.data(), copy.size()))
++    metadata = made;
++}
++
+ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+                                             const AVFrame* enhancement,
+                                             CDVMetadataBuffer metadata,
+@@ -9088,7 +9186,9 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+                                             unsigned int serial,
+                                             bool layerNotDecoded,
+                                             bool measuredPicture,
+-                                            unsigned int hdr10Plus)
++                                            unsigned int hdr10Plus,
++                                            bool fromHdrVivid,
++                                            bool hdrVividCut)
+ {
+   m_dvFrame = false;
+   m_dvRepeat = false;
+@@ -9104,10 +9204,13 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+     m_dvShown = {};
+     return false;
+   }
+-  // Hades: HDR10 measured as Dolby Vision: the metadata of the picture as it is presented; and
+-  // HDR10+ sent as Dolby Vision, measured where its scene has no statistics of its own
++  // Hades: HDR10 measured as Dolby Vision: the metadata of the picture as it is presented;
++  // HDR10+ sent as Dolby Vision, measured where its scene has no statistics of its own; and
++  // HDR Vivid sent as Dolby Vision, measured on the GPU when available (with HDR Vivid L1 fallback)
+   if (hdr10Plus)
+     DVHdr10PlusMetadata(layer, metadata, hdr10Plus);
++  else if (fromHdrVivid)
++    DVHdrVividMetadata(layer, metadata, hdrVividCut);
+   else if (measuredPicture)
+     DVMeasuredMetadata(layer, metadata);
+   // A frame that a capture waits for (a screenshot, the thumbnail of a bookmark) is composed
+@@ -9408,7 +9511,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+       std::chrono::duration<double, std::milli>(prepareStart.time_since_epoch()).count());
+   // Hades: level 5 offsets that say bars where the picture has content: a few pictures measured (not
+   // one that stands still, nor one whose metadata are made here: HDR10 measured, HDR10+ sent as it)
+-  DVCheckL5(layer, metadata, still || measuredPicture || hdr10Plus != 0);
++  DVCheckL5(layer, metadata, still || measuredPicture || hdr10Plus != 0 || fromHdrVivid);
+   const bool measured = overlayFree && !still;
+   // Hades: a frame with something drawn over it that took the picture of its frame before as
+   // that one made it (CDVBridgeGLES::Reused(): a pause with the OSD over it, a picture shown for
+@@ -10634,6 +10737,7 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
+   m_dvFrame = false;
+   m_dvMeasureRestart = true;
+   m_dvFillRestart = true; // (Hades)
++  m_dvHdrVividRestart = true;
+   m_dvShown = {};
+   m_dvPrepared = {};
+   m_dvRepeat = false;
+@@ -10753,6 +10857,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
+   // so does HDR10+ sent as Dolby Vision where its statistics are missing (DVHdr10PlusMetadata())
+   m_dvMeasureRestart = true;
+   m_dvFillRestart = true;
++  m_dvHdrVividRestart = true;
+   // Hades: no frame of native output is on the screen to be kept (KeepDVBridgeFrame())
+   m_dvShown = {};
+   m_dvPrepared = {};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 0f5d67e..d9f0434 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -41,6 +41,7 @@
+ #include "DVGuiReuse.h"
+ #include "DVGuiStep.h"
+ #include "DVHdr10PlusFill.h"
++#include "DVHdrVividMeasure.h"
+ #include "DVMenus.h"
+ #include "DVMenusKeep.h"
+ #include "DVModeMove.h"
+@@ -231,13 +232,18 @@ public:
+   //! \param hdr10Plus (Hades) what the picture is, of HDR10+ sent as Dolby Vision
+   //!        (VideoPicture::doviHdr10Plus; 0: not that): its level 1 block is measured now where its
+   //!        scene has no HDR10+ statistics of its own (DVHdr10PlusMetadata())
++  //! \param fromHdrVivid (Hades) the picture is of HDR Vivid sent as Dolby Vision
++  //!        (VideoPicture::doviFromHdrVivid): its level 1 block is measured on the GPU when available
++  //! \param hdrVividCut (Hades) HDR Vivid metadata flagged a scene cut on this picture
+   bool RenderDVBridge(const CDVBridgeGLES::Layer& layer, const AVFrame* enhancement,
+                        CDVMetadataBuffer metadata,
+                        dvbridge_geometry geometry,
+                        unsigned int serial = 0,
+                        bool layerNotDecoded = false,
+                        bool measuredPicture = false,
+-                       unsigned int hdr10Plus = 0);
++                       unsigned int hdr10Plus = 0,
++                       bool fromHdrVivid = false,
++                       bool hdrVividCut = false);
+   //! Hades: HDR10 measured as Dolby Vision: a picture queued for presentation is measured on the
+   //! GPU ahead of it (render thread; only while native output is on). false: not measured.
+   bool DVMeasurePicture(const CDVBridgeGLES::Layer& layer);
+@@ -949,6 +955,20 @@ private:
+                            CDVMetadataBuffer& metadata,
+                            unsigned int kind);
+   void DVHdr10PlusFillTell(const char* when);
++  //! Hades: HDR Vivid sent as Dolby Vision whose level 1 block is measured on the GPU
++  //! (CDVHdrVividMeasure, dvbridge_measure / dvbridge_measured) for ST 2094-10 6.1 accuracy,
++  //! falling back cleanly to the decoder's HDR Vivid metadata L1 while a new cut is pending
++  //! or when measurement is unavailable.
++  CDVHdrVividMeasure m_dvHdrVividMeasure;
++  std::atomic<bool> m_dvHdrVividRestart{false};
++  double m_dvHdrVividPts = DVD_NOPTS_VALUE;
++  CDVHdrVividMeasure::Out m_dvHdrVividLast;
++  bool m_dvHdrVividHaveLast = false;
++  unsigned int m_dvHdrVividFrames = 0;
++  void DVHdrVividMetadata(const CDVBridgeGLES::Layer& layer,
++                          CDVMetadataBuffer& metadata,
++                          bool cut);
++  void DVHdrVividMeasureTell(const char* when);
+   //! Hades: the bridge that reconstructs for output as HDR10. Apart from the one of native
+   //! output, whose state it does not touch.
+   std::unique_ptr<CDVBridgeGLES> m_dvConvertBridge;
+-- 
+2.43.0
+

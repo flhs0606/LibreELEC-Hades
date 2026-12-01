@@ -113,4 +113,56 @@ MUTANTS = [
     ('pack-no-packets', D + 'dvbridge_gl_pack.c',
      [('    glUniform1ui(program->count, count);\n', '    glUniform1ui(program->count, 0);\n')],
      'packbytes', '-', 'the metadata packets are not written into the transport'),
+    # ------------------------------------------------------------------ HDR Vivid (hdrvivid_test.c)
+    ('hdrvivid-avg-reject', D + 'dvbridge_hdrvivid.c',
+     [('    if (min_raw > max_raw || min_raw > 4095 || avg_raw > 4095 || var_raw > 4095 || max_raw > 4095)\n'
+       '        return false;\n\n'
+       '    finish_l1(l1, min_raw, avg_raw, var_raw, max_raw, w->tone_mapping_mode_flag != 0);',
+       '    if (min_raw > avg_raw || avg_raw > max_raw || min_raw > 4095 || avg_raw > 4095 || var_raw > 4095 || max_raw > 4095)\n'
+       '        return false;\n\n'
+       '    finish_l1(l1, min_raw, avg_raw, var_raw, max_raw, w->tone_mapping_mode_flag != 0);')],
+     'hdrvivid', '5', 'rejects out-of-range avg_raw instead of clamping to [min_raw, max_raw]'),
+    ('hdrvivid-avg-clamp-gone', D + 'dvbridge_hdrvivid.c',
+     [('    if (avg_raw < min_raw)\n        avg_raw = min_raw;\n    if (avg_raw > max_raw)\n        avg_raw = max_raw;',
+       '    (void)0;')],
+     'hdrvivid', '4', 'leaves avg_raw unclamped when temporal filtering exceeds [min_raw, max_raw]'),
+    ('hdrvivid-dark-cut-missed', D + 'dvbridge_hdrvivid.c',
+     [('    if (s->key.min_pq != key->min_pq || s->key.avg_pq != key->avg_pq ||\n'
+       '        s->key.max_pq != key->max_pq || s->key.min_raw != key->min_raw ||\n'
+       '        s->key.avg_raw != key->avg_raw || s->key.var_raw != key->var_raw ||\n'
+       '        s->key.max_raw != key->max_raw ||\n'
+       '        s->key.tone_mapping_mode_flag != key->tone_mapping_mode_flag ||',
+       '    if (s->key.min_pq != key->min_pq || s->key.avg_pq != key->avg_pq ||\n'
+       '        s->key.max_pq != key->max_pq ||')],
+     'hdrvivid', '4', 'drops dark-scene cuts inside the [0, 819, 2081] clamp zone'),
+    ('hdrvivid-no-repeat-flag', D + 'dvbridge_hdrvivid.c',
+     [('    if (!s->made)\n        return NULL;\n    *repeated = true;',
+       '    if (!s->made)\n        return NULL;\n    *repeated = false;')],
+     'hdrvivid', '2', 'does not mark repeated=true on section 8.2 dropped-frame hold'),
+    ('hdrvivid-take-cut-stolen', D + 'dvbridge_measured.c',
+     [('    const double eps = 1e-6 * fabs(m->given_cut_pts) + 1e-9;\n'
+       '    const bool given = m->given_cut && (!m->given_cut_at || p->pts >= m->given_cut_pts - eps);',
+       '    const bool given = m->given_cut;'),
+      ('    if (given) {\n        m->given_cut = false;\n        m->given_cut_at = false;\n    }',
+       '    m->given_cut = false;')],
+     'hdrvivid', '2', 'allows an earlier late frame (< cut_pts) to steal given_cut from the scene cut'),
+    # ------------------------------------------------------------------ HDR Vivid Stage 3 (dvbridge_hdrvivid_map.c)
+    ('hdrvivid-mb-quarter', D + 'dvbridge_hdrvivid_map.c',
+     [('                p->m_b = (float)(v * 0.25 / 1023.0);',
+       '                p->m_b = (float)(v / 1023.0);')],
+     'hdrvivid', '2', 'omits the Sec 7.4.13 * 0.25 factor on base_param_m_b'),
+    ('hdrvivid-sat-m-exp', D + 'dvbridge_hdrvivid_map.c',
+     [('                out->color_saturation_m_exp = (uint8_t)(v & 0x03u);',
+       '                out->color_saturation_m_exp = 0u;')],
+     'hdrvivid', '3', 'ignores lower 2 bits M = 2^(gain1 & 0x3) in Sec 9.5 saturation'),
+    ('hdrvivid-sdr-2080', D + 'dvbridge_hdrvivid_map.c',
+     [('        const bool is_sdr_set = cand->targeted_luminance_pq == DVBRIDGE_HDRVIVID_SDR_TARGET_PQ;\n'
+       '        if (sdr != is_sdr_set)\n'
+       '            continue;',
+       '        (void)sdr;')],
+     'hdrvivid', '2', 'ignores targeted_luminance_pq == 2080 SDR group selection in Ch 10'),
+    ('hdrvivid-mc-typo', D + 'dvbridge_hdrvivid_map.c',
+     [('    mc[1] = mc[0] + 3.0 * md[0] * h1;',
+       '    mc[1] = mb[0] + 3.0 * md[0] * h1;')],
+     'hdrvivid', '3', 'reintroduces eq (92) MC[0][1] typo breaking C2 spline continuity'),
 ]

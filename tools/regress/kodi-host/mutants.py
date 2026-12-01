@@ -2288,4 +2288,62 @@ MUTANTS = [
       [('    note.push_back({Severity::NOTE, "hdr10plus_as_dv", in.hdr10PlusOver, "hdr10plusmode"});',
         '    warn.push_back({Severity::WARN, "hdr10plus_as_dv", in.hdr10PlusOver, "hdr10plusmode"});')],
       {'verdict': 3}),
+    # ---- HDR Vivid Stage 1 (policy, priority, playerinfo, demux/codec/renderer invariants)
+    m('hdrvivid-hlg-found', DMX,
+      [('  if (unit.t35.empty())\n    return false;\n\n  const CDVHdrVivid::Verdict verdict',
+        '  if (unit.t35.empty())\n    return false;\n\n  DVBRIDGE::HdrVividFound();\n  const CDVHdrVivid::Verdict verdict')],
+      {'hdrvivid_policy': 2}),
+    m('hdrvivid-measured-hijack', DMX,
+      [('    if (m_dvHdrVividSeen.count(streamIdx) || m_dvFromHdrVivid.count(streamIdx))\n      return;',
+        '    if (false)\n      return;')],
+      {'hdrvivid_policy': 2}),
+    m('hdrvivid-badge-missing', PI,
+      [('  if (hdrType == "hdrvivid")\n    return "HDR Vivid";\n', '')],
+      {'hdrvivid_policy': 2}),
+    m('hdrvivid-headcode-missing', PI,
+      [('  const bool hdr = in.source == "hdr10" || in.source == "hdr10plus" || in.source == "hdrvivid" ||',
+        '  const bool hdr = in.source == "hdr10" || in.source == "hdr10plus" ||')],
+      {'hdrvivid_policy': 3}),
+    m('hdrvivid-origin4-missing', EGLES,
+      [('  return origin == 4   ? "hdrvivid"\n', '')],
+      {'hdrvivid_policy': 2}),
+    m('hdrvivid-l5-not-filtered', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
+      [('  if (picture.doviMeasured || picture.doviFromHdr10Plus || picture.doviFromHdrVivid ||\n'
+        '      !picture.doviMetadata.Data())\n'
+        '    p.noArea = ACTIVEAREA::OFF_NO_METADATA;',
+        '  if (picture.doviMeasured || picture.doviFromHdr10Plus ||\n'
+        '      !picture.doviMetadata.Data())\n'
+        '    p.noArea = ACTIVEAREA::OFF_NO_METADATA;')],
+      {'hdrvivid_policy': 2}),
+    # ---- HDR Vivid Stage 2 (GPU L1 measurement coordinator & WinSystem wiring)
+    m('hdrvivid-stale-scene-applied', G + 'DVHdrVividMeasure.h',
+      [('    if (cut)\n'
+        '    {\n'
+        '      ++m_counts.cuts;\n'
+        '      m_sceneMeasured = false;\n'
+        '    }',
+        '    if (cut)\n'
+        '      ++m_counts.cuts;')],
+      {'hdrvivid_policy': 3}),
+    m('hdrvivid-take-instead-of-take-cut', G + 'DVHdrVividMeasure.h',
+      [('  Take Before(bool cut) const { return cut ? Take::CUT : Take::DETECT; }',
+        '  Take Before(bool cut) const { (void)cut; return Take::DETECT; }')],
+      {'hdrvivid_policy': 3}),
+    m('hdrvivid-measure-unavailable-not-checked', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp',
+      [('    picture->doviMeasured = !DVBRIDGE::MeasurementUnavailable();',
+        '    picture->doviMeasured = true;')],
+      {'hdrvivid_policy': 2}),
+    # ---- HDR Vivid Stage 3 (shared Ch 9/10 wiring & HLG exclusion)
+    m('hdrvivid-hlg-not-gated-map', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp',
+      [('  if (pVideoPicture->color_transfer == AVCOL_TRC_SMPTE2084)\n'
+        '  {\n'
+        '    if (mapVividT35 && mapVividT35Size > 0)',
+        '  if (true)\n'
+        '  {\n'
+        '    if (mapVividT35 && mapVividT35Size > 0)')],
+      {'hdrvivid_policy': 2}),
+    m('hdrvivid-plain-still-measured', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
+      [('  else if (mapping.enabled && !plain.hdrvivid.present)',
+        '  else if (mapping.enabled)')],
+      {'hdrvivid_policy': 2}),
 ]

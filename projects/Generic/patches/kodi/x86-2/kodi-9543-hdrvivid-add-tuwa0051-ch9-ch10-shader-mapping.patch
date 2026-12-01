@@ -1,0 +1,2078 @@
+From 51ab5ec067fe9027665142c102396531ebbc946d Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 1 Dec 2026 20:55:17 +0800
+Subject: [PATCH] hdrvivid: share T/UWA 005.1-2024 Ch 9/10 mapping in LLDV and
+ HDR10/SDR
+
+Parse full T/UWA 005.1-2024 Sec 7.3-7.4 HDR Vivid dynamic metadata (including base_param_m_b * 0.25 and M = 2^(gain1 & 0x3)), solve Ch 9/10 1024-entry piecewise cubic LUTs with targeted_luminance_pq == 2080 SDR group selection and Sec 9.3.3.4 C2 continuity, and apply a shared PL_HOOK_RGB maxRGB + Sec 9.5 PQ YCbCr Sca shader across LLDV and non-DV HDR10/SDR paths with lossless fallback retry.
+---
+ tools/dvbridge/CMakeLists.txt                 |   2 +-
+ tools/dvbridge/dvbridge_hdrvivid_map.c        | 877 ++++++++++++++++++
+ tools/dvbridge/dvbridge_hdrvivid_map.h        | 124 +++
+ tools/dvbridge/dvbridge_render.c              | 354 ++++++-
+ tools/dvbridge/dvbridge_render.h              |  13 +
+ .../DVDCodecs/Video/DVDVideoCodec.cpp         |   1 +
+ .../DVDCodecs/Video/DVDVideoCodec.h           |   3 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  37 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |   3 +
+ .../VideoRenderers/DVBridgeGLES.cpp           |   3 +
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   2 +
+ .../HwDecRender/RendererDRMPRIMEGLES.cpp      |   7 +-
+ .../HwDecRender/RendererDRMPRIMEGLES.h        |   1 +
+ .../HwDecRender/RendererVAAPIGLES.cpp         |   5 +-
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  33 +-
+ .../VideoRenderers/LinuxRendererGLES.h        |   9 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |   9 +-
+ 17 files changed, 1463 insertions(+), 20 deletions(-)
+ create mode 100644 tools/dvbridge/dvbridge_hdrvivid_map.c
+ create mode 100644 tools/dvbridge/dvbridge_hdrvivid_map.h
+
+diff --git a/tools/dvbridge/CMakeLists.txt b/tools/dvbridge/CMakeLists.txt
+index 8555f07..c5cfb64 100644
+--- a/tools/dvbridge/CMakeLists.txt
++++ b/tools/dvbridge/CMakeLists.txt
+@@ -17,7 +17,7 @@ add_library(dvbridge_core STATIC dvbridge_core.c dvbridge_placebo.c dvbridge_ren
+                                 dvbridge_gl_frame.c dvbridge_gl_pack.c dvbridge_fel.c dvbridge_dmabuf.c
+                                 dvbridge_cache.c dvbridge_verify.c dvbridge_guimask.c
+                                 dvbridge_source.c dvbridge_probe.c dvbridge_hdr10plus.c dvbridge_hdrvivid.c
+-                                dvbridge_measure.c dvbridge_measured.c
++                                dvbridge_hdrvivid_map.c dvbridge_measure.c dvbridge_measured.c
+                                 dvbridge_dvplus.c dvbridge_dvplus_gl.c dvbridge_graphics.c
+                                 dvbridge_upscale.c dvbridge_scene_map.c dvbridge_l5area.c
+                                 dvbridge_lut.c dvbridge_lut_atlas.c dvbridge_gl_part.c
+diff --git a/tools/dvbridge/dvbridge_hdrvivid_map.c b/tools/dvbridge/dvbridge_hdrvivid_map.c
+new file mode 100644
+index 0000000..358e6e1
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_hdrvivid_map.c
+@@ -0,0 +1,877 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#include "dvbridge_hdrvivid_map.h"
++
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++static double clip3(double lo, double hi, double v)
++{
++    return v < lo ? lo : v > hi ? hi : v;
++}
++
++static double pq_inv_norm(double l_norm)
++{
++    if (!(l_norm > 0.0))
++        return 0.0;
++    if (l_norm >= 1.0)
++        return 1.0;
++    const double m1 = 2610.0 / 16384.0;
++    const double m2 = 2523.0 * 128.0 / 4096.0;
++    const double c1 = 3424.0 / 4096.0;
++    const double c2 = 2413.0 * 32.0 / 4096.0;
++    const double c3 = 2392.0 * 32.0 / 4096.0;
++    const double lm1 = pow(l_norm, m1);
++    return pow((c1 + c2 * lm1) / (1.0 + c3 * lm1), m2);
++}
++
++static double pq_eotf_norm(double pq)
++{
++    if (!(pq > 0.0))
++        return 0.0;
++    if (pq >= 1.0)
++        pq = 1.0;
++    const double m1 = 2610.0 / 16384.0;
++    const double m2 = 2523.0 * 128.0 / 4096.0;
++    const double c1 = 3424.0 / 4096.0;
++    const double c2 = 2413.0 * 32.0 / 4096.0;
++    const double c3 = 2392.0 * 32.0 / 4096.0;
++    const double p = pow(pq, 1.0 / m2);
++    const double num = p - c1;
++    if (!(num > 0.0))
++        return 0.0;
++    const double den = c2 - c3 * p;
++    if (!(den > 1e-12))
++        return 1.0;
++    return pow(num / den, 1.0 / m1);
++}
++
++static double pq_inv_nits(double nits)
++{
++    return pq_inv_norm(nits / 10000.0);
++}
++
++static double pq_eotf_nits(double pq)
++{
++    return pq_eotf_norm(pq) * 10000.0;
++}
++
++struct bit_reader {
++    const uint8_t *data;
++    size_t bits_total;
++    size_t bit_pos;
++};
++
++static bool read_bits(struct bit_reader *r, unsigned n, uint32_t *out)
++{
++    if (!r || n > 32 || r->bit_pos + n > r->bits_total)
++        return false;
++    uint32_t v = 0;
++    for (unsigned i = 0; i < n; ++i) {
++        size_t pos = r->bit_pos++;
++        v = (v << 1) | ((r->data[pos >> 3] >> (7u - (pos & 7u))) & 1u);
++    }
++    *out = v;
++    return true;
++}
++
++bool dvbridge_hdrvivid_parse_t35(const uint8_t *t35, size_t size, struct dvbridge_plain_hdrvivid *out)
++{
++    if (!t35 || !out || size < 13)
++        return false;
++    /* T/UWA 005.1 Annex B.1/B.2 ITU-T T.35 header */
++    if (t35[0] != 0x26 || t35[1] != 0x00 || t35[2] != 0x04 || t35[3] != 0x00 || t35[4] != 0x05)
++        return false;
++
++    memset(out, 0, sizeof(*out));
++    struct bit_reader r = {.data = t35 + 5, .bits_total = (size - 5) * 8u, .bit_pos = 0};
++    uint32_t v = 0;
++
++    if (!read_bits(&r, 8, &v) || v < 1 || v > 7)
++        return false;
++    out->system_start_code = (uint8_t)v;
++
++    if (!read_bits(&r, 12, &v))
++        return false;
++    out->minimum_maxrgb_pq = (uint16_t)v;
++    if (!read_bits(&r, 12, &v))
++        return false;
++    out->average_maxrgb_pq = (uint16_t)v;
++    if (!read_bits(&r, 12, &v))
++        return false;
++    out->variance_maxrgb_pq = (uint16_t)v;
++    if (!read_bits(&r, 12, &v))
++        return false;
++    out->maximum_maxrgb_pq = (uint16_t)v;
++
++    if (out->minimum_maxrgb_pq > out->maximum_maxrgb_pq)
++        return false;
++
++    out->minimum_maxrgb = out->minimum_maxrgb_pq / 4095.0f;
++    out->average_maxrgb = out->average_maxrgb_pq / 4095.0f;
++    out->variance_maxrgb = out->variance_maxrgb_pq / 4095.0f;
++    out->maximum_maxrgb = out->maximum_maxrgb_pq / 4095.0f;
++
++    if (!read_bits(&r, 1, &v))
++        return false;
++    out->tone_mapping_mode_flag = (v != 0);
++
++    if (out->tone_mapping_mode_flag) {
++        if (!read_bits(&r, 1, &v))
++            return false;
++        out->tone_mapping_param_num = (uint8_t)(v + 1u);
++        for (uint8_t i = 0; i < out->tone_mapping_param_num; ++i) {
++            struct dvbridge_hdrvivid_tm_param *p = &out->tm[i];
++            if (!read_bits(&r, 12, &v))
++                return false;
++            p->targeted_luminance_pq = (uint16_t)v;
++            p->targeted_luminance = p->targeted_luminance_pq / 4095.0f;
++
++            if (!read_bits(&r, 1, &v))
++                return false;
++            p->base_flag = (v != 0);
++            if (p->base_flag) {
++                uint32_t k1 = 0, k2 = 0, k3 = 0, dm = 0, dv = 0;
++                if (!read_bits(&r, 14, &v))
++                    return false;
++                p->m_p = (float)(10.0 * v / 16383.0);
++                if (!read_bits(&r, 6, &v))
++                    return false;
++                p->m_m = (float)(v / 10.0);
++                if (!read_bits(&r, 10, &v))
++                    return false;
++                p->m_a = (float)(v / 1023.0);
++                /* Sec 7.4.13: base_param_m_b is raw * 0.25 / 1023 (range [0.0, 0.25]) */
++                if (!read_bits(&r, 10, &v))
++                    return false;
++                p->m_b = (float)(v * 0.25 / 1023.0);
++                if (!read_bits(&r, 6, &v))
++                    return false;
++                p->m_n = (float)(v / 10.0);
++                if (!read_bits(&r, 2, &k1) || !read_bits(&r, 2, &k2) || !read_bits(&r, 4, &k3))
++                    return false;
++                p->k1 = (uint8_t)(k1 <= 1u ? k1 : 1u);
++                p->k2 = (uint8_t)(k2 <= 1u ? k2 : 1u);
++                p->k3_raw = (uint8_t)k3;
++                p->k3 = (k3 == 2u) ? out->maximum_maxrgb : (k3 == 1u ? 1.0f : (float)k3);
++                if (!read_bits(&r, 3, &dm) || !read_bits(&r, 7, &dv))
++                    return false;
++                p->delta_mode = (uint8_t)dm;
++                p->delta = (float)(dv / 127.0);
++                /* Sec 7.4.19: negated when base_param_Delta_mode is 2 or 6 */
++                if (dm == 2u || dm == 6u)
++                    p->delta = -p->delta;
++            }
++
++            if (!read_bits(&r, 1, &v))
++                return false;
++            p->spline_flag = (v != 0);
++            if (p->spline_flag) {
++                if (!read_bits(&r, 1, &v))
++                    return false;
++                p->spline_num = (uint8_t)(v + 1u);
++                for (uint8_t j = 0; j < p->spline_num; ++j) {
++                    struct dvbridge_hdrvivid_spline_param *sp = &p->spline[j];
++                    if (!read_bits(&r, 2, &v))
++                        return false;
++                    sp->th_mode = (uint8_t)v;
++                    if (sp->th_mode == 0u || sp->th_mode == 2u) {
++                        if (!read_bits(&r, 8, &v))
++                            return false;
++                        if (sp->th_mode == 0u) {
++                            /* Sec 7.4.23: high 6 bits / 63, low 2 bits * 0.1 / 3 */
++                            sp->th_mb = (float)(((v >> 2) & 0x3Fu) / 63.0);
++                            sp->base_offset = (float)((v & 0x03u) * 0.1 / 3.0);
++                        } else {
++                            sp->th_mb = (float)(v * 1.1 / 255.0);
++                            sp->base_offset = 0.0f;
++                        }
++                    }
++                    if (!read_bits(&r, 12, &v))
++                        return false;
++                    sp->th = (float)(v / 4095.0);
++                    if (!read_bits(&r, 10, &v))
++                        return false;
++                    sp->delta1 = (float)(v * 0.25 / 1023.0);
++                    if (!read_bits(&r, 10, &v))
++                        return false;
++                    sp->delta2 = (float)(v * 0.25 / 1023.0);
++                    if (!read_bits(&r, 8, &v))
++                        return false;
++                    /* Sec 7.4.27: 2.0 * raw / 255 - 1.0 (range [-1.0, 1.0]) */
++                    sp->strength = (float)(2.0 * v / 255.0 - 1.0);
++                }
++            } else {
++                p->spline_num = 1;
++                p->spline[0].th_mode = 0;
++            }
++        }
++    }
++
++    if (!read_bits(&r, 1, &v))
++        return false;
++    out->color_saturation_mapping_flag = (v != 0);
++    if (out->color_saturation_mapping_flag) {
++        if (!read_bits(&r, 3, &v))
++            return false;
++        out->color_saturation_num = (uint8_t)v;
++        for (uint8_t i = 0; i < out->color_saturation_num; ++i) {
++            if (!read_bits(&r, 8, &v))
++                return false;
++            if (i == 0u)
++                out->color_saturation_gain[0] = (float)(v / 128.0);
++            else if (i == 1u) {
++                /* Sec 7.4.30 & 9.5 eq (121): upper 6 bits / 128 for C1, lower 2 bits for M = 2^(gain1 & 0x3) */
++                out->color_saturation_gain[1] = (float)((v & 0xFCu) / 128.0);
++                out->color_saturation_m_exp = (uint8_t)(v & 0x03u);
++            }
++        }
++    }
++
++    out->master_max_luma = 4000.0f;
++    out->present = true;
++    return true;
++}
++
++static double eval_base_ratio(double l, double m_p, double m_m, double m_n, double k1, double k2, double k3)
++{
++    if (!(l > 0.0) || !(m_p > 0.0) || !(m_n > 0.0))
++        return 0.0;
++    const double lm = pow(l, m_n);
++    double den = (k1 * m_p - k2) * lm + k3;
++    if (den < 1e-9)
++        den = 1e-9;
++    const double u = (m_p * lm) / den;
++    if (!(u > 0.0))
++        return 0.0;
++    return m_m > 0.0 ? pow(u, m_m) : 1.0;
++}
++
++static double eval_base_curve(const struct dvbridge_hdrvivid_solved *s, double l)
++{
++    return s->m_a * eval_base_ratio(l, s->m_p, s->m_m, s->m_n, s->k1, s->k2, s->k3) + s->m_b;
++}
++
++static double eval_base_slope(const struct dvbridge_hdrvivid_solved *s, double l)
++{
++    if (!(l > 1e-9) || !(s->m_n > 0.0) || !(s->m_m > 0.0) || !(s->m_p > 0.0) || !(s->k3 > 0.0))
++        return 0.0;
++    const double lm = pow(l, s->m_n);
++    const double lm1 = pow(l, s->m_n - 1.0);
++    double den = (s->k1 * s->m_p - s->k2) * lm + s->k3;
++    if (den < 1e-9)
++        den = 1e-9;
++    const double u = (s->m_p * lm) / den;
++    if (!(u > 0.0))
++        return 0.0;
++    const double du_dl = (s->m_p * s->k3 * s->m_n * lm1) / (den * den);
++    return s->m_a * s->m_m * pow(u, s->m_m - 1.0) * du_dl;
++}
++
++/* Sec 9.2.2 Max brightness adjustment value max_lum (eq 15-16) */
++static double compute_max_lum(const struct dvbridge_plain_hdrvivid *h, double max_ref_display, double max_display_pq)
++{
++    const double b = 0.2;
++    const double a = (1.0 - b) * 0.5; /* 0.4 */
++    const double max1 = b * (double)h->maximum_maxrgb + a * 2.0 * (double)h->average_maxrgb +
++                        (1.0 - a - b) * (double)h->variance_maxrgb;
++    const double lo = 0.5081;
++    const double hi = max_ref_display > lo ? max_ref_display : lo;
++    double max_lum = clip3(lo, hi, max1);
++    if (max_lum < max_display_pq)
++        max_lum = max_display_pq;
++    return max_lum > 1e-6 ? max_lum : 1e-6;
++}
++
++/* Sec 9.2.3 (HDR) and Sec 10.2.2 (SDR) Process 0 */
++static void base_process0(double avg_l,
++                          double max_lum,
++                          double max_display_pq,
++                          double min_display_pq,
++                          bool sdr,
++                          double *m_p,
++                          double *m_m,
++                          double *m_a,
++                          double *m_b,
++                          double *m_n,
++                          double *k1,
++                          double *k2,
++                          double *k3)
++{
++    const double pval_h = 3.5;
++    const double pval_l = sdr ? 6.0 : 4.0;
++    const double tph0 = 0.6;
++    const double tpl0 = sdr ? 0.1 : 0.3;
++
++    const double pdelta_h = 0.6;
++    const double pdelta_l = sdr ? 0.3 : 0.0;
++    const double tph1 = sdr ? 0.75 : 0.9;
++    const double tpl1 = sdr ? 0.67 : 0.75;
++
++    *m_m = 2.4;
++    *m_n = 1.0;
++    *k1 = 1.0;
++    *k2 = 1.0;
++    *k3 = 1.0;
++    *m_b = min_display_pq;
++
++    double mp0;
++    if (avg_l > tph0)
++        mp0 = pval_h;
++    else if (avg_l >= tpl0) {
++        const double w0 = (avg_l - tpl0) / (tph0 - tpl0);
++        mp0 = pval_h * w0 + pval_l * (1.0 - w0);
++    } else
++        mp0 = pval_l;
++
++    if (max_lum > tph1)
++        *m_p = mp0 + pdelta_h;
++    else if (max_lum >= tpl1) {
++        const double w1 = (max_lum - tpl1) / (tph1 - tpl1);
++        *m_p = mp0 + pdelta_h * w1 + pdelta_l * (1.0 - w1);
++    } else
++        *m_p = mp0 + pdelta_l;
++
++    double f = eval_base_ratio(max_lum, *m_p, *m_m, *m_n, *k1, *k2, *k3);
++    if (f < 1e-9)
++        f = 1e-9;
++    *m_a = (max_display_pq - min_display_pq) / f;
++}
++
++static double compute_ma_threshold(double m_p)
++{
++    if (m_p < 2.5)
++        return 0.990;
++    if (m_p < 3.5)
++        return 0.990 - (m_p - 2.5) * 0.111;
++    if (m_p < 4.5)
++        return 0.879 - (m_p - 3.5) * 0.102;
++    if (m_p < 7.5)
++        return 0.777 - (m_p - 4.5) * 0.079;
++    return 0.540;
++}
++
++static double compute_wa(const struct dvbridge_hdrvivid_solved *s, double ma_t, bool add_mb)
++{
++    double h_max = ma_t * eval_base_ratio(s->max_lum, s->m_p, s->m_m, s->m_n, s->k1, s->k2, s->k3);
++    if (add_mb)
++        h_max += s->m_b;
++    const double den = (double)s->max_lum - h_max;
++    if (fabs(den) < 1e-9)
++        return 0.0;
++    return ((double)s->max_display_pq - h_max) / den;
++}
++
++/* Sec 9.3.2.2 (HDR) and Sec 10.3.2.2 (SDR) P1spline Process 0 */
++static void p1_process0(double avg_l, bool sdr, double *th3_0, double *mb_0_0, double *base_offset)
++{
++    *base_offset = 0.0;
++    if (sdr) {
++        *th3_0 = 0.0;
++    } else {
++        const double hlmaxh2 = 0.6, hlmaxl2 = 0.3, tdmaxl2 = 0.1, tdmaxh2 = 0.25;
++        if (avg_l > hlmaxh2)
++            *th3_0 = tdmaxl2;
++        else if (avg_l >= hlmaxl2) {
++            const double w2 = (avg_l - hlmaxl2) / (hlmaxh2 - hlmaxl2);
++            *th3_0 = tdmaxl2 * w2 + tdmaxh2 * (1.0 - w2);
++        } else
++            *th3_0 = tdmaxh2;
++    }
++
++    const double avmaxh = 0.6, avmaxl = 0.3;
++    const double sdmaxl = sdr ? 0.9 : 0.96, sdmaxh = 1.0;
++    if (avg_l > avmaxh)
++        *mb_0_0 = sdmaxl;
++    else if (avg_l >= avmaxl) {
++        const double w3 = (avg_l - avmaxl) / (avmaxh - avmaxl);
++        *mb_0_0 = sdmaxl * w3 + sdmaxh * (1.0 - w3);
++    } else
++        *mb_0_0 = sdmaxh;
++}
++
++/* Shared 2-piece clamped cubic spline solver for Sec 9.3.3.2 / 9.3.3.3 / 9.3.3.4 / 10.3.3.2 */
++static void solve_two_cubics(double th1,
++                             double th2,
++                             double th3,
++                             double va1,
++                             double va2,
++                             double va3,
++                             double gd1,
++                             double gd3,
++                             double ma[2],
++                             double mb[2],
++                             double mc[2],
++                             double md[2])
++{
++    const double h1 = th2 - th1;
++    const double h2 = th3 - th2;
++    if (h1 < 1e-6 || h2 < 1e-6) {
++        const double s1 = h1 > 1e-6 ? (va2 - va1) / h1 : gd1;
++        const double s2 = h2 > 1e-6 ? (va3 - va2) / h2 : gd3;
++        ma[0] = va1;
++        mb[0] = s1;
++        mc[0] = 0.0;
++        md[0] = 0.0;
++        ma[1] = va2;
++        mb[1] = s2;
++        mc[1] = 0.0;
++        md[1] = 0.0;
++        return;
++    }
++    ma[0] = va1;
++    ma[1] = va2;
++    mb[0] = gd1;
++    mb[1] = (-3.0 * (va1 * h2 * h2 + va2 * h1 * h1 - va3 * h1 * h1 - h2 * h2 * va2) -
++             h1 * h2 * (h1 * gd3 + gd1 * h2)) /
++            (2.0 * h1 * h2 * (h1 + h2));
++    mc[0] = (3.0 * va2 - 2.0 * gd1 * h1 - 3.0 * va1 - mb[1] * h1) / (h1 * h1);
++    md[0] = (h1 * gd1 + h1 * mb[1] + 2.0 * va1 - 2.0 * va2) / (h1 * h1 * h1);
++    mc[1] = mc[0] + 3.0 * md[0] * h1;
++    md[1] = -(va3 - va2 - h2 * gd3 + mc[0] * h2 * h2 + 3.0 * md[0] * h1 * h2 * h2) / (2.0 * h2 * h2 * h2);
++}
++
++static void store_cubic_seg(struct dvbridge_hdrvivid_solved *s,
++                            int seg_idx,
++                            double th1,
++                            double th2,
++                            double th3,
++                            const double ma[2],
++                            const double mb[2],
++                            const double mc[2],
++                            const double md[2])
++{
++    s->th1[seg_idx] = th1;
++    s->th2[seg_idx] = th2;
++    s->th3[seg_idx] = th3;
++    s->ma[0][seg_idx] = ma[0];
++    s->mb[0][seg_idx] = mb[0];
++    s->mc[0][seg_idx] = mc[0];
++    s->md[0][seg_idx] = md[0];
++    s->ma[1][seg_idx] = ma[1];
++    s->mb[1][seg_idx] = mb[1];
++    s->mc[1][seg_idx] = mc[1];
++    s->md[1][seg_idx] = md[1];
++}
++
++static double eval_piecewise(const struct dvbridge_hdrvivid_solved *s, double l)
++{
++    if (l < 0.0)
++        l = 0.0;
++    if (l < s->th3_0)
++        return s->mb_0_0 * l + s->base_offset;
++
++    if (s->has_seg1) {
++        if (l < s->th2[0]) {
++            const double h = l - s->th1[0];
++            return ((s->md[0][0] * h + s->mc[0][0]) * h + s->mb[0][0]) * h + s->ma[0][0];
++        }
++        if (l < s->th3[0]) {
++            const double h = l - s->th2[0];
++            return ((s->md[1][0] * h + s->mc[1][0]) * h + s->mb[1][0]) * h + s->ma[1][0];
++        }
++    }
++
++    if (s->has_seg2) {
++        if (l <= s->th1[1])
++            return eval_base_curve(s, l);
++        if (l < s->th2[1]) {
++            const double h = l - s->th1[1];
++            return ((s->md[0][1] * h + s->mc[0][1]) * h + s->mb[0][1]) * h + s->ma[0][1];
++        }
++        if (l < s->th3[1]) {
++            const double h = l - s->th2[1];
++            return ((s->md[1][1] * h + s->mc[1][1]) * h + s->mb[1][1]) * h + s->ma[1][1];
++        }
++        if (s->seg2_th_mode == 1u || s->seg2_th_mode == 2u)
++            return s->mbh * (l - s->th3[1]) + s->baseh;
++        return eval_base_curve(s, l);
++    }
++
++    return eval_base_curve(s, l);
++}
++
++static const struct dvbridge_hdrvivid_tm_param *select_tm_param(const struct dvbridge_plain_hdrvivid *h,
++                                                                 bool sdr,
++                                                                 double max_display_pq)
++{
++    if (!h->tone_mapping_mode_flag || h->tone_mapping_param_num < 1)
++        return NULL;
++    const struct dvbridge_hdrvivid_tm_param *best = NULL;
++    double best_diff = 1e9;
++    const uint8_t n = h->tone_mapping_param_num <= DVBRIDGE_HDRVIVID_MAX_TM_PARAMS
++                          ? h->tone_mapping_param_num
++                          : DVBRIDGE_HDRVIVID_MAX_TM_PARAMS;
++    for (uint8_t i = 0; i < n; ++i) {
++        const struct dvbridge_hdrvivid_tm_param *cand = &h->tm[i];
++        const bool is_sdr_set = cand->targeted_luminance_pq == DVBRIDGE_HDRVIVID_SDR_TARGET_PQ;
++        if (sdr != is_sdr_set)
++            continue;
++        const double diff = fabs((double)cand->targeted_luminance - max_display_pq);
++        if (!best || diff < best_diff) {
++            best = cand;
++            best_diff = diff;
++        }
++    }
++    return best;
++}
++
++bool dvbridge_hdrvivid_solve_scene(const struct dvbridge_plain_hdrvivid *h,
++                                   float peak_nits,
++                                   float min_nits,
++                                   bool sdr,
++                                   struct dvbridge_hdrvivid_solved *out)
++{
++    if (!h || !h->present || !out || !isfinite(peak_nits) || peak_nits <= 0.0f || peak_nits > 10000.0f)
++        return false;
++    if (!isfinite(min_nits) || min_nits < 0.0f || min_nits >= peak_nits)
++        min_nits = 0.0f;
++
++    memset(out, 0, sizeof(*out));
++    out->sdr = sdr;
++    out->peak_nits = peak_nits;
++    out->max_display_pq = (float)pq_inv_nits(peak_nits);
++    out->min_display_pq = min_nits > 0.0f ? (float)pq_inv_nits(min_nits) : 0.0f;
++    out->max_master_luma = (isfinite(h->master_max_luma) && h->master_max_luma > 0.0f &&
++                            h->master_max_luma <= 10000.0f)
++                               ? h->master_max_luma
++                               : 4000.0f;
++    out->rml_pq = (float)pq_inv_nits(out->max_master_luma);
++    const double max_lum = compute_max_lum(h, out->rml_pq, out->max_display_pq);
++    out->max_lum = (float)max_lum;
++
++    const struct dvbridge_hdrvivid_tm_param *grp = select_tm_param(h, sdr, out->max_display_pq);
++    const bool effective_tm = (grp != NULL);
++    const bool base_flag = effective_tm && grp->base_flag;
++    const uint8_t delta_mode = base_flag ? grp->delta_mode : 0u;
++    const double targeted = (base_flag && grp->targeted_luminance > 1e-6f)
++                                ? (double)grp->targeted_luminance
++                                : (double)out->max_display_pq;
++
++    /* 1. Compute base curve parameters without m_b adjustment (9.2.3/9.2.4/9.2.5 / 10.2.2) */
++    if (!effective_tm || !base_flag) {
++        base_process0(h->average_maxrgb, max_lum, out->max_display_pq, out->min_display_pq, sdr,
++                      &out->m_p, &out->m_m, &out->m_a, &out->m_b, &out->m_n, &out->k1, &out->k2,
++                      &out->k3);
++    } else {
++        const bool same_target = fabs(targeted - (double)out->max_display_pq) <= 0.5 / 4095.0;
++        if (same_target || delta_mode == 3u || delta_mode >= 7u) {
++            out->m_p = grp->m_p;
++            out->m_m = grp->m_m;
++            out->m_a = grp->m_a;
++            out->m_b = grp->m_b;
++            out->m_n = grp->m_n;
++            out->k1 = grp->k1;
++            out->k2 = grp->k2;
++            out->k3 = grp->k3;
++        } else if (delta_mode == 0u || delta_mode == 2u || delta_mode == 4u || delta_mode == 6u) {
++            /* Sec 9.2.4 Adjust 1 */
++            const double span = (double)out->max_display_pq - (double)out->min_display_pq;
++            out->m_m = grp->m_m;
++            out->m_n = grp->m_n;
++            out->k1 = grp->k1;
++            out->k2 = grp->k2;
++            out->k3 = grp->k3;
++            out->m_b = (double)grp->m_b * (span / targeted);
++            out->m_a = (double)grp->m_a * (span / targeted);
++            const double dnits = fabs(pq_eotf_nits(out->max_display_pq) - pq_eotf_nits(targeted));
++            const double mp0 = (double)grp->m_p + (double)grp->delta * sqrt(dnits / 100.0);
++            out->m_p = clip3(3.0, 7.5, mp0);
++        } else {
++            /* Sec 9.2.5 Adjust 2 (delta_mode == 1 or 5) */
++            double mp1, mm1, ma1, mb1, mn1, k1_1, k2_1, k3_1;
++            base_process0(h->average_maxrgb, max_lum, out->max_display_pq, out->min_display_pq, sdr,
++                          &mp1, &mm1, &ma1, &mb1, &mn1, &k1_1, &k2_1, &k3_1);
++            const double dnits = fabs(pq_eotf_nits(out->max_display_pq) - pq_eotf_nits(targeted));
++            const double w = clip3(0.0, 1.0, (double)grp->delta * sqrt(dnits / 100.0));
++            out->m_p = (1.0 - w) * (double)grp->m_p + w * mp1;
++            out->m_m = (1.0 - w) * (double)grp->m_m + w * mm1;
++            out->m_n = (1.0 - w) * (double)grp->m_n + w * mn1;
++            out->k1 = (1.0 - w) * (double)grp->k1 + w * k1_1;
++            out->k2 = (1.0 - w) * (double)grp->k2 + w * k2_1;
++            out->k3 = (1.0 - w) * (double)grp->k3 + w * k3_1;
++            out->m_b = out->min_display_pq;
++            double f = eval_base_ratio(max_lum, out->m_p, out->m_m, out->m_n, out->k1, out->k2, out->k3);
++            if (f < 1e-9)
++                f = 1e-9;
++            out->m_a = ((double)out->max_display_pq - (double)out->min_display_pq) / f;
++        }
++    }
++
++    /* Resolve spline selection before Adjust 3 so Adjust 3 knows TH3[1] cleanly */
++    const bool use_stream_spline = effective_tm && grp->spline_flag;
++    const bool seg1_from_stream = use_stream_spline && grp->spline[0].th_mode == 0u;
++    const bool seg1_default = !use_stream_spline;
++    const bool has_seg2_input = use_stream_spline &&
++                                (grp->spline[0].th_mode != 0u || grp->spline_num == 2u);
++    const struct dvbridge_hdrvivid_spline_param *seg2_param =
++        use_stream_spline ? (grp->spline[0].th_mode != 0u ? &grp->spline[0]
++                             : grp->spline_num == 2u      ? &grp->spline[1]
++                                                          : NULL)
++                          : NULL;
++
++    /* 2. P1spline baseline + optional P1spline Process 1 */
++    if (seg1_from_stream) {
++        out->th3_0 = grp->spline[0].th;
++        out->mb_0_0 = grp->spline[0].th_mb;
++        out->base_offset = grp->spline[0].base_offset;
++    } else {
++        p1_process0(h->average_maxrgb, sdr, &out->th3_0, &out->mb_0_0, &out->base_offset);
++    }
++
++    double th1_1 = out->th3_0;
++    double th2_1 = th1_1 + 0.15;
++    double th3_1 = th2_1 + 0.5 * th2_1 - 0.5 * th1_1;
++    if (seg1_from_stream) {
++        th1_1 = grp->spline[0].th;
++        th2_1 = th1_1 + grp->spline[0].delta1;
++        th3_1 = th1_1 + grp->spline[0].delta1 + grp->spline[0].delta2;
++    }
++
++    /* 3. Sec 9.2.6 Base curve Adjust 3 (m_b adjustment using TH3[1]) */
++    double mb0 = out->m_b;
++    const double ma_t = compute_ma_threshold(out->m_p);
++    const double wa = compute_wa(out, ma_t, false);
++    if (base_flag && delta_mode < 3u && out->m_a > ma_t)
++        mb0 = (1.0 - wa) * out->m_b;
++    out->m_b = mb0;
++    const double va3_p3 = eval_base_curve(out, th3_1);
++    if (va3_p3 > th3_1 && va3_p3 > 0.0 && delta_mode != 2u && delta_mode != 3u && delta_mode != 6u)
++        out->m_b = mb0 - (va3_p3 - th3_1);
++
++    /* 4. Sec 9.3.2.4 P1spline Adjust 0 (when effective_tm) */
++    if (effective_tm && base_flag && delta_mode < 3u && out->m_a > ma_t) {
++        const double wa_p1 = compute_wa(out, ma_t, true);
++        const double wa_clamped = clip3(0.0, 1.0, wa_p1);
++        const double mb_mid = out->mb_0_0;
++        const double th3_mid = out->th3_0;
++        out->mb_0_0 = clip3(mb_mid, 1.0, mb_mid + (1.0 - mb_mid) * wa_clamped);
++        out->th3_0 = clip3(th3_mid, 1.0, th3_mid + (max_lum - th3_mid) * wa_clamped);
++        if (seg1_from_stream) {
++            th1_1 = out->th3_0;
++            if (th2_1 <= th1_1)
++                th2_1 = th1_1 + grp->spline[0].delta1;
++            if (th3_1 <= th2_1)
++                th3_1 = th2_1 + grp->spline[0].delta2;
++        } else if (seg1_default) {
++            th1_1 = out->th3_0;
++            th2_1 = th1_1 + 0.15;
++            th3_1 = th2_1 + 0.5 * th2_1 - 0.5 * th1_1;
++        }
++    }
++
++    /* 5. Segment 1 cubic spline (9.3.3.2 / 9.3.3.3 / 10.3.3.2) */
++    double prev_th3 = out->th3_0;
++    if (seg1_from_stream || seg1_default) {
++        out->has_seg1 = true;
++        const double va1 = out->mb_0_0 * th1_1 + out->base_offset;
++        double va3 = eval_base_curve(out, th3_1);
++        if (seg1_from_stream && va3 > th3_1 && delta_mode != 2u && delta_mode != 3u && delta_mode != 6u)
++            va3 = th3_1;
++        if (va3 < va1 + 1e-6)
++            va3 = va1 + 1e-6;
++        const double str = seg1_from_stream ? (double)grp->spline[0].strength : 0.0;
++        const double span1 = th3_1 - th1_1;
++        double va2 = (span1 > 1e-6)
++                         ? va1 + (th2_1 - th1_1) * (va3 - va1) / span1 + (va3 - va1) * str * 0.5
++                         : 0.5 * (va1 + va3);
++        if (seg1_from_stream && va2 > th2_1 && delta_mode != 2u && delta_mode != 3u && delta_mode != 6u)
++            va2 = th2_1;
++        if (va2 <= va1 + 1e-6 || va2 >= va3 - 1e-6)
++            va2 = 0.5 * (va1 + va3);
++        const double gd1 = out->mb_0_0;
++        const double gd3 = eval_base_slope(out, th3_1);
++        double ma[2], mb[2], mc[2], md[2];
++        solve_two_cubics(th1_1, th2_1, th3_1, va1, va2, va3, gd1, gd3, ma, mb, mc, md);
++        store_cubic_seg(out, 0, th1_1, th2_1, th3_1, ma, mb, mc, md);
++        prev_th3 = th3_1;
++    }
++
++    /* 6. Segment 2 cubic spline (9.3.3.4 Process 2) */
++    if (has_seg2_input && seg2_param) {
++        double th1_2 = seg2_param->th;
++        double th2_2 = th1_2 + seg2_param->delta1;
++        double th3_2 = th1_2 + seg2_param->delta1 + seg2_param->delta2;
++        if (th3_2 >= prev_th3 && th3_2 > th1_2 + 1e-6) {
++            if (th1_2 < prev_th3) {
++                th1_2 = prev_th3;
++                th2_2 = 0.5 * (th1_2 + th3_2);
++            }
++            const double va1 = eval_base_curve(out, th1_2);
++            double va3 = eval_base_curve(out, th3_2);
++            const uint8_t m2 = seg2_param->th_mode;
++            if ((m2 == 1u || m2 == 2u) && delta_mode != 3u) {
++                va3 = out->max_display_pq;
++                if (va3 > th3_2 && delta_mode != 2u && delta_mode != 6u) {
++                    th3_2 = va3;
++                    th2_2 = th1_2 + (th3_2 - th1_2) * 0.5;
++                }
++            } else if ((m2 == 1u || m2 == 2u) && delta_mode == 3u) {
++                va3 = targeted;
++            }
++            if (va3 < va1 + 1e-6)
++                va3 = va1 + 1e-6;
++            const double span2 = th3_2 - th1_2;
++            double va2 = (span2 > 1e-6)
++                             ? va1 + (th2_2 - th1_2) * (va3 - va1) / span2 +
++                                   (va3 - va1) * (double)seg2_param->strength * 0.5
++                             : 0.5 * (va1 + va3);
++            if ((m2 == 1u || m2 == 2u) && va2 > th2_2 && delta_mode != 2u && delta_mode != 3u &&
++                delta_mode != 6u)
++                va2 = th2_2;
++            if (va2 <= va1 + 1e-6 || va2 >= va3 - 1e-6)
++                va2 = 0.5 * (va1 + va3);
++
++            const double gd1 = eval_base_slope(out, th1_2);
++            const double gd2 = eval_base_slope(out, th3_2); /* 9.3.3.4 (g) evaluates at TH3[2] */
++            double gd3;
++            if ((m2 == 1u || m2 == 2u) && fabs(va3 - th3_2) <= 1e-6 &&
++                delta_mode != 2u && delta_mode != 3u && delta_mode != 6u) {
++                gd3 = 1.0;
++            } else if (m2 == 1u) {
++                const double th_str = seg2_param->strength;
++                const double mid_t = span2 > 1e-6 ? (va3 - va1) / span2 : 0.0;
++                const double down_t = fmax(gd1, mid_t * 0.1);
++                const double span_hi = th3_2 - th2_2;
++                const double up_t = fmax(gd1, span_hi > 1e-6 ? (va3 - va1) / span_hi : mid_t);
++                gd3 = th_str < 0.0 ? (down_t * (-th_str) + mid_t * (1.0 + th_str))
++                                   : (up_t * th_str + mid_t * (1.0 - th_str));
++                if (gd3 > 1.0)
++                    gd3 = 1.0;
++                if (gd3 < 0.0)
++                    gd3 = 0.0;
++            } else if (m2 == 2u) {
++                gd3 = gd2 - (double)seg2_param->th_mb;
++                if (gd3 < 0.0)
++                    gd3 = 0.0;
++            } else {
++                gd3 = gd2;
++            }
++
++            double ma[2], mb[2], mc[2], md[2];
++            solve_two_cubics(th1_2, th2_2, th3_2, va1, va2, va3, gd1, gd3, ma, mb, mc, md);
++            store_cubic_seg(out, 1, th1_2, th2_2, th3_2, ma, mb, mc, md);
++            out->has_seg2 = true;
++            out->seg2_th_mode = m2;
++            const double h1_tail = th3_2 - th2_2;
++            out->mbh = 3.0 * md[1] * h1_tail * h1_tail + 2.0 * mc[1] * h1_tail + mb[1];
++            out->baseh = ((md[1] * h1_tail + mc[1]) * h1_tail + mb[1]) * h1_tail + ma[1];
++        }
++    }
++
++    /* 7. Build 1024-entry 1D LUT on [0.0, 1.0] with range clamp & non-decreasing monotonicity */
++    double prev = 0.0;
++    for (int i = 0; i < DVBRIDGE_HDRVIVID_LUT_SIZE; ++i) {
++        const double x = (double)i / (double)(DVBRIDGE_HDRVIVID_LUT_SIZE - 1);
++        double y = eval_piecewise(out, x);
++        if (!isfinite(y))
++            y = prev;
++        y = clip3(0.0, 1.0, y);
++        if (i > 0 && y < prev)
++            y = prev;
++        out->lut[i] = (float)y;
++        prev = y;
++    }
++
++    /* 8. Sec 9.5 Color correction uniforms */
++    out->color_correction = h->color_saturation_mapping_flag && h->color_saturation_num > 0u;
++    out->has_c1 = out->color_correction && h->color_saturation_num >= 2u;
++    out->c0 = out->color_correction ? h->color_saturation_gain[0] : 0.0f;
++    out->c1 = out->has_c1 ? h->color_saturation_gain[1] : 0.0f;
++    out->sat_m_exp = out->has_c1 ? (uint8_t)(h->color_saturation_m_exp & 0x03u) : 0u;
++    out->valid = true;
++    out->tml_tm = (float)dvbridge_hdrvivid_eval_lut(out, out->max_display_pq);
++    return true;
++}
++
++double dvbridge_hdrvivid_eval_lut(const struct dvbridge_hdrvivid_solved *s, double l_pq)
++{
++    if (!s || !s->valid)
++        return clip3(0.0, 1.0, l_pq);
++    const double x = clip3(0.0, 1.0, l_pq);
++    const double pos = x * (double)(DVBRIDGE_HDRVIVID_LUT_SIZE - 1);
++    int idx = (int)floor(pos);
++    if (idx >= DVBRIDGE_HDRVIVID_LUT_SIZE - 1)
++        idx = DVBRIDGE_HDRVIVID_LUT_SIZE - 2;
++    if (idx < 0)
++        idx = 0;
++    const double frac = pos - (double)idx;
++    return (double)s->lut[idx] * (1.0 - frac) + (double)s->lut[idx + 1] * frac;
++}
++
++void dvbridge_hdrvivid_apply_pixel_ref(const struct dvbridge_hdrvivid_solved *s,
++                                       const float in_pq[3],
++                                       float out_pq[3])
++{
++    double r = clip3(0.0, 1.0, in_pq[0]);
++    double g = clip3(0.0, 1.0, in_pq[1]);
++    double b = clip3(0.0, 1.0, in_pq[2]);
++    if (!s || !s->valid) {
++        out_pq[0] = (float)r;
++        out_pq[1] = (float)g;
++        out_pq[2] = (float)b;
++        return;
++    }
++
++    const double f_max = fmax(fmax(r, g), b);
++    const double f_max_tm = dvbridge_hdrvivid_eval_lut(s, f_max);
++    const double e_in = pq_eotf_norm(f_max);
++    const double e_out = pq_eotf_norm(f_max_tm);
++    double r_tm, g_tm, b_tm;
++    if (e_in > 1e-12) {
++        const double k = e_out / e_in;
++        r_tm = pq_eotf_norm(r) * k;
++        g_tm = pq_eotf_norm(g) * k;
++        b_tm = pq_eotf_norm(b) * k;
++    } else {
++        r_tm = g_tm = b_tm = (f_max_tm > 1e-6) ? e_out : 0.0;
++    }
++
++    double r_tm_pq = pq_inv_norm(clip3(0.0, 1.0, r_tm));
++    double g_tm_pq = pq_inv_norm(clip3(0.0, 1.0, g_tm));
++    double b_tm_pq = pq_inv_norm(clip3(0.0, 1.0, b_tm));
++
++    if (!s->color_correction) {
++        out_pq[0] = (float)r_tm_pq;
++        out_pq[1] = (float)g_tm_pq;
++        out_pq[2] = (float)b_tm_pq;
++        return;
++    }
++
++    const double y = 0.2627 * r_tm_pq + 0.6780 * g_tm_pq + 0.0593 * b_tm_pq;
++    double cb = -0.1396 * r_tm_pq - 0.3604 * g_tm_pq + 0.5000 * b_tm_pq;
++    double cr = 0.5000 * r_tm_pq - 0.4598 * g_tm_pq - 0.0402 * b_tm_pq;
++    const double f_max_tm_pq = fmax(fmax(r_tm_pq, g_tm_pq), b_tm_pq);
++
++    double sca;
++    const double tml = (double)s->max_display_pq;
++    const double rml = (double)s->rml_pq;
++    if (f_max > tml && s->has_c1) {
++        const double b_ratio = (tml > 1e-6 && s->c0 != 0.0f) ? pow(clip3(1e-6, 4.0, (double)s->tml_tm / tml), s->c0) : 1.0;
++        const double b_coef = clip3(0.8, 1.0, b_ratio);
++        const double m_val = (double)(1u << (s->sat_m_exp & 0x03u));
++        if (f_max < rml && rml > tml + 1e-6) {
++            const double u = clip3(0.0, 1.0, (f_max - tml) / (rml - tml));
++            sca = b_coef - (double)s->c1 * 0.4 * pow(u, m_val);
++        } else {
++            sca = b_coef - (double)s->c1 * 0.4;
++        }
++        sca = clip3(0.0, 1.0, sca);
++    } else {
++        const double ratio = f_max > 1e-6 ? clip3(1e-6, 4.0, f_max_tm_pq / f_max) : 1.0;
++        const double p = s->c0 > 0.0f ? pow(ratio, (double)s->c0) : 1.0;
++        sca = clip3(0.8, 1.0, p);
++    }
++
++    cb *= sca;
++    cr *= sca;
++    out_pq[0] = (float)clip3(0.0, 1.0, y + 1.4746 * cr);
++    out_pq[1] = (float)clip3(0.0, 1.0, y - 0.1645 * cb - 0.5713 * cr);
++    out_pq[2] = (float)clip3(0.0, 1.0, y + 1.8814 * cb - 0.0001 * cr);
++}
+diff --git a/tools/dvbridge/dvbridge_hdrvivid_map.h b/tools/dvbridge/dvbridge_hdrvivid_map.h
+new file mode 100644
+index 0000000..6b9b851
+--- /dev/null
++++ b/tools/dvbridge/dvbridge_hdrvivid_map.h
+@@ -0,0 +1,124 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++#ifndef DVBRIDGE_HDRVIVID_MAP_H
++#define DVBRIDGE_HDRVIVID_MAP_H
++/* Hades: full HDR Vivid T.35 dynamic metadata parser and T/UWA 005.1-2024 V1.3
++ * Chapter 9 (HDR display adaptation) & Chapter 10 (SDR adaptation) solver.
++ * Header has no libplacebo or FFmpeg dependencies so renderers, VideoPicture,
++ * and host unit tests can include it directly. */
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define DVBRIDGE_HDRVIVID_LUT_SIZE 1024
++#define DVBRIDGE_HDRVIVID_MAX_TM_PARAMS 2
++#define DVBRIDGE_HDRVIVID_MAX_SPLINES 2
++#define DVBRIDGE_HDRVIVID_SDR_TARGET_PQ 2080u
++
++struct dvbridge_hdrvivid_spline_param {
++    uint8_t th_mode;
++    float th_mb;
++    float base_offset;
++    float th;
++    float delta1;
++    float delta2;
++    float strength;
++};
++
++struct dvbridge_hdrvivid_tm_param {
++    uint16_t targeted_luminance_pq; /* raw 12-bit: 2080 indicates SDR parameter set (7.4.8) */
++    float targeted_luminance;       /* targeted_luminance_pq / 4095.0f */
++    bool base_flag;
++    float m_p;
++    float m_m;
++    float m_a;
++    float m_b;                      /* raw * 0.25f / 1023.0f (T/UWA 005.1 7.4.13) */
++    float m_n;
++    uint8_t k1;
++    uint8_t k2;
++    uint8_t k3_raw;
++    float k3;                       /* k3_raw == 2 ? maximum_maxrgb : (float)k3_raw (7.4.17) */
++    uint8_t delta_mode;
++    float delta;                    /* negated when delta_mode is 2 or 6 (7.4.19) */
++    bool spline_flag;
++    uint8_t spline_num;             /* 1 or 2 */
++    struct dvbridge_hdrvivid_spline_param spline[DVBRIDGE_HDRVIVID_MAX_SPLINES];
++};
++
++struct dvbridge_plain_hdrvivid {
++    bool present;
++    uint8_t system_start_code;
++    uint16_t minimum_maxrgb_pq;
++    uint16_t average_maxrgb_pq;
++    uint16_t variance_maxrgb_pq;
++    uint16_t maximum_maxrgb_pq;
++    float minimum_maxrgb;
++    float average_maxrgb;
++    float variance_maxrgb;
++    float maximum_maxrgb;
++    bool tone_mapping_mode_flag;
++    uint8_t tone_mapping_param_num; /* 1 or 2 */
++    struct dvbridge_hdrvivid_tm_param tm[DVBRIDGE_HDRVIVID_MAX_TM_PARAMS];
++    bool color_saturation_mapping_flag;
++    uint8_t color_saturation_num;   /* 0..7 (7.4.29) */
++    float color_saturation_gain[2]; /* [0]: raw0/128, [1]: (raw1 & 0xFC)/128 (7.4.30) */
++    uint8_t color_saturation_m_exp; /* raw1 & 0x03 -> M = 1u << m_exp (9.5 eq 121) */
++    float master_max_luma;          /* mastering peak cd/m2; 0 defaults to 4000 cd/m2 */
++};
++
++struct dvbridge_hdrvivid_solved {
++    bool valid;
++    bool sdr;
++    float peak_nits;
++    float max_display_pq; /* TML */
++    float min_display_pq;
++    float max_master_luma; /* cd/m2 */
++    float rml_pq;          /* PQ_EOTF^-1(max_master_luma) */
++    float max_lum;         /* Sec 9.2.2 */
++    /* Base curve parameters (Sec 9.2 / 10.2) */
++    double m_p, m_m, m_a, m_b, m_n, k1, k2, k3;
++    /* P1spline & P3spline parameters (Sec 9.3 / 10.3) */
++    double th3_0, mb_0_0, base_offset;
++    bool has_seg1;
++    bool has_seg2;
++    uint8_t seg2_th_mode;
++    /* index 0: n=1 ([TH1[1]..TH3[1]]), index 1: n=2 ([TH1[2]..TH3[2]]) */
++    double th1[2], th2[2], th3[2];
++    /* [piece 0/1][n: 0 -> n=1, 1 -> n=2] */
++    double ma[2][2], mb[2][2], mc[2][2], md[2][2];
++    double mbh, baseh; /* linear extension beyond TH3[2] for 3Spline_TH_mode 1 or 2 */
++    /* Sec 9.5 color correction parameters */
++    bool color_correction;
++    bool has_c1;
++    float c0, c1;
++    uint8_t sat_m_exp; /* 0..3 -> M = 2^m_exp */
++    float tml_tm;      /* curve evaluated at TML */
++    /* Solved monotonic 1D LUT over [0.0, 1.0] PQ -> [0.0, 1.0] fMAX_TM PQ */
++    float lut[DVBRIDGE_HDRVIVID_LUT_SIZE];
++};
++
++bool dvbridge_hdrvivid_parse_t35(const uint8_t *t35, size_t size, struct dvbridge_plain_hdrvivid *out);
++bool dvbridge_hdrvivid_solve_scene(const struct dvbridge_plain_hdrvivid *h,
++                                   float peak_nits,
++                                   float min_nits,
++                                   bool sdr,
++                                   struct dvbridge_hdrvivid_solved *out);
++double dvbridge_hdrvivid_eval_lut(const struct dvbridge_hdrvivid_solved *s, double l_pq);
++void dvbridge_hdrvivid_apply_pixel_ref(const struct dvbridge_hdrvivid_solved *s,
++                                       const float in_pq[3],
++                                       float out_pq[3]);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 013ff43..d92c790 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -47,6 +47,8 @@ enum {
+     NOTE_HDR10PLUS_LL_FAILED = 65536,
+     NOTE_TRIM_OFF = 131072,
+     NOTE_L5_NONE = 262144,
++    NOTE_HDRVIVID_LL = 524288,
++    NOTE_HDRVIVID_LL_FAILED = 1048576,
+ };
+ 
+ /* Hades: the bridge's own passes that are timed (dvbridge_render_time_passes()), each with a few
+@@ -110,11 +112,12 @@ struct reuse_key {
+     int step, base_transfer, gui_level, gamut_asked;
+     bool el_known, flip, early, legacy, mmr, identity_off, all_rows, ipt_wanted, source_wanted,
+         compute, ipt_compute, serializer, tunnel, low_latency, ll_pattern, ll_curve_failed,
+-        trim_failed, lut_failed, gamut_fine_failed;
++        ll_vivid_failed, plain_vivid_failed, trim_failed, lut_failed, gamut_fine_failed;
+     uintptr_t lut;
+     uint64_t lut_signature;
+     struct dvbridge_hdr10_mapping ll_mapping;
+     struct dvbridge_plain_hdr10plus ll_hdr10plus;
++    struct dvbridge_plain_hdrvivid ll_hdrvivid;
+     /* Hades: HDR over the tunnel (render_hdr10()): the view, the size of the output, the mapping to the
+      * display and the upscaler (the picture of a plain one is compared as its metadata) */
+     struct dvbridge_view view;
+@@ -263,6 +266,15 @@ struct dvbridge_renderer {
+     bool ll_curve_tried, ll_curve_drawn, ll_curve_failed;
+     /* ... and the last render drew a picture without the curve it has, because of ll_curve_failed */
+     bool ll_curve_held;
++    /* Hades: HDR Vivid sent as Dolby Vision in Low-Latency (dvbridge_render_set_hdrvivid()) and plain
++     * HDR Vivid dynamic adaptation (dvbridge_plain::hdrvivid): shared Ch 9/10 LUT + Sec 9.5 Sca */
++    struct dvbridge_plain_hdrvivid ll_hdrvivid;
++    bool ll_vivid_tried, ll_vivid_drawn, ll_vivid_failed, ll_vivid_held;
++    bool plain_vivid_tried, plain_vivid_failed;
++    pl_tex vivid_lut;
++    int vivid_lut_comps;
++    bool vivid_lut_valid;
++    float vivid_lut_cached[DVBRIDGE_HDRVIVID_LUT_SIZE];
+     /* Hades: the trim pass (dvbridge_trims.h): the render in hand has one (trim_tried); one could
+        not be drawn on
+      * this GPU, and pictures are mapped without it from here on (trim_failed; trim_retry()) */
+@@ -769,6 +781,22 @@ static void map_hdr10plus(struct dvbridge_renderer *r, const struct dvbridge_hdr
+ static bool ll_curve_usable(struct dvbridge_renderer *r);
+ static bool ll_curve_retry(struct dvbridge_renderer *r, bool ok);
+ static void ll_curve_kept(struct dvbridge_renderer *r, bool ok);
++struct vivid_pass {
++    bool on, called;
++    pl_tex lut;
++    float sat0[4];
++    float sat1[4];
++};
++static void map_hdrvivid(struct dvbridge_renderer *r, const struct dvbridge_hdr10_mapping *m,
++                         struct pl_color_space *source, struct pl_color_map_params *params,
++                         const struct dvbridge_plain_hdrvivid *h, struct vivid_pass *pass,
++                         bool low_latency);
++static struct pl_hook_res hdrvivid_hook_run(void *priv, const struct pl_hook_params *p);
++static bool ll_vivid_usable(struct dvbridge_renderer *r);
++static bool ll_vivid_retry(struct dvbridge_renderer *r, bool ok);
++static void ll_vivid_kept(struct dvbridge_renderer *r, bool ok);
++static bool plain_vivid_retry(struct dvbridge_renderer *r, bool ok);
++static void plain_vivid_kept(struct dvbridge_renderer *r, bool ok);
+ static const struct dvbridge_level1 *level1_noted(struct dvbridge_renderer *r, const void *metadata,
+                                                   size_t bytes, struct dvbridge_level1 *level1);
+ static bool trim_prepare(struct dvbridge_renderer *r, const struct dvbridge_hdr10_mapping *m,
+@@ -891,9 +919,17 @@ void dvbridge_renderer_reset(struct dvbridge_renderer *r)
+     dvbridge_reset(r->context);
+     r->noted = r->fresh = 0;
+     r->trim_failed = false;
+-    /* Hades: (a new stream: no HDR10+ metadata until they are given, and the curve is tried again) */
++    /* Hades: (a new stream: no HDR10+ or HDR Vivid metadata until they are given, and the curve is tried again) */
+     r->ll_hdr10plus = (struct dvbridge_plain_hdr10plus){0};
+     r->ll_curve_failed = false;
++    r->ll_hdrvivid = (struct dvbridge_plain_hdrvivid){0};
++    r->ll_vivid_tried = false;
++    r->ll_vivid_drawn = false;
++    r->ll_vivid_failed = false;
++    r->ll_vivid_held = false;
++    r->plain_vivid_tried = false;
++    r->plain_vivid_failed = false;
++    r->vivid_lut_valid = false;
+ }
+ 
+ void dvbridge_render_set_frame_period(struct dvbridge_renderer *r, double period)
+@@ -941,6 +977,8 @@ bool dvbridge_render_take_notes(struct dvbridge_renderer *r, struct dvbridge_ren
+     notes->hdr10plus_curve = r->fresh & NOTE_HDR10PLUS_CURVE;
+     notes->hdr10plus_statistics = r->fresh & NOTE_HDR10PLUS_STATISTICS;
+     notes->hdr10plus_ll_failed = r->fresh & NOTE_HDR10PLUS_LL_FAILED;
++    notes->hdrvivid_ll = r->fresh & NOTE_HDRVIVID_LL;
++    notes->hdrvivid_ll_failed = r->fresh & NOTE_HDRVIVID_LL_FAILED;
+     r->fresh = 0;
+     return true;
+ }
+@@ -980,6 +1018,7 @@ void dvbridge_renderer_destroy(struct dvbridge_renderer *r)
+     pl_tex_destroy(r->gpu, &r->hdr10[1]);
+     pl_tex_destroy(r->gpu, &r->rgb);
+     pl_tex_destroy(r->gpu, &r->rgb_kept);
++    pl_tex_destroy(r->gpu, &r->vivid_lut);
+     free(r->reuse_meta);
+     dvbridge_lut_state_destroy(r->gpu, &r->lut_state);
+     pl_renderer_destroy(&r->renderer);
+@@ -1565,6 +1604,8 @@ static bool reuse_key_of(const struct dvbridge_renderer *r, const struct pl_fram
+     k->low_latency = r->low_latency;
+     k->ll_pattern = r->ll_pattern;
+     k->ll_curve_failed = r->ll_curve_failed;
++    k->ll_vivid_failed = r->ll_vivid_failed;
++    k->plain_vivid_failed = r->plain_vivid_failed;
+     k->trim_failed = r->trim_failed;
+     k->lut_failed = r->lut_failed;
+     k->gamut_fine_failed = r->gamut_fine_failed;
+@@ -1572,6 +1613,7 @@ static bool reuse_key_of(const struct dvbridge_renderer *r, const struct pl_fram
+     k->lut_signature = r->lut ? r->lut->pl.signature : 0;
+     k->ll_mapping = r->ll_mapping;
+     k->ll_hdr10plus = r->ll_hdr10plus;
++    k->ll_hdrvivid = r->ll_hdrvivid;
+     return true;
+ }
+ 
+@@ -1854,6 +1896,7 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+     r->gui_drawn = 0;
+     r->ll_gui = 0; /* (Hades: set by dvbridge_render_rgb() for the picture it draws) */
+     r->ll_curve_drawn = r->ll_curve_held = false; /* (Hades: dvbridge_render_hdr10plus_curve()) */
++    r->ll_vivid_drawn = r->ll_vivid_held = false;
+     dvbridge_candidate_destroy(r->pending);
+     r->pending = NULL;
+     /* Hades: the picture that a composed render of the source transport made in the tiles of what
+@@ -2005,6 +2048,7 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+      * same mapping) and within its peak; the test pattern covers the raster, bars too */
+     struct pl_color_map_params ll_color;
+     struct trim_pass trim = {0};
++    struct vivid_pass vivid_pass = {0};
+     if (r->low_latency) {
+         struct dvbridge_level1 level1;
+         /* Hades: an HLG picture (HLG sent as Dolby Vision) is mapped by the same path, from HLG:
+@@ -2029,6 +2073,13 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+         r->ll_curve_held = curve && r->ll_curve_failed;
+         if (r->ll_curve_tried)
+             map_hdr10plus(r, &r->ll_mapping, &image.color, &ll_color, &r->ll_hdr10plus, true);
++        const bool vivid = !r->ll_curve_tried && ll_vivid_usable(r);
++        r->ll_vivid_tried = vivid && !r->ll_vivid_failed;
++        r->ll_vivid_held = vivid && r->ll_vivid_failed;
++        if (r->ll_vivid_tried) {
++            map_hdrvivid(r, &r->ll_mapping, &image.color, &ll_color, &r->ll_hdrvivid, &vivid_pass, true);
++            r->ll_vivid_tried = vivid_pass.on;
++        }
+         params.color_map_params = &ll_color;
+         mask.low_latency = true;
+         mask.peak = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, r->ll_mapping.peak);
+@@ -2081,9 +2132,18 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+     const struct pl_hook trim_hook = {
+         .stages = PL_HOOK_OUTPUT, .input = PL_HOOK_SIG_COLOR, .priv = &trim, .hook = trim_hook_run,
+         .signature = 0x4456424844525431ULL};
+-    const struct pl_hook *hooks[] = {&trim_hook, &hook};
+-    params.hooks = trim.on ? hooks : hooks + 1;
+-    params.num_hooks = trim.on ? 2 : 1;
++    const struct pl_hook vivid_hook = {
++        .stages = PL_HOOK_RGB, .input = PL_HOOK_SIG_COLOR, .priv = &vivid_pass, .hook = hdrvivid_hook_run,
++        .signature = 0x4456424856564431ULL};
++    const struct pl_hook *hooks[3];
++    int num_hooks = 0;
++    if (vivid_pass.on)
++        hooks[num_hooks++] = &vivid_hook;
++    if (trim.on)
++        hooks[num_hooks++] = &trim_hook;
++    hooks[num_hooks++] = &hook;
++    params.hooks = hooks;
++    params.num_hooks = num_hooks;
+     /* The area outside the place of a picture that does not fill the raster is black: libplacebo
+      * writes the place alone (PL_CLEAR_SKIP), all of it, every frame. Hades: so the texture is
+      * cleared only when what is outside is not known to be black: a new texture, a picture at
+@@ -2117,6 +2177,7 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+         mask.early_called = mask.early_mask;
+         mask.lut_called = mask.lut != NULL;
+         trim.called = trim.on;
++        vivid_pass.called = vivid_pass.on;
+         ccm_composed = r->reuse_ccm;
+     } else {
+         if (!packed && !whole && (!r->rgb_clean || !same_place(r->clean_place, geometry))) {
+@@ -2130,7 +2191,8 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+         time_render(r, &params);
+         rendered = pl_render_image(r->renderer, &image, &target, &params);
+     }
+-    r->ready = rendered && mask.called && !mask.failed && (!trim.on || trim.called) && (!mask.lut || mask.lut_called);
++    r->ready = rendered && mask.called && !mask.failed && (!trim.on || trim.called) &&
++               (!vivid_pass.on || vivid_pass.called) && (!mask.lut || mask.lut_called);
+     /* An EL sampling failure can otherwise return a successfully rendered BL-only frame. A composer of
+      * ETSI GS CCM 001 that failed on this GPU is not one: libplacebo composed the picture by its own
+      * reshaping, as with it turned off, and said so in the log. */
+@@ -2144,6 +2206,7 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+         r->not_drawn = WHY_PLACEBO_ERRORS;
+     r->ready = r->ready && clean;
+     r->ll_curve_drawn = r->ready && mask.low_latency && r->ll_curve_tried;
++    r->ll_vivid_drawn = r->ready && mask.low_latency && r->ll_vivid_tried && vivid_pass.called;
+     r->lut_applied = r->ready && mask.lut;
+     /* (Hades: a picture over HLG whose RPU declares PQ may be drawn by libplacebo's reshaping.) What
+      * the render composed, and why a base layer that is not in PQ was not composed, are of the render
+@@ -2232,6 +2295,7 @@ bool dvbridge_render_rgb(struct dvbridge_renderer *r, const struct pl_frame *sou
+     if (r) {
+         r->trim_tried = false;
+         r->ll_curve_tried = false;
++        r->ll_vivid_tried = false;
+         r->lut_tried = false;
+     }
+     bool ok = render_bars_first(r, source, metadata, bytes, pts, el_pts, geometry, NULL, false);
+@@ -2250,6 +2314,11 @@ bool dvbridge_render_rgb(struct dvbridge_renderer *r, const struct pl_frame *sou
+         ok = render_bars_first(r, source, metadata, bytes, pts, el_pts, geometry, NULL, false);
+         ll_curve_kept(r, ok);
+     }
++    /* Hades: without the HDR Vivid Ch 9/10 shader where it could not be drawn (Low-Latency) */
++    if (r && ll_vivid_retry(r, ok)) {
++        ok = render_bars_first(r, source, metadata, bytes, pts, el_pts, geometry, NULL, false);
++        ll_vivid_kept(r, ok);
++    }
+     /* Hades: without the 3D LUT where it could not be drawn (Low-Latency; said: dvbridge_render_lut_failed()) */
+     if (r && lut_retry(r, ok)) {
+         ok = render_bars_first(r, source, metadata, bytes, pts, el_pts, geometry, NULL, false);
+@@ -2259,6 +2328,8 @@ bool dvbridge_render_rgb(struct dvbridge_renderer *r, const struct pl_frame *sou
+      * where that was found while the ways of drawing were made ready, whose notes are not kept) */
+     if (r && ok && r->ll_curve_held)
+         note(r, NOTE_HDR10PLUS_LL_FAILED);
++    if (r && ok && r->ll_vivid_held)
++        note(r, NOTE_HDRVIVID_LL_FAILED);
+     restore_gl_state(&state);
+     /* Hades: Low-Latency: Kodi's GUI composited by the packer as it packs, where it is asked for
+      * this frame (dvbridge_render_set_gui_in_place(): the caller asks only where its packer can,
+@@ -3033,6 +3104,245 @@ static void ll_curve_kept(struct dvbridge_renderer *r, bool ok)
+         r->ll_curve_failed = false;
+ }
+ 
++/* Shared T/UWA 005.1-2024 Ch 9/10 GPU LUT upload and Sec 9.4/9.5 RGB+YCbCr shader hook */
++static bool vivid_lut_texture(struct dvbridge_renderer *r, const float lut[DVBRIDGE_HDRVIVID_LUT_SIZE])
++{
++    if (!r || !r->gpu)
++        return false;
++    if (!r->vivid_lut) {
++        pl_fmt fmt = pl_find_fmt(r->gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
++        int comps = 1;
++        if (!fmt) {
++            fmt = pl_find_fmt(r->gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
++            comps = 4;
++        }
++        if (!fmt)
++            return false;
++        r->vivid_lut = pl_tex_create(r->gpu, pl_tex_params(.w = DVBRIDGE_HDRVIVID_LUT_SIZE, .h = 1,
++                                                           .format = fmt, .sampleable = true,
++                                                           .host_writable = true,
++                                                           .debug_tag = PL_DEBUG_TAG));
++        if (!r->vivid_lut)
++            return false;
++        r->vivid_lut_comps = comps;
++        r->vivid_lut_valid = false;
++    }
++    if (r->vivid_lut_valid && memcmp(r->vivid_lut_cached, lut, sizeof(r->vivid_lut_cached)) == 0)
++        return true;
++    bool uploaded = false;
++    if (r->vivid_lut_comps == 1) {
++        uploaded = pl_tex_upload(r->gpu, pl_tex_transfer_params(.tex = r->vivid_lut, .ptr = lut));
++    } else {
++        float rgba[DVBRIDGE_HDRVIVID_LUT_SIZE * 4];
++        for (int i = 0; i < DVBRIDGE_HDRVIVID_LUT_SIZE; ++i) {
++            rgba[i * 4 + 0] = lut[i];
++            rgba[i * 4 + 1] = 0.0f;
++            rgba[i * 4 + 2] = 0.0f;
++            rgba[i * 4 + 3] = 1.0f;
++        }
++        uploaded = pl_tex_upload(r->gpu, pl_tex_transfer_params(.tex = r->vivid_lut, .ptr = rgba));
++    }
++    if (!uploaded) {
++        r->vivid_lut_valid = false;
++        return false;
++    }
++    memcpy(r->vivid_lut_cached, lut, sizeof(r->vivid_lut_cached));
++    r->vivid_lut_valid = true;
++    return true;
++}
++
++static const char DVBRIDGE_HDRVIVID_GLSL[] =
++    "{\n"
++    "    color.rgb = clamp(color.rgb, vec3(0.0), vec3(1.0));\n"
++    "    float vivid_fmax = max(color.r, max(color.g, color.b));\n"
++    "    float vivid_lp = vivid_fmax * 1023.0;\n"
++    "    int vivid_i0 = int(clamp(floor(vivid_lp), 0.0, 1022.0));\n"
++    "    int vivid_i1 = vivid_i0 + 1;\n"
++    "    float vivid_lf = clamp(vivid_lp - float(vivid_i0), 0.0, 1.0);\n"
++    "    float vivid_tm0 = texelFetch(dvbridge_vivid_lut, ivec2(vivid_i0, 0), 0).r;\n"
++    "    float vivid_tm1 = texelFetch(dvbridge_vivid_lut, ivec2(vivid_i1, 0), 0).r;\n"
++    "    float vivid_fmax_tm = mix(vivid_tm0, vivid_tm1, vivid_lf);\n"
++    "    float vivid_p_in = vivid_fmax > 0.0 ? pow(max(vivid_fmax, 1e-7), 0.012683313515655966) : 0.0;\n"
++    "    float vivid_num_in = max(vivid_p_in - 0.8359375, 0.0);\n"
++    "    float vivid_den_in = max(18.8515625 - 18.6875 * vivid_p_in, 1e-7);\n"
++    "    float vivid_e_in = vivid_num_in > 0.0 ? pow(max(vivid_num_in / vivid_den_in, 1e-12), 6.277394636015326) : 0.0;\n"
++    "    float vivid_p_out = vivid_fmax_tm > 0.0 ? pow(max(vivid_fmax_tm, 1e-7), 0.012683313515655966) : 0.0;\n"
++    "    float vivid_num_out = max(vivid_p_out - 0.8359375, 0.0);\n"
++    "    float vivid_den_out = max(18.8515625 - 18.6875 * vivid_p_out, 1e-7);\n"
++    "    float vivid_e_out = vivid_num_out > 0.0 ? pow(max(vivid_num_out / vivid_den_out, 1e-12), 6.277394636015326) : 0.0;\n"
++    "    vec3 vivid_rgb_tm;\n"
++    "    if (vivid_e_in > 1e-12) {\n"
++    "        float vivid_k = vivid_e_out / vivid_e_in;\n"
++    "        vec3 vivid_pv = mix(vec3(0.0), pow(max(color.rgb, vec3(1e-7)), vec3(0.012683313515655966)), greaterThan(color.rgb, vec3(0.0)));\n"
++    "        vec3 vivid_nv = max(vivid_pv - vec3(0.8359375), vec3(0.0));\n"
++    "        vec3 vivid_dv = max(vec3(18.8515625) - vec3(18.6875) * vivid_pv, vec3(1e-7));\n"
++    "        vec3 vivid_lin = mix(vec3(0.0), pow(max(vivid_nv / vivid_dv, vec3(1e-12)), vec3(6.277394636015326)), greaterThan(vivid_nv, vec3(0.0))) * vivid_k;\n"
++    "        vivid_lin = clamp(vivid_lin, vec3(0.0), vec3(1.0));\n"
++    "        vec3 vivid_lpw = mix(vec3(0.0), pow(max(vivid_lin, vec3(1e-12)), vec3(0.1593017578125)), greaterThan(vivid_lin, vec3(0.0)));\n"
++    "        vec3 vivid_frac = (vec3(0.8359375) + vec3(18.8515625) * vivid_lpw) / (vec3(1.0) + vec3(18.6875) * vivid_lpw);\n"
++    "        vivid_rgb_tm = clamp(mix(vec3(0.0), pow(max(vivid_frac, vec3(1e-12)), vec3(78.84375)), greaterThan(vivid_lin, vec3(0.0))), vec3(0.0), vec3(1.0));\n"
++    "    } else {\n"
++    "        vivid_rgb_tm = vec3(vivid_fmax_tm > 1e-6 ? vivid_fmax_tm : 0.0);\n"
++    "    }\n"
++    "    if (dvbridge_vivid_sat0.w > 0.5) {\n"
++    "        float vivid_y = 0.2627 * vivid_rgb_tm.r + 0.6780 * vivid_rgb_tm.g + 0.0593 * vivid_rgb_tm.b;\n"
++    "        float vivid_cb = -0.1396 * vivid_rgb_tm.r - 0.3604 * vivid_rgb_tm.g + 0.5000 * vivid_rgb_tm.b;\n"
++    "        float vivid_cr = 0.5000 * vivid_rgb_tm.r - 0.4598 * vivid_rgb_tm.g - 0.0402 * vivid_rgb_tm.b;\n"
++    "        float vivid_fmax_tm_pq = max(vivid_rgb_tm.r, max(vivid_rgb_tm.g, vivid_rgb_tm.b));\n"
++    "        float vivid_sca = 1.0;\n"
++    "        if (vivid_fmax > dvbridge_vivid_sat1.x && dvbridge_vivid_sat1.w > 0.5) {\n"
++    "            float vivid_b = 1.0;\n"
++    "            if (dvbridge_vivid_sat1.x > 1e-6 && dvbridge_vivid_sat0.x > 0.0) {\n"
++    "                float vivid_br = clamp(dvbridge_vivid_sat1.z / dvbridge_vivid_sat1.x, 1e-6, 4.0);\n"
++    "                vivid_b = clamp(pow(vivid_br, dvbridge_vivid_sat0.x), 0.8, 1.0);\n"
++    "            }\n"
++    "            if (vivid_fmax < dvbridge_vivid_sat1.y && dvbridge_vivid_sat1.y > dvbridge_vivid_sat1.x + 1e-6) {\n"
++    "                float vivid_u = clamp((vivid_fmax - dvbridge_vivid_sat1.x) / (dvbridge_vivid_sat1.y - dvbridge_vivid_sat1.x), 0.0, 1.0);\n"
++    "                vivid_sca = vivid_b - dvbridge_vivid_sat0.y * 0.4 * (vivid_u > 0.0 ? pow(vivid_u, dvbridge_vivid_sat0.z) : 0.0);\n"
++    "            } else {\n"
++    "                vivid_sca = vivid_b - dvbridge_vivid_sat0.y * 0.4;\n"
++    "            }\n"
++    "            vivid_sca = clamp(vivid_sca, 0.0, 1.0);\n"
++    "        } else if (dvbridge_vivid_sat0.x > 0.0 && vivid_fmax > 1e-6) {\n"
++    "            float vivid_ratio = clamp(vivid_fmax_tm_pq / vivid_fmax, 1e-6, 4.0);\n"
++    "            vivid_sca = clamp(pow(vivid_ratio, dvbridge_vivid_sat0.x), 0.8, 1.0);\n"
++    "        }\n"
++    "        vivid_cb *= vivid_sca;\n"
++    "        vivid_cr *= vivid_sca;\n"
++    "        vivid_rgb_tm = clamp(vec3(vivid_y + 1.4746 * vivid_cr,\n"
++    "                                  vivid_y - 0.1645 * vivid_cb - 0.5713 * vivid_cr,\n"
++    "                                  vivid_y + 1.8814 * vivid_cb),\n"
++    "                             vec3(0.0), vec3(1.0));\n"
++    "    }\n"
++    "    color.rgb = vivid_rgb_tm;\n"
++    "}\n";
++
++static struct pl_hook_res hdrvivid_hook_run(void *priv, const struct pl_hook_params *p)
++{
++    struct vivid_pass *vp = priv;
++    const struct pl_shader_desc desc = {
++        .desc = {.name = "dvbridge_vivid_lut", .type = PL_DESC_SAMPLED_TEX},
++        .binding = {.object = vp->lut, .sample_mode = PL_TEX_SAMPLE_NEAREST}};
++    const struct pl_shader_var vars[2] = {
++        {.var = pl_var_vec4("dvbridge_vivid_sat0"), .data = vp->sat0, .dynamic = true},
++        {.var = pl_var_vec4("dvbridge_vivid_sat1"), .data = vp->sat1, .dynamic = true}};
++    const struct pl_custom_shader shader = {
++        .input = PL_SHADER_SIG_COLOR,
++        .output = PL_SHADER_SIG_COLOR,
++        .body = DVBRIDGE_HDRVIVID_GLSL,
++        .descriptors = &desc,
++        .num_descriptors = 1,
++        .variables = vars,
++        .num_variables = 2,
++        .description = "HDR Vivid Ch 9/10 dynamic tone mapping and Sec 9.5 color correction"};
++    vp->called = p->stage == PL_HOOK_RGB && vp->lut && pl_shader_custom(p->sh, &shader);
++    return (struct pl_hook_res){.failed = !vp->called, .output = PL_HOOK_SIG_NONE};
++}
++
++static void map_hdrvivid(struct dvbridge_renderer *r, const struct dvbridge_hdr10_mapping *m,
++                         struct pl_color_space *source, struct pl_color_map_params *params,
++                         const struct dvbridge_plain_hdrvivid *h, struct vivid_pass *pass,
++                         bool low_latency)
++{
++    if (!r || !m || !source || !params || !h || !h->present || !pass)
++        return;
++    const bool sdr = m->target == DVBRIDGE_HDR10_TARGET_SDR;
++    struct dvbridge_hdrvivid_solved solved;
++    /* display black lift is applied once downstream by mask_low_latency()/clamp_to_display() */
++    if (!dvbridge_hdrvivid_solve_scene(h, m->peak, 0.0f, sdr, &solved))
++        return;
++    if (!vivid_lut_texture(r, solved.lut))
++        return;
++    pass->on = true;
++    pass->called = false;
++    pass->lut = r->vivid_lut;
++    pass->sat0[0] = solved.c0;
++    pass->sat0[1] = solved.c1;
++    pass->sat0[2] = (float)(1u << (solved.sat_m_exp & 0x03u));
++    pass->sat0[3] = solved.color_correction ? 1.0f : 0.0f;
++    pass->sat1[0] = solved.max_display_pq;
++    pass->sat1[1] = solved.rml_pq;
++    pass->sat1[2] = solved.tml_tm;
++    pass->sat1[3] = solved.has_c1 ? 1.0f : 0.0f;
++    /* Curve + Sec 9.5 Sca already mapped signal to [0, m->peak]; leave gamut map + OETF to libplacebo */
++    source->hdr.max_luma = m->peak;
++    source->hdr.min_luma = PL_COLOR_HDR_BLACK;
++    source->hdr.max_cll = 0.0f;
++    source->hdr.max_fall = 0.0f;
++    source->hdr.max_pq_y = 0.0f;
++    source->hdr.avg_pq_y = 0.0f;
++    for (int i = 0; i < 3; ++i)
++        source->hdr.scene_max[i] = 0.0f;
++    source->hdr.scene_avg = 0.0f;
++    params->metadata = PL_HDR_METADATA_NONE;
++    params->tone_mapping_function = &pl_tone_map_clip;
++    params->inverse_tone_mapping = false;
++    params->gamut_expansion = false;
++    params->dynamic_target = false;
++    params->contrast_recovery = 0.0f;
++    params->mastering_clip = 0.0f;
++    if (low_latency && note(r, NOTE_HDRVIVID_LL))
++        r->notes.hdrvivid_ll = true;
++}
++
++void dvbridge_render_set_hdrvivid(struct dvbridge_renderer *r, const struct dvbridge_plain_hdrvivid *h)
++{
++    if (!r)
++        return;
++    if (!h || !h->present || !isfinite(h->maximum_maxrgb) || !isfinite(h->average_maxrgb) ||
++        h->maximum_maxrgb < 0.0f || h->maximum_maxrgb > 1.0f ||
++        h->average_maxrgb < 0.0f || h->average_maxrgb > 1.0f) {
++        r->ll_hdrvivid = (struct dvbridge_plain_hdrvivid){0};
++        return;
++    }
++    r->ll_hdrvivid = *h;
++}
++
++bool dvbridge_render_hdrvivid_curve(const struct dvbridge_renderer *r)
++{
++    return r && r->ll_vivid_drawn;
++}
++
++static bool ll_vivid_usable(struct dvbridge_renderer *r)
++{
++    return r->low_latency && !r->ll_pattern && r->base_transfer == DVBRIDGE_BASE_PQ &&
++           r->ll_hdrvivid.present;
++}
++
++static bool ll_vivid_retry(struct dvbridge_renderer *r, bool ok)
++{
++    if (ok || !r->ll_vivid_tried)
++        return false;
++    r->ll_vivid_failed = true;
++    r->ll_vivid_tried = false;
++    pl_renderer_reset_errors(r->renderer, NULL);
++    dvbridge_gl_drain_errors();
++    return true;
++}
++
++static void ll_vivid_kept(struct dvbridge_renderer *r, bool ok)
++{
++    if (!ok)
++        r->ll_vivid_failed = false;
++}
++
++static bool plain_vivid_retry(struct dvbridge_renderer *r, bool ok)
++{
++    if (ok || !r->plain_vivid_tried)
++        return false;
++    r->plain_vivid_failed = true;
++    r->plain_vivid_tried = false;
++    pl_renderer_reset_errors(r->renderer, NULL);
++    dvbridge_gl_drain_errors();
++    return true;
++}
++
++static void plain_vivid_kept(struct dvbridge_renderer *r, bool ok)
++{
++    if (!ok)
++        r->plain_vivid_failed = false;
++}
++
+ /* Hades: the trim pass of the metadata of a picture mapped to a display
+    (dvbridge_hdr10_mapping::trims): the pass
+  * to draw, or false: none (the picture is mapped as before, bit for bit). The log notes (once each
+@@ -3504,6 +3814,7 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     const bool peak_hook =
+         r->hdr10_mapping.enabled && r->hdr10_mapping.target != DVBRIDGE_HDR10_TARGET_SDR;
+     struct trim_pass trim = {0};
++    struct vivid_pass vivid_pass = {0};
+     if (r->hdr10_mapping.enabled) {
+         struct dvbridge_level1 level1;
+         const struct dvbridge_level1 *l1 =
+@@ -3513,9 +3824,16 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         /* Hades: a plain PQ picture with HDR10+ metadata: guided by them (dvbridge_hdr10plus_map.h) */
+         if (plain && !plain->hlg)
+             map_hdr10plus(r, &r->hdr10_mapping, &image.color, &mapping, &plain->hdr10plus, false);
++        /* Shared T/UWA 005.1-2024 Ch 9/10 shader for plain PQ HDR Vivid pictures (no HDR10+) */
++        if (plain && !plain->hlg && !plain->hdr10plus.present && plain->hdrvivid.present &&
++            !r->plain_vivid_failed) {
++            map_hdrvivid(r, &r->hdr10_mapping, &image.color, &mapping, &plain->hdrvivid,
++                         &vivid_pass, false);
++            r->plain_vivid_tried = vivid_pass.on;
++        }
+         /* Hades: ... or, without them, by its own scene as measured (dvbridge_plain::scene), as a Dolby Vision
+          * picture is by its level 1 */
+-        if (plain && !plain->hlg && !plain->hdr10plus.present)
++        if (plain && !plain->hlg && !plain->hdr10plus.present && !vivid_pass.on)
+             map_scene(&image.color, plain);
+         params.color_map_params = &mapping;
+         if (!plain)
+@@ -3537,8 +3855,12 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         params.hooks = trim_hooks;
+         params.num_hooks = 2;
+     }
+-    /* (Hades: the hook of the output, either of them, and the one of a plain picture's signal) */
+-    const struct pl_hook *plain_hooks[] = {params.hooks[0], &signal_hook};
++    /* (Hades: the hook of the output, either of them, and the one of a plain picture's signal or HDR Vivid) */
++    const struct pl_hook vivid_hook = {
++        .stages = PL_HOOK_RGB, .input = PL_HOOK_SIG_COLOR, .priv = &vivid_pass,
++        .hook = hdrvivid_hook_run, .signature = 0x4456424856564431ULL};
++    const struct pl_hook *plain_hooks[] = {params.hooks[0],
++                                           vivid_pass.on ? &vivid_hook : &signal_hook};
+     if (plain) {
+         params.hooks = plain_hooks;
+         params.num_hooks = 2;
+@@ -3633,13 +3955,15 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         /* (what the hooks of that render found, which it succeeded with) */
+         rendered = true;
+         to_display.called = clamped.called = true;
+-        signal_clamped = plain != NULL;
++        signal_clamped = plain != NULL && !vivid_pass.on;
++        vivid_pass.called = plain != NULL && vivid_pass.on;
+         trim.called = trim.on;
+     } else {
+         time_render(r, &params);
+         rendered = pl_render_image(r->renderer, &image, &target, &params);
+     }
+-    bool ok = rendered && (peak_hook ? to_display.called : clamped.called) && (!plain || signal_clamped) &&
++    bool ok = rendered && (peak_hook ? to_display.called : clamped.called) &&
++              (!plain || (vivid_pass.on ? vivid_pass.called : signal_clamped)) &&
+               (!trim.on || trim.called);
+     struct pl_render_errors errors = pl_renderer_get_errors(r->renderer);
+     const bool clean = !(errors.errors & ~PL_RENDER_ERR_DOVI_COMPOSER) && !errors.num_disabled_hooks;
+@@ -3754,7 +4078,13 @@ bool dvbridge_render_plain(struct dvbridge_renderer *r, const struct pl_frame *s
+     const bool fine = fine_gamut_table(r, false);
+     r->lut_tried = false;
+     r->lut_applied = false;
++    r->plain_vivid_tried = false;
+     r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain, measured_l1);
++    /* Fallback without HDR Vivid Ch 9/10 shader if the GPU failed to compile/run it */
++    if (plain_vivid_retry(r, r->hdr10_ready)) {
++        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain, measured_l1);
++        plain_vivid_kept(r, r->hdr10_ready);
++    }
+     /* Hades: without the 3D LUT where a render with it failed (first: a failure of the upscaler's shaders is then
+      * found by the render without the LUT, which fails too, and the LUT is kept) */
+     if (lut_retry(r, r->hdr10_ready)) {
+@@ -4040,6 +4370,8 @@ bool dvbridge_render_reference(struct dvbridge_renderer *ref, const struct dvbri
+      * this GPU does not draw it) */
+     ref->ll_hdr10plus = main->ll_hdr10plus;
+     ref->ll_curve_failed = main->ll_curve_failed;
++    ref->ll_hdrvivid = main->ll_hdrvivid;
++    ref->ll_vivid_failed = main->ll_vivid_failed;
+     /* (Hades: and the 3D LUT of the display, which changes its picture on purpose, unless main found that this GPU
+      * does not draw it; ref's table is a GPU object of its own) */
+     if (ref->lut != main->lut)
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 4d530e9..555ccd4 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -13,6 +13,7 @@
+ #include <libplacebo/renderer.h>
+ #include "dvbridge_core.h"
+ #include "dvbridge_hdr10plus_map.h"
++#include "dvbridge_hdrvivid_map.h"
+ #include "dvbridge_passtime.h"
+ #include "dvbridge_trims.h"
+ 
+@@ -116,6 +117,8 @@ struct dvbridge_render_notes {
+      * could not be drawn on this GPU, and the pictures of the rest of the stream are mapped from their level 1, as
+      * without it (none was lost) */
+     bool hdr10plus_ll, hdr10plus_ll_failed;
++    /* Hades: HDR Vivid Ch 9/10 tone mapping in Low-Latency (dvbridge_render_set_hdrvivid()) */
++    bool hdrvivid_ll, hdrvivid_ll_failed;
+ };
+ /* false when there is nothing new since the last call */
+ bool dvbridge_render_take_notes(struct dvbridge_renderer *renderer, struct dvbridge_render_notes *notes);
+@@ -174,6 +177,10 @@ struct dvbridge_plain {
+      * is (no mapping). */
+ #define DVBRIDGE_RENDER_PLAIN_HDR10PLUS 1
+     struct dvbridge_plain_hdr10plus hdr10plus;
++    /* Hades: the HDR Vivid metadata of the picture (T/UWA 005.1-2024 Ch 9/10 adaptation; PQ only).
++     * All 0 (present false): none. */
++#define DVBRIDGE_RENDER_PLAIN_HDRVIVID 1
++    struct dvbridge_plain_hdrvivid hdrvivid;
+     /* Hades: the picture's own scene, measured (videoscreen.hadeshdr10scenes, dvbridge_scene_map.h): the brightest
+      * and the average of its scene, PQ in (0, 1], that its mapping to a display maps from (as the level 1 of a Dolby
+      * Vision picture: PL_HDR_METADATA_CIE_Y) instead of the static HDR10 metadata. Only for a PQ picture that is
+@@ -359,6 +366,12 @@ bool dvbridge_render_low_latency(const struct dvbridge_renderer *renderer);
+ void dvbridge_render_set_hdr10plus(struct dvbridge_renderer *renderer,
+                                    const struct dvbridge_plain_hdr10plus *hdr10plus);
+ bool dvbridge_render_hdr10plus_curve(const struct dvbridge_renderer *renderer);
++/* Hades: HDR Vivid sent as Dolby Vision in Low-Latency: T/UWA 005.1-2024 Ch 9 LUT + Sec 9.4/9.5
++ * shader applied before gamut mapping. Fail closed: fallback retry preserves output without HDR Vivid. */
++#define DVBRIDGE_RENDER_HDRVIVID_LL 1
++void dvbridge_render_set_hdrvivid(struct dvbridge_renderer *renderer,
++                                  const struct dvbridge_plain_hdrvivid *hdrvivid);
++bool dvbridge_render_hdrvivid_curve(const struct dvbridge_renderer *renderer);
+ /* Hades: HDR over the tunnel (DVBRIDGE_HDR10_TUNNEL_LAB): an HDR10, HLG or HDR10+ picture (or a
+    Dolby Vision
+  * one reconstructed as HDR10) that is sent as YCbCr 4:2:2 at 12 bits packed in the RGB 8 bpc
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+index 4656950..bbbd80b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+@@ -81,6 +81,7 @@ void VideoPicture::Reset()
+   doviFromCpu = false;
+   doviRpu.Reset();
+   hdr10PlusDynamic.reset();
++  hdrVividDynamic.reset();
+   doviFromHdr10Plus = false;
+   doviFromHdrVivid = false;
+   doviHdrVividCut = false;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index 68c14aa..a4e2ed8 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -27,6 +27,7 @@ extern "C" {
+ #include <string>
+ #include <vector>
+ 
++struct dvbridge_plain_hdrvivid;
+ class CSetting;
+ 
+ namespace KODI::UTILS::SIDEDATA
+@@ -167,6 +168,8 @@ public:
+   //! pictures in a row without, those of the last one that had them, as its InfoFrame goes
+   //! (KODI::UTILS::HDR10PLUS::CMetadataHold); empty without. Shared by the pictures of a scene.
+   std::shared_ptr<const AVDynamicHDRPlus> hdr10PlusDynamic;
++  //! Parsed T/UWA 005.1-2024 HDR Vivid dynamic metadata (Sec 7.3-7.4) for shared Ch 9/10 mapping
++  std::shared_ptr<const dvbridge_plain_hdrvivid> hdrVividDynamic;
+   //! Hades: the picture is of HDR10+ sent as Dolby Vision (CDVDStreamInfo::doviFromHdr10Plus): its
+   //! Dolby Vision metadata are made from its HDR10+ statistics
+   bool doviFromHdr10Plus = false;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 15429ac..a709391 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -50,6 +50,7 @@ extern "C"
+ #include "dvbridge_fel.h"
+ #include "dvbridge_hdr10plus.h"
+ #include "dvbridge_hdrvivid.h"
++#include "dvbridge_hdrvivid_map.h"
+ #include "dvbridge_measured.h"
+ #include <libavutil/hwcontext.h>
+ #include <libavutil/hwcontext_vaapi.h>
+@@ -621,7 +622,9 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+     if (!m_dvHdrVividScene)
+       m_dvHdrVividScene = dvbridge_hdrvivid_scene_create();
+   }
++  m_dvHdrVividInitConsumed = false;
+   m_hdrVividT35s.clear();
++  m_hdrVividMapLast.reset();
+   dvbridge_hdr10plus_scene_reset(m_dvHdr10PlusScene);
+   dvbridge_hdrvivid_scene_reset(m_dvHdrVividScene);
+   // Hades: single-layer Dolby Vision with its own RPU, decoded for native output or for the
+@@ -1482,6 +1485,7 @@ void CDVDVideoCodecFFmpeg::Dispose()
+   m_dvHdrVividT35 = FFmpegExtraData{};
+   m_dvHdrVividInitConsumed = false;
+   m_hdrVividT35s.clear();
++  m_hdrVividMapLast.reset();
+   m_dvHdrVividMasteringFallbackLogged = false;
+   m_dvHdr10PlusFill = false;
+   dvbridge_hdr10plus_scene_destroy(m_dvHdr10PlusScene);
+@@ -2960,6 +2964,7 @@ void CDVDVideoCodecFFmpeg::Reset()
+   dvbridge_hdr10plus_scene_reset(m_dvHdr10PlusScene);
+   dvbridge_hdrvivid_scene_reset(m_dvHdrVividScene);
+   m_hdrVividT35s.clear();
++  m_hdrVividMapLast.reset();
+ #endif
+   m_hdr10PlusGap.Flush(); // Hades
+   m_hdr10PlusHold.Flush(); // Hades
+@@ -3283,6 +3288,7 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+   pVideoPicture->doviHdr10Plus = 0;
+   pVideoPicture->doviFromCpu = false;
+   pVideoPicture->doviFromHdrVivid = false;
++  pVideoPicture->hdrVividDynamic.reset();
+   pVideoPicture->doviRpu.Reset();
+   std::vector<uint8_t> hdrVividPktT35;
+   if (m_hints.codec == AV_CODEC_ID_HEVC)
+@@ -3299,6 +3305,13 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+       }
+     }
+   }
++  const uint8_t* mapVividT35 = !hdrVividPktT35.empty() ? hdrVividPktT35.data() : nullptr;
++  size_t mapVividT35Size = !hdrVividPktT35.empty() ? hdrVividPktT35.size() : 0;
++  if (!mapVividT35 && !m_hdrVividMapLast && !m_dvHdrVividInitConsumed && m_dvHdrVividT35)
++  {
++    mapVividT35 = m_dvHdrVividT35.GetData();
++    mapVividT35Size = m_dvHdrVividT35.GetSize();
++  }
+ #else
+   pVideoPicture->doviSourcePts = m_pFrame->best_effort_timestamp;
+ #endif
+@@ -3415,6 +3428,30 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+   // Hades: ... and its metadata, for its mapping to the display by the bridge and the log (the same
+   // gap: CMetadataHold), and whether its Dolby Vision is made from them
+   pVideoPicture->hdr10PlusDynamic = m_hdr10PlusHold.Picture(hdr10PlusOwn);
++  if (pVideoPicture->color_transfer == AVCOL_TRC_SMPTE2084)
++  {
++    if (mapVividT35 && mapVividT35Size > 0)
++    {
++      auto parsed = std::make_shared<dvbridge_plain_hdrvivid>();
++      if (dvbridge_hdrvivid_parse_t35(mapVividT35, mapVividT35Size, parsed.get()))
++      {
++        if (pVideoPicture->hasDisplayMetadata && pVideoPicture->displayMetadata.has_luminance &&
++            pVideoPicture->displayMetadata.max_luminance.den > 0)
++        {
++          const double mdl = av_q2d(pVideoPicture->displayMetadata.max_luminance);
++          if (std::isfinite(mdl) && mdl > 0.0 && mdl <= 10000.0)
++            parsed->master_max_luma = static_cast<float>(mdl);
++        }
++        m_hdrVividMapLast = std::move(parsed);
++      }
++    }
++    pVideoPicture->hdrVividDynamic = m_hdrVividMapLast;
++  }
++  else
++  {
++    pVideoPicture->hdrVividDynamic.reset();
++  }
++  m_dvHdrVividInitConsumed = true;
+   pVideoPicture->doviFromHdr10Plus = m_dvFromHdr10Plus;
+   pVideoPicture->doviFromHdrVivid = m_dvFromHdrVivid;
+ #endif
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index c50dab9..87edd39 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -29,6 +29,7 @@
+ struct dvbridge_fel;
+ struct dvbridge_hdr10plus_scene;
+ struct dvbridge_hdrvivid_scene;
++struct dvbridge_plain_hdrvivid;
+ #endif
+ 
+ extern "C"
+@@ -190,6 +191,8 @@ protected:
+   bool m_dvHdrVividInitConsumed{false};
+   //! Hades: per-packet raw HDR Vivid T.35 keyed by packet pts, for per-frame fallback & mapping
+   std::map<int64_t, std::vector<uint8_t>> m_hdrVividT35s;
++  //! Last parsed PQ HDR Vivid Ch 9/10 mapping metadata retained across SEI gaps (T/UWA 005.1 Sec 8.2)
++  std::shared_ptr<const dvbridge_plain_hdrvivid> m_hdrVividMapLast;
+   //! Hades: the default-mastering fallback is announced once per stream, not once per picture
+   bool m_dvHdrVividMasteringFallbackLogged{false};
+   struct dvbridge_hdrvivid_scene* m_dvHdrVividScene{nullptr};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 8acb763..15ba1db 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -819,6 +819,7 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+   // Hades: HDR10+ sent as Dolby Vision: this picture's own HDR10+ metadata, which map it in Low-Latency by their
+   // tone curve (none for any other picture: as before)
+   dvbridge_render_set_hdr10plus(m_renderer, &base.hdr10plus);
++  dvbridge_render_set_hdrvivid(m_renderer, &base.hdrvivid);
+   // Hades: a gap of more than 1.5 frames between presented frames refreshes the scene (a frame that
+   // was not shown may have started one)
+   dvbridge_render_set_frame_period(m_renderer, base.duration);
+@@ -1503,6 +1504,7 @@ bool CDVBridgeGLES::VerifyDraw(const Layer& base,
+   // (Hades: the HDR10+ metadata of the picture checked, which its reference takes from the renderer: the picture
+   // that is drawn next, or the one kept on the screen)
+   dvbridge_render_set_hdr10plus(m_renderer, &base.hdr10plus);
++  dvbridge_render_set_hdrvivid(m_renderer, &base.hdrvivid);
+   dvbridge_gl_frame bl{}, el{};
+   if (!dvbridge_gl_frame_import(&bl, m_gl->gpu, base.layout, base.width, base.height, base.planes,
+                                 base.chroma))
+@@ -1573,6 +1575,7 @@ void CDVBridgeGLES::Warm(const Layer& base,
+   // frames are; and, in Low-Latency, a picture of HDR10+ sent as Dolby Vision by its tone curve)
+   dvbridge_render_set_base_transfer(m_renderer, base.baseTransfer);
+   dvbridge_render_set_hdr10plus(m_renderer, &base.hdr10plus);
++  dvbridge_render_set_hdrvivid(m_renderer, &base.hdrvivid);
+   dvbridge_gl_frame bl{}, el{};
+   if (!dvbridge_gl_frame_import(&bl, m_gl->gpu, base.layout, base.width, base.height, base.planes,
+                                 base.chroma))
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index f80ec3f..dab916b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -62,6 +62,8 @@ public:
+     //! picture is mapped by their tone curve, where they carry one that can be used
+     //! (dvbridge_render_set_hdr10plus(), set with every picture drawn); none (present false) for any other picture
+     dvbridge_plain_hdr10plus hdr10plus{};
++    //! Parsed T/UWA 005.1-2024 HDR Vivid metadata for Low-Latency DV output
++    dvbridge_plain_hdrvivid hdrvivid{};
+     //! Hades: a picture of a 3D video whose two views lie in it side by side (1) or one above the other (2)
+     //! (KODI::UTILS::STEREO3D::Packing), which the window system draws a view at a time; 0 any other
+     int stereo = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+index d3afebf..1e533c9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+@@ -386,6 +386,7 @@ void CRendererDRMPRIMEGLES::AddVideoPicture(const VideoPicture& picture, int ind
+   buf.hasLightMetadata = picture.hasLightMetadata;
+   buf.lightMetadata = picture.lightMetadata;
+   buf.hdr10PlusDynamic = picture.hdr10PlusDynamic;
++  buf.hdrVividDynamic = picture.hdrVividDynamic;
+   buf.doviMetadata = picture.doviMetadata;
+ #endif
+ 
+@@ -424,6 +425,7 @@ void CRendererDRMPRIMEGLES::ReleaseBuffer(int index)
+   // 1 MiB, and the Dolby Vision RPU)
+   buf.hdr10PlusVsif.reset();
+   buf.hdr10PlusDynamic.reset();
++  buf.hdrVividDynamic.reset();
+   buf.doviMetadata.Reset();
+ #endif
+ }
+@@ -933,9 +935,12 @@ int CRendererDRMPRIMEGLES::RenderPlainMapping(int index)
+     plain.max_cll = static_cast<float>(buf.lightMetadata.MaxCLL);
+     plain.max_fall = static_cast<float>(buf.lightMetadata.MaxFALL);
+   }
+-  // ... and its HDR10+ metadata, which guide the mapping where it has them (a PQ picture only)
++  // ... and its HDR10+ / HDR Vivid metadata, which guide the mapping where it has them (a PQ picture only)
+   if (buf.hdr10PlusDynamic && buf.srcColTransfer == AVCOL_TRC_SMPTE2084)
+     dvbridge_hdr10plus_plain(buf.hdr10PlusDynamic.get(), &plain.hdr10plus, nullptr, nullptr);
++  else if (buf.hdrVividDynamic && buf.hdrVividDynamic->present &&
++           buf.srcColTransfer == AVCOL_TRC_SMPTE2084)
++    plain.hdrvivid = *buf.hdrVividDynamic;
+   return window->RenderPlainMapping(layer, plain, m_sourceRect, m_destRect, buf.doviSerial,
+                                     buf.doviMetadata);
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+index eda0e28..7802df9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+@@ -153,6 +153,7 @@ private:
+     bool hasLightMetadata = false;
+     AVContentLightMetadata lightMetadata{};
+     std::shared_ptr<const AVDynamicHDRPlus> hdr10PlusDynamic;
++    std::shared_ptr<const dvbridge_plain_hdrvivid> hdrVividDynamic;
+     CDVMetadataBuffer doviMetadata;
+ #endif
+     std::unique_ptr<KODI::UTILS::EGL::CEGLFence> fence;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index c65ee1d..3eecd8a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -343,8 +343,10 @@ int CRendererVAAPIGLES::RenderPlainMapping(int idx)
+   // the tunnel, which draws the picture as it is: RenderHdr10Tunnel())
+   dvbridge_plain plain = PlainColourOf(buffer);
+   PlainHdr10Plus(buffer.hdr10PlusDynamic, buffer.m_srcColTransfer, plain);
++  if (!plain.hdr10plus.present)
++    PlainHdrVivid(buffer.hdrVividDynamic, buffer.m_srcColTransfer, plain);
+   // Hades: ... and its own scene, measured, where it is mapped by it (videoscreen.hadeshdr10scenes)
+-  if (buffer.sceneMeasured && !plain.hdr10plus.present)
++  if (buffer.sceneMeasured && !plain.hdr10plus.present && !plain.hdrvivid.present)
+   {
+     layer.pts = buffer.scenePts;
+     layer.duration = buffer.doviDuration;
+@@ -552,6 +554,7 @@ bool CRendererVAAPIGLES::RenderDVBridge(int idx)
+     return DVFrameRejected("hlg-8-bit-widening");
+   // Hades: the picture's own HDR10+ metadata, where its Dolby Vision is made from them (Low-Latency)
+   DVHdr10Plus(idx, layer.hdr10plus);
++  DVHdrVivid(idx, layer.hdrvivid);
+   dvbridge_geometry geometry{};
+   if (!DVGeometry(geometry))
+     return DVFrameRejected("geometry");
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 102c4fd..ba9cf79 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -41,6 +41,7 @@
+ #include "HwDecRender/DVViewGeometry.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "dvbridge_hdr10plus.h"
++#include "dvbridge_hdrvivid_map.h"
+ #include "utils/HDR10PlusVsif.h"
+ #include "windowing/gbm/DisplayLut.h"
+ #include "windowing/gbm/WinSystemGbmGLESContext.h"
+@@ -1181,6 +1182,7 @@ bool CLinuxRendererGLES::RenderDVBridge(int idx)
+   layer.duration = buffer.doviDuration;
+   // Hades: the picture's own HDR10+ metadata, where its Dolby Vision is made from them (Low-Latency)
+   DVHdr10Plus(idx, layer.hdr10plus);
++  DVHdrVivid(idx, layer.hdrvivid);
+   dvbridge_geometry geometry{};
+   if (!DVGeometry(geometry))
+     return DVCpuRejected("geometry");
+@@ -1253,8 +1255,10 @@ int CLinuxRendererGLES::RenderPlainMapping(int idx)
+     plain.max_cll = static_cast<float>(buffer.lightMetadata.MaxCLL);
+     plain.max_fall = static_cast<float>(buffer.lightMetadata.MaxFALL);
+   }
+-  // Hades: ... and its HDR10+ metadata, which guide the mapping where it has them
++  // Hades: ... and its HDR10+ / HDR Vivid metadata, which guide the mapping where it has them
+   PlainHdr10Plus(buffer.hdr10PlusDynamic, buffer.m_srcColTransfer, plain);
++  if (!plain.hdr10plus.present)
++    PlainHdrVivid(buffer.hdrVividDynamic, buffer.m_srcColTransfer, plain);
+   return window->RenderPlainMapping(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial, buffer.doviMetadata);
+ }
+ 
+@@ -1286,6 +1290,26 @@ void CLinuxRendererGLES::DVHdr10Plus(int idx, dvbridge_plain_hdr10plus& out) con
+     dvbridge_hdr10plus_plain(metadata, &out, nullptr, nullptr);
+ }
+ 
++void CLinuxRendererGLES::PlainHdrVivid(const std::shared_ptr<const dvbridge_plain_hdrvivid>& metadata,
++                                       AVColorTransferCharacteristic transfer,
++                                       dvbridge_plain& plain)
++{
++  plain.hdrvivid = {};
++  if (metadata && metadata->present && transfer == AVCOL_TRC_SMPTE2084)
++    plain.hdrvivid = *metadata;
++}
++
++void CLinuxRendererGLES::DVHdrVivid(int idx, dvbridge_plain_hdrvivid& out) const
++{
++  out = {};
++  if (idx < 0 || idx >= NUM_BUFFERS)
++    return;
++  const CPictureBuffer& buffer = m_buffers[idx];
++  if (buffer.doviFromHdrVivid && buffer.m_srcColTransfer == AVCOL_TRC_SMPTE2084 &&
++      buffer.hdrVividDynamic && buffer.hdrVividDynamic->present)
++    out = *buffer.hdrVividDynamic;
++}
++
+ void CLinuxRendererGLES::TellHdr10Plus(int index)
+ {
+   namespace H = KODI::UTILS::HDR10PLUS;
+@@ -1817,10 +1841,11 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+   buf.doviFromCpu = picture.doviFromCpu;
+   buf.hdr10PlusDynamic = picture.hdr10PlusDynamic;
+   buf.doviFromHdr10Plus = picture.doviFromHdr10Plus;
++  buf.hdrVividDynamic = picture.hdrVividDynamic;
+   buf.doviFromHdrVivid = picture.doviFromHdrVivid;
+   buf.doviHdrVividCut = picture.doviHdrVividCut;
+   // Hades: a PQ picture that the bridge maps by its own scene, measured (videoscreen.hadeshdr10scenes):
+-  // not one with HDR10+ statistics, which guide its mapping instead
++  // not one with HDR10+ statistics or HDR Vivid metadata, which guide its mapping instead
+   buf.scenePts = picture.pts;
+   buf.sceneMeasureQueued = false;
+   {
+@@ -1829,7 +1854,8 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+                                     : nullptr;
+     buf.sceneMeasured = window && window->SceneMappingWanted() &&
+                         picture.color_transfer == AVCOL_TRC_SMPTE2084 &&
+-                        !picture.hdr10PlusDynamic && picture.pts != DVD_NOPTS_VALUE;
++                        !picture.hdr10PlusDynamic && !picture.hdrVividDynamic &&
++                        picture.pts != DVD_NOPTS_VALUE;
+   }
+ #endif
+   buf.m_srcPrimaries = picture.color_primaries;
+@@ -1857,6 +1883,7 @@ void CLinuxRendererGLES::ReleaseBuffer(int idx)
+   buf.doviLayerNotDecoded = false;
+   buf.doviDuration = 0.0;
+   buf.hdr10PlusDynamic.reset();
++  buf.hdrVividDynamic.reset();
+ #endif
+   buf.doviPts = DVD_NOPTS_VALUE;
+   if (buf.videoBuffer)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index c1ff444..f268e71 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -44,6 +44,7 @@ struct dvbridge_geometry;
+ struct dvbridge_gl_plane;
+ struct dvbridge_plain;
+ struct dvbridge_plain_hdr10plus;
++struct dvbridge_plain_hdrvivid;
+ #endif
+ 
+ class CRenderSystemGLES;
+@@ -289,6 +290,11 @@ protected:
+   //! (CDVBridgeGLES::Layer::hdr10plus): a picture of HDR10+ sent as Dolby Vision has its own
+   //! (KODI::UTILS::HDR10PLUS::ForDolbyVision()), any other none
+   void DVHdr10Plus(int idx, dvbridge_plain_hdr10plus& out) const;
++  //! Parsed PQ HDR Vivid metadata for shared T/UWA 005.1-2024 Ch 9/10 mapping
++  static void PlainHdrVivid(const std::shared_ptr<const dvbridge_plain_hdrvivid>& metadata,
++                            AVColorTransferCharacteristic transfer,
++                            dvbridge_plain& plain);
++  void DVHdrVivid(int idx, dvbridge_plain_hdrvivid& out) const;
+   //! Hades: what the output does with the tone curve of this video's HDR10+ metadata, in the log once
+   //! a video (KODI::UTILS::HDR10PLUS::CurveTold()), with its first picture that carries one or the
+   //! display it is for (from RenderUpdate(), when the frame of that picture is drawn)
+@@ -543,7 +549,8 @@ protected:
+     //! Hades: VideoPicture::hdr10PlusDynamic and VideoPicture::doviFromHdr10Plus
+     std::shared_ptr<const AVDynamicHDRPlus> hdr10PlusDynamic;
+     bool doviFromHdr10Plus = false;
+-    //! Hades: VideoPicture::doviFromHdrVivid and VideoPicture::doviHdrVividCut
++    //! Hades: VideoPicture::hdrVividDynamic, doviFromHdrVivid and doviHdrVividCut
++    std::shared_ptr<const dvbridge_plain_hdrvivid> hdrVividDynamic;
+     bool doviFromHdrVivid = false;
+     bool doviHdrVividCut = false;
+     //! Hades: HDR10 mapped by its own scene (videoscreen.hadeshdr10scenes): the time of the picture
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index b4d94a3..65a81cc 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -75,6 +75,7 @@ extern "C"
+ #include "dvbridge_dvplus.h"
+ #include "dvbridge_dvplus_gl.h"
+ #include "dvbridge_hdr10plus.h"
++#include "dvbridge_hdrvivid_map.h"
+ #include "dvbridge_l5area.h"
+ #include "dvbridge_lut.h"
+ #include "dvbridge_measure.h"
+@@ -4626,7 +4627,8 @@ bool DVBRIDGE::WantsPlainMapping(const VideoPicture* picture, int toneMapMethod)
+       (picture->hasDisplayMetadata && picture->displayMetadata.has_luminance &&
+        picture->displayMetadata.max_luminance.den &&
+        UsablePeak(av_q2d(picture->displayMetadata.max_luminance))) ||
+-      (picture->hasLightMetadata && UsablePeak(picture->lightMetadata.MaxCLL));
++      (picture->hasLightMetadata && UsablePeak(picture->lightMetadata.MaxCLL)) ||
++      (picture->hdrVividDynamic && picture->hdrVividDynamic->present);
+   // (Hades: on an output that takes no HDR, or, where it does, for a picture that the user chose to
+   // send as SDR: CWinSystemGbmGLESContext::HdrAsSdr())
+   return PlainMappingEligible(
+@@ -4784,6 +4786,9 @@ HDR10_ADAPT::CState::Snapshot CWinSystemGbmGLESContext::Hdr10AdaptDecide(const V
+                 ? av_q2d(picture.displayMetadata.max_luminance)
+                 : 0.0;
+     p.maxCll = picture.hasLightMetadata ? picture.lightMetadata.MaxCLL : 0.0;
++    if (p.mdl <= 0 && p.maxCll <= 0 && picture.hdrVividDynamic &&
++        picture.hdrVividDynamic->present)
++      p.mdl = 4000.0;
+     A::Display d;
+     d.hdr10Output = m_dvConvertDisplay && m_renderableType == EGL_OPENGL_ES3_BIT;
+     // (the peak set for the mapping to the display where that is on, else the EDID's)
+@@ -6391,7 +6396,7 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+     // (Hades: an HLG picture, mapped by the level 1 of its own signal: there is none measured)
+     DVMeasureTold("an HLG picture is not measured");
+   }
+-  else if (mapping.enabled)
++  else if (mapping.enabled && !plain.hdrvivid.present)
+   {
+     if (metadata.Data() && metadata.Size() > 0 &&
+         dvbridge_level1_effective(metadata.Data(), metadata.Size(), &l1))
+-- 
+2.43.0
+

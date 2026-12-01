@@ -32,7 +32,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d hlg8 reuse"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d hlg8 reuse hdrvivid"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1618,6 +1618,43 @@ stage_reuse() {
     else rg_item reuse-tunnel-mutant FAILED "the mutant no longer applies or does not build"; fi
     rg_rm "$RG_W/mut/reuse-tunnel" "$O/hs-m"
   else rg_item reuse-tunnel FAILED "the edit or the build: $(tail -n 2 "$O/hs-edit.log" | tr '\n' ' ')"; fi
+  rg_rm "$O"
+}
+
+stage_hdrvivid() {
+  local K L F O=$RG_W/hdrvivid_render
+  L=$(lp) || rg_fail "libplacebo"
+  F=$(ff) || rg_fail "FFmpeg"
+  K=$(rg_kodi) || rg_fail "Kodi tree"
+  rg_fresh "$O"
+  local L_RUN=$RG_W/logs/hdrvivid.log
+  if rg_bridge "$K" "$L" "$F" "$TS/hdrvivid_gpu_test.c" "$O/hv_gpu"; then
+    rg_log "$L_RUN" gpu timeout 300 "$O/hv_gpu"
+    if [ "$(rg_exit "$L_RUN")" = 0 ] && grep -q '^[0-9]\+ checks, 0 failed' "$L_RUN"; then
+      rg_item hdrvivid PASSED "$(grep -o '^[0-9]\+ checks, 0 failed' "$L_RUN") (Plain HDR10, Plain SDR, LLDV shared shader & HLG exclusion on software GLES)"
+    else
+      rg_item hdrvivid FAILED "$(grep -E 'why:|FAIL:|checks' "$L_RUN" | head -n 6 | tr '\n' ' ')"
+    fi
+  else
+    rg_item hdrvivid FAILED "did not build: $(tail -n 5 "$O/hv_gpu.build.log" | tr '\n' ' ')"
+  fi
+  local m muts="ll-skip plain-skip" mok=0 mn=0 mdetail=""
+  for m in $muts; do
+    mn=$((mn + 1))
+    if mutant "hv-$m" "$TS/mut-hdrvivid-$m.py" dvbridge_render.c && rg_bridge "$RG_W/mut/hv-$m" "$L" "$F" "$TS/hdrvivid_gpu_test.c" "$O/hv-$m"; then
+      rg_log "$O/mut-$m.log" gpu timeout 300 "$O/hv-$m"
+      if [ "$(rg_exit "$O/mut-$m.log")" != 0 ]; then
+        mok=$((mok + 1))
+        mdetail="$mdetail $m: caught ($(grep -c '^FAIL:' "$O/mut-$m.log") failed checks);"
+      else
+        mdetail="$mdetail $m: NOT CAUGHT;"
+      fi
+    else
+      mdetail="$mdetail $m: mutant did not apply or build;"
+    fi
+    rg_rm "$RG_W/mut/hv-$m" "$O/hv-$m"
+  done
+  rg_item hdrvivid-mutants "$([ "$mok" = "$mn" ] && echo PASSED || echo FAILED)" "$mok of $mn mutants caught:$mdetail"
   rg_rm "$O"
 }
 
