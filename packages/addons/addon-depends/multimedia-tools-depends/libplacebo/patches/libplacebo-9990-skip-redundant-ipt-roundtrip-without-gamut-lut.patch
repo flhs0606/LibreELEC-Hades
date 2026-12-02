@@ -1,0 +1,60 @@
+From: LibreELEC-Hades <local@libreelec-hades>
+Subject: [PATCH] shaders/colorspace: skip redundant IPT round-trip when no 3D gamut LUT is used
+
+When pl_shader_color_map_ex() runs tone mapping without a 3D gamut mapping
+LUT (e.g. saturation matrix gamut mapping), the post-tonemap code converted
+LMS back to source RGB, re-encoded to PQ/IPT, and immediately decoded IPT/PQ
+back to LMS before multiplying by lms2rgb. Skip that canceling round-trip
+and apply lms2rgb directly to the clamped tone-mapped LMS values, saving 6
+PQ table lookups and 4 3x3 matrix multiplies per pixel.
+
+---
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -2974,10 +2974,20 @@
+                                ${const float: PL_COLOR_SDR_WHITE / 10000.0}),\
+                         tm_o - vec3(tm_fl), tm_w);                          \
+         float tm_e = ${dynamic float: dt_exposure * 10000.0f / PL_COLOR_SDR_WHITE}; \
+-        color.rgb = tm_e * (${SH_MAT3(lms2rgb_src)} *                       \
+-                            (vec3(tm_fl) + tm_r));
++        @if (need_gamut_map) {                                              \
++            color.rgb = tm_e * (${SH_MAT3(lms2rgb_src)} *                   \
++                                (vec3(tm_fl) + tm_r));                      \
++        @} else {                                                           \
++            /* Hades: without a 3D gamut LUT, skip the canceling            \
++             * lms2rgb_src -> rgb2lms -> PQ_OETF -> IPT -> PQ_EOTF          \
++             * round-trip and go straight to destination linear RGB. */     \
++            lms = clamp(tm_e * (vec3(tm_fl) + tm_r), vec3(0.0),             \
++                        vec3(${const float: 10000.0 / PL_COLOR_SDR_WHITE}));\
++            color.rgb = ${SH_MAT3(lms2rgb)} * lms;                          \
++        @}
+ 
+-        ipt_convert(sh, rgb2lms_i, lms2ipt, false);
++        if (need_gamut_map)
++            ipt_convert(sh, rgb2lms_i, lms2ipt, false);
+     }
+ 
+     if (need_gamut_map) {
+@@ -3032,13 +3042,16 @@
+         }
+     }
+ 
+-    // Convert IPT back to linear RGB
+-    ident_t pq_eotf = sh_pq_eotf(sh, 3);
++    // Convert IPT back to linear RGB (skipped when tone mapping already wrote
++    // destination linear RGB without a 3D gamut LUT)
++    if (need_gamut_map || !need_tone_map) {
++        ident_t pq_eotf = sh_pq_eotf(sh, 3);
+ #pragma GLSL                                                                    \
+-    lmspq = $ipt2lms * ipt;                                                     \
+-    lms = $pq_eotf(lmspq);                                                      \
+-    lms *= ${const float: 10000 / PL_COLOR_SDR_WHITE};                          \
+-    color.rgb = ${SH_MAT3(lms2rgb)} * lms;
++        lmspq = $ipt2lms * ipt;                                                 \
++        lms = $pq_eotf(lmspq);                                                  \
++        lms *= ${const float: 10000 / PL_COLOR_SDR_WHITE};                      \
++        color.rgb = ${SH_MAT3(lms2rgb)} * lms;
++    }
+ 
+     if (params->show_clipping) {
+         GLSL("if (clip_hi) {                                                \n"
