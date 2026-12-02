@@ -1085,8 +1085,8 @@ hades_update_say() {
 hades_update_gate() {
   local log=/tmp/hades-update-gate.log
   hades_sb_installed && return 0
-  if [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
-    hades_update_say "an update placed in the update folder is installed without a check: chosen in the settings (as in LibreELEC)"
+  if [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" != ask ]; then
+    hades_update_say "an update placed in the update folder is installed without a check (as in LibreELEC)"
     return 0
   fi
   if [ -f "$UPDATE_TAR" ]; then
