@@ -1,0 +1,129 @@
+From bbafb06dbe7bd8b6cbb167a46847beb6d9c84cfc Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Wed, 2 Dec 2026 09:51:58 +0800
+Subject: [PATCH] guilib: support CJK character line wrapping in
+ CGUITextLayout::WrapText
+
+CGUITextLayout::CanWrapAtLetter() only recognised ASCII spaces as wrap
+points, causing mixed Chinese/English descriptions with occasional spaces
+(e.g. "HDMI 2.0", "RGB 10-bit", "ETSI GS CCM 001") to treat the entire
+following run of Chinese characters as an unbreakable word and wrap
+prematurely, leaving large blank gaps at the end of lines.
+
+Tokenise CJK characters at character boundaries with basic opening/closing
+punctuation Kinsoku rules while keeping ASCII/Latin words unbroken.
+---
+ xbmc/guilib/GUITextLayout.cpp | 94 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 91 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/guilib/GUITextLayout.cpp b/xbmc/guilib/GUITextLayout.cpp
+index 409e77e..b32fa7f 100644
+--- a/xbmc/guilib/GUITextLayout.cpp
++++ b/xbmc/guilib/GUITextLayout.cpp
+@@ -669,12 +669,100 @@ void CGUITextLayout::WrapText(const vecText &text, float maxWidth)
+     // track end without trailing spaces
+     std::vector<character_t>::const_iterator lastNonSpaceInLine = currentStart;
+ 
++    // Hades: CJK-aware wrap tokeniser so mixed CJK/ASCII paragraphs wrap naturally at CJK
++    // character boundaries instead of treating space-delimited Chinese runs as oversized words.
++    auto isCJKBreakable = [](character_t letter)
++    {
++      const uint32_t ch = letter & 0xffff;
++      return (ch >= 0x2E80 && ch <= 0x9FFF) || (ch >= 0xF900 && ch <= 0xFAFF) ||
++             (ch >= 0xFF00 && ch <= 0xFFEF);
++    };
++    auto isNoLineStart = [](character_t letter)
++    {
++      const uint32_t ch = letter & 0xffff;
++      switch (ch)
++      {
++        case 0x3001:
++        case 0x3002:
++        case 0x3009:
++        case 0x300B:
++        case 0x300D:
++        case 0x300F:
++        case 0x3011:
++        case 0x3015:
++        case 0xFF01:
++        case 0xFF09:
++        case 0xFF0C:
++        case 0xFF0E:
++        case 0xFF1A:
++        case 0xFF1B:
++        case 0xFF1F:
++        case 0xFF3D:
++        case 0xFF5D:
++        case 0x2019:
++        case 0x201D:
++        case 0x2026:
++        case 0x00B7:
++        case ',':
++        case '.':
++        case ';':
++        case ':':
++        case '!':
++        case '?':
++        case ')':
++        case ']':
++        case '}':
++          return true;
++        default:
++          return false;
++      }
++    };
++    auto isNoLineEnd = [](character_t letter)
++    {
++      const uint32_t ch = letter & 0xffff;
++      switch (ch)
++      {
++        case 0x3008:
++        case 0x300A:
++        case 0x300C:
++        case 0x300E:
++        case 0x3010:
++        case 0x3014:
++        case 0xFF08:
++        case 0xFF3B:
++        case 0xFF5B:
++        case 0x2018:
++        case 0x201C:
++          return true;
++        default:
++          return false;
++      }
++    };
++    auto findNextWrapToken = [&](vecText::const_iterator start, vecText::const_iterator end)
++    {
++      auto it = start;
++      while (it != end && isNoLineEnd(*it))
++        ++it;
++      if (it != end && !CanWrapAtLetter(*it))
++      {
++        if (isCJKBreakable(*it))
++          ++it;
++        else
++        {
++          while (it != end && !CanWrapAtLetter(*it) && !isCJKBreakable(*it) && !isNoLineEnd(*it))
++            ++it;
++        }
++      }
++      while (it != end && isNoLineStart(*it))
++        ++it;
++      return it;
++    };
++
+     while (current != line.m_text.end())
+     {
+       // Find next candidate wrap position
+-      auto wordEnd = std::find_if(current, line.m_text.end(),
+-                                  std::bind_front(&CGUITextLayout::CanWrapAtLetter, this));
+-      const bool hasSpace = (wordEnd != line.m_text.end());
++      auto wordEnd = findNextWrapToken(current, line.m_text.end());
++      const bool hasSpace = (wordEnd != line.m_text.end() && CanWrapAtLetter(*wordEnd));
+       const float wordWidth = widthOf(current, wordEnd);
+ 
+       // Try to include word + trailing space
+-- 
+2.43.0
+
