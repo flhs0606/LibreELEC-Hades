@@ -1,0 +1,293 @@
+diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
+--- a/tools/dvbridge/dvbridge_source.h
++++ b/tools/dvbridge/dvbridge_source.h
+@@ -174,6 +174,11 @@
+ bool dvbridge_source_rows(struct dvbridge_source_packer *packer,
+                           const struct dvbridge_source_params *params, unsigned chroma, int width,
+                           int height, int x, int y, const unsigned margins[4], bool all);
++/* Hades: bilinear 2-tap form of dvbridge_source_rows() for fidelity step-down level 3. */
++bool dvbridge_source_rows_linear(struct dvbridge_source_packer *packer,
++                                 const struct dvbridge_source_params *params, unsigned chroma,
++                                 int width, int height, int x, int y, const unsigned margins[4],
++                                 bool all);
+ /* Hades: the same for a picture that is scaled (see DVBRIDGE_SOURCE_LUMA_LANCZOS): the composed planes
+  * of a source_width x source_height picture, its part view (NULL: all of it) drawn at width x height
+  * at x, y. Makes the luma of that size in a texture of the packer (*scaled_luma: the luma that the
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -70,6 +70,27 @@
+     *first += (int)base;
+ }
+ 
++/* Hades: 2-tap bilinear chroma filter for fidelity step-down level 3 */
++static void place_linear(int parity, double shift, int weights[DVBRIDGE_SOURCE_TAPS], int *first,
++                         int *taps)
++{
++    const double t = (parity - 0.5 - shift) / 2.0;
++    const double base = floor(t + 1e-9);
++    const double f = t - base;
++    memset(weights, 0, DVBRIDGE_SOURCE_TAPS * sizeof(*weights));
++    *first = (int)base;
++    if (f < 1e-9) {
++        *taps = 1;
++        weights[0] = 1 << DVBRIDGE_SOURCE_WEIGHT_BITS;
++        return;
++    }
++    const int scale = 1 << DVBRIDGE_SOURCE_WEIGHT_BITS;
++    const int w1 = (int)llround(f * scale);
++    weights[0] = scale - w1;
++    weights[1] = w1;
++    *taps = 2;
++}
++
+ bool dvbridge_source_axis(int *table, int n, double start, double step, int stride, double centre,
+                           int sub, int a)
+ {
+@@ -358,6 +379,46 @@
+     "    color = uvec4(c0, c1);\n"
+     "}\n";
+ 
++/* 2l. Hades: specialized 2-tap bilinear fragment form of pass 2 for fidelity step-down level 3
++ * (span <= 3, taps <= 2, unrolled without v[13] register pressure or compute barriers). */
++static const char ROWS_LINEAR[] =
++    "#version 300 es\n"
++    "precision highp float;\n"
++    "precision highp int;\n"
++    "uniform highp sampler2D chroma_plane;\n"
++    "uniform float chroma_read;\n"
++    "uniform int chroma_shift;\n"
++    "uniform int lo, span;\n"
++    "uniform int taps0, first0, taps1, first1, last_row, code_max;\n"
++    "uniform int weights0[12], weights1[12];\n"
++    "uniform ivec4 needed;\n"
++    "out uvec4 color;\n"
++    "void main()\n"
++    "{\n"
++    "    ivec2 q = ivec2(gl_FragCoord.xy);\n"
++    "    bool column = q.x >= needed.x && q.x < needed.y;\n"
++    "    bool even = column && 2 * q.y >= needed.z && 2 * q.y < needed.w;\n"
++    "    bool odd = column && 2 * q.y + 1 >= needed.z && 2 * q.y + 1 < needed.w;\n"
++    "    if (!even && !odd) {\n"
++    "        color = uvec4(0u);\n"
++    "        return;\n"
++    "    }\n"
++    "    ivec2 v0 = ivec2(floor(texelFetch(chroma_plane, ivec2(q.x, clamp(q.y + lo, 0, last_row)), 0).rg * chroma_read + 0.5));\n"
++    "    ivec2 v1 = span > 1 ? ivec2(floor(texelFetch(chroma_plane, ivec2(q.x, clamp(q.y + lo + 1, 0, last_row)), 0).rg * chroma_read + 0.5)) : v0;\n"
++    "    ivec2 v2 = span > 2 ? ivec2(floor(texelFetch(chroma_plane, ivec2(q.x, clamp(q.y + lo + 2, 0, last_row)), 0).rg * chroma_read + 0.5)) : v1;\n"
++    "    int o0 = first0 - lo, o1 = first1 - lo;\n"
++    "    ivec2 s0a = o0 == 0 ? v0 : (o0 == 1 ? v1 : v2);\n"
++    "    ivec2 s0b = o0 == 0 ? v1 : v2;\n"
++    "    ivec2 s1a = o1 == 0 ? v0 : (o1 == 1 ? v1 : v2);\n"
++    "    ivec2 s1b = o1 == 0 ? v1 : v2;\n"
++    "    int rnd = 1 << (chroma_shift - 1);\n"
++    "    ivec2 a0 = (weights0[0] * s0a + (taps0 > 1 ? weights0[1] * s0b : ivec2(0)) + rnd) >> chroma_shift;\n"
++    "    ivec2 a1 = (weights1[0] * s1a + (taps1 > 1 ? weights1[1] * s1b : ivec2(0)) + rnd) >> chroma_shift;\n"
++    "    uvec2 c0 = even ? uvec2(clamp(a0, ivec2(0), ivec2(code_max))) : uvec2(0u);\n"
++    "    uvec2 c1 = odd ? uvec2(clamp(a1, ivec2(0), ivec2(code_max))) : uvec2(0u);\n"
++    "    color = uvec4(c0, c1);\n"
++    "}\n";
++
+ /* 2c. Hades: pass 2 as a compute shader (dvbridge_source_compute_rows()), with the technique of the
+  * pack of YBLOD's Vulkan engine (yblod-engine-vk 2e7f9bbc85, "the CB1 contract pack from a shared
+  * chroma tile"): a workgroup of 32 x 4 invocations makes 32 columns by 8 fragment rows of pass 2,
+@@ -2029,7 +2090,8 @@
+     struct {
+         GLint chroma, chroma_read, chroma_shift, lo, span, taps0, first0, taps1, first1, last_row,
+             code_max, weights0, weights1, needed;
+-    } v;
++    } v, vl;
++    GLuint rows_linear;
+     /* Hades: a picture that is scaled (dvbridge_source_scale()): passes 1s, 2s and 3s and their
+      * uniforms (all three or none: without them a scaled picture goes converted, as before); the
+      * tables of the luma columns, the luma rows, the chroma columns and the chroma rows, and what they
+@@ -2310,6 +2372,7 @@
+     p->picture = link_with(TILED_VERTEX, PICTURE);
+     p->resite = link(RESITE);
+     p->rows = link(ROWS);
++    p->rows_linear = link(ROWS_LINEAR);
+     p->cover = link(COVER);
+     p->cover_drawn = p->cover ? glGetUniformLocation(p->cover, "drawn") : -1;
+     p->cover_active = p->cover ? glGetUniformLocation(p->cover, "active_rect") : -1;
+@@ -2352,6 +2415,10 @@
+         dvbridge_source_packer_destroy(p);
+         return NULL;
+     }
++    if (p->rows_linear && !locate(p->rows_linear, &p->vl.chroma, rows, COUNT(rows))) {
++        glDeleteProgram(p->rows_linear);
++        p->rows_linear = 0;
++    }
+     /* Hades: pass 8 and the form of pass 4 that takes its codes, after the rest, which they do not
+      * change: both or neither, so that a GPU that cannot make one of them has the packer it had
+      * before them (said once here; Kodi's log says it of a stream that would take them, through
+@@ -2605,6 +2672,7 @@
+     glDeleteProgram(p->picture);
+     glDeleteProgram(p->resite);
+     glDeleteProgram(p->rows);
++    glDeleteProgram(p->rows_linear);
+     glDeleteProgram(p->rows_compute);
+     glDeleteProgram(p->cover);
+     glDeleteProgram(p->cover_blocks);
+@@ -2720,12 +2788,26 @@
+     return ok && glGetError() == GL_NO_ERROR;
+ }
+ 
+-bool dvbridge_source_rows(struct dvbridge_source_packer *p,
+-                          const struct dvbridge_source_params *params, unsigned chroma, int width,
+-                          int height, int x, int y, const unsigned margins[4], bool all)
++static bool rows_impl(struct dvbridge_source_packer *p, const struct dvbridge_source_params *params,
++                      unsigned chroma, int width, int height, int x, int y,
++                      const unsigned margins[4], bool all, bool linear)
+ {
+     if (!picture_fits(p, params, width, height, x, y, margins) || !chroma)
+         return false;
++    int htaps = params->htaps, hfirst = params->hfirst;
++    int hweights[DVBRIDGE_SOURCE_TAPS];
++    int vtaps[2] = {params->vtaps[0], params->vtaps[1]};
++    int vfirst[2] = {params->vfirst[0], params->vfirst[1]};
++    int vweights[2][DVBRIDGE_SOURCE_TAPS];
++    if (linear) {
++        if (htaps)
++            place_linear(0, params->shift_x, hweights, &hfirst, &htaps);
++        place_linear(0, params->shift_y, vweights[0], &vfirst[0], &vtaps[0]);
++        place_linear(1, params->shift_y, vweights[1], &vfirst[1], &vtaps[1]);
++    } else {
++        memcpy(hweights, params->hweights, sizeof(hweights));
++        memcpy(vweights, params->vweights, sizeof(vweights));
++    }
+     p->rows_made = false;
+     p->rows_ipt = false;
+     struct dvbridge_gl_state state;
+@@ -2741,54 +2823,58 @@
+                            all ? 0 : (y0 > y ? y0 : y) - y,
+                            all ? height : (y1 < y + height ? y1 : y + height) - y};
+     unsigned chroma_in = chroma;
+-    if (params->htaps) {
++    if (htaps) {
+         if (!target(&p->resited, GL_RG32F, cw, ch))
+             return end(&state, false);
+         glUseProgram(p->resite);
+         bind(p, 0, chroma);
+         glUniform1i(p->h.chroma, 0);
+         glUniform1f(p->h.code_scale, (float)(1 << params->bits));
+-        glUniform1i(p->h.taps, params->htaps);
+-        glUniform1i(p->h.first, params->hfirst);
++        glUniform1i(p->h.taps, htaps);
++        glUniform1i(p->h.first, hfirst);
+         glUniform1i(p->h.last_col, cw - 1);
+-        glUniform1iv(p->h.weights, DVBRIDGE_SOURCE_TAPS, params->hweights);
++        glUniform1iv(p->h.weights, DVBRIDGE_SOURCE_TAPS, hweights);
+         glDrawArrays(GL_TRIANGLES, 0, 3);
+         chroma_in = p->resited.texture;
+     }
+     /* the rows of 4:2:0 that the filters of the two parities read, relative to row i: one fetch
+      * each in pass 2 */
+-    const int lo0 = params->vfirst[0], hi0 = params->vfirst[0] + params->vtaps[0];
+-    const int lo1 = params->vfirst[1], hi1 = params->vfirst[1] + params->vtaps[1];
++    const int lo0 = vfirst[0], hi0 = vfirst[0] + vtaps[0];
++    const int lo1 = vfirst[1], hi1 = vfirst[1] + vtaps[1];
+     const int lo = lo0 < lo1 ? lo0 : lo1, span = (hi0 > hi1 ? hi0 : hi1) - lo;
+     if (span < 1 || span > ROWS_SPAN)
+         return end(&state, false);
+     if (!target(&p->chroma, GL_RGBA16UI, cw, half))
+         return end(&state, false);
+     /* Hades: by the compute form (2c) where it is asked for and was made; where it fails (a GL error),
+-     * the rows are made again by pass 2 at once, and 2c is not tried again on this GPU */
+-    bool compute = p->compute_rows && p->rows_compute && !p->compute_failed;
++     * the rows are made again by pass 2 at once, and 2c is not tried again on this GPU. At step-down
++     * level 3 (linear), use the lightweight 2-tap raster fragment pass without SLM/barrier overhead. */
++    bool compute = !linear && p->compute_rows && p->rows_compute && !p->compute_failed;
++    const bool fast_linear =
++        linear && p->rows_linear && span <= 3 && vtaps[0] <= 2 && vtaps[1] <= 2;
+     for (;;) {
+-        glUseProgram(compute ? p->rows_compute : p->rows);
++        glUseProgram(compute ? p->rows_compute : (fast_linear ? p->rows_linear : p->rows));
+         bind(p, 0, chroma_in);
+         /* (the uniforms of pass 2, in their order: of either program) */
+-        const GLint *const u = compute ? &p->vc.chroma : &p->v.chroma;
++        const GLint *const u = compute ? &p->vc.chroma
++                                       : (fast_linear ? &p->vl.chroma : &p->v.chroma);
+         enum { CHROMA, CHROMA_READ, CHROMA_SHIFT, LO, SPAN, TAPS0, FIRST0, TAPS1, FIRST1, LAST_ROW,
+                CODE_MAX, WEIGHTS0, WEIGHTS1, NEEDED };
+         glUniform1i(u[CHROMA], 0);
+-        glUniform1f(u[CHROMA_READ], params->htaps ? 1.0f : (float)(1 << params->bits));
++        glUniform1f(u[CHROMA_READ], htaps ? 1.0f : (float)(1 << params->bits));
+         glUniform1i(u[CHROMA_SHIFT], DVBRIDGE_SOURCE_WEIGHT_BITS +
+-                                         (params->htaps ? DVBRIDGE_SOURCE_FRAC_BITS : 0));
++                                         (htaps ? DVBRIDGE_SOURCE_FRAC_BITS : 0));
+         glUniform1i(u[LAST_ROW], ch - 1);
+         glUniform1i(u[CODE_MAX], params->code_max);
+         glUniform4i(u[NEEDED], needed[0], needed[1], needed[2], needed[3]);
+         glUniform1i(u[LO], lo);
+         glUniform1i(u[SPAN], span);
+-        glUniform1i(u[TAPS0], params->vtaps[0]);
+-        glUniform1i(u[FIRST0], params->vfirst[0]);
+-        glUniform1i(u[TAPS1], params->vtaps[1]);
+-        glUniform1i(u[FIRST1], params->vfirst[1]);
+-        glUniform1iv(u[WEIGHTS0], DVBRIDGE_SOURCE_TAPS, params->vweights[0]);
+-        glUniform1iv(u[WEIGHTS1], DVBRIDGE_SOURCE_TAPS, params->vweights[1]);
++        glUniform1i(u[TAPS0], vtaps[0]);
++        glUniform1i(u[FIRST0], vfirst[0]);
++        glUniform1i(u[TAPS1], vtaps[1]);
++        glUniform1i(u[FIRST1], vfirst[1]);
++        glUniform1iv(u[WEIGHTS0], DVBRIDGE_SOURCE_TAPS, vweights[0]);
++        glUniform1iv(u[WEIGHTS1], DVBRIDGE_SOURCE_TAPS, vweights[1]);
+         if (!compute) {
+             glDrawArrays(GL_TRIANGLES, 0, 3);
+             break;
+@@ -2823,6 +2909,21 @@
+     return ok;
+ }
+ 
++bool dvbridge_source_rows(struct dvbridge_source_packer *p,
++                          const struct dvbridge_source_params *params, unsigned chroma, int width,
++                          int height, int x, int y, const unsigned margins[4], bool all)
++{
++    return rows_impl(p, params, chroma, width, height, x, y, margins, all, false);
++}
++
++bool dvbridge_source_rows_linear(struct dvbridge_source_packer *p,
++                                 const struct dvbridge_source_params *params, unsigned chroma,
++                                 int width, int height, int x, int y, const unsigned margins[4],
++                                 bool all)
++{
++    return rows_impl(p, params, chroma, width, height, x, y, margins, all, true);
++}
++
+ /* Hades: the largest sum of the magnitudes of the weights of a table (the bound of its sums) */
+ static double table_gain(const int *table, int n)
+ {
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -1775,7 +1775,11 @@
+                                    geometry.x, geometry.y, margins, &luma);
+         r->pack_w = geometry.width;
+         r->pack_h = geometry.height;
+-    } else
++    } else if (composed_luma && chroma && r->step >= 3 && !r->ipt)
++        ok = dvbridge_source_rows_linear(r->source_packer, &r->source_params, chroma,
++                                         geometry.source_width, geometry.source_height, geometry.x,
++                                         geometry.y, margins, r->all_rows);
++    else
+         ok = composed_luma && chroma &&
+              dvbridge_source_rows(r->source_packer, &r->source_params, chroma,
+                                   geometry.source_width, geometry.source_height, geometry.x,
+@@ -4270,13 +4274,12 @@
+      * (no conversion of its pixels): the last of the levels, and no loss of fidelity. Measured in
+      * delta E ITP over I, P and T of every pixel of profile 7 pictures, the composer's YCbCr is as
+      * close to the picture as IPT or closer, however a display fills in a pair's right pixel */
+-    const bool ipt = r && r->source && r->ipt_wanted && dvbridge_source_can_ipt(r->source_packer) &&
+-                     r->source_params.affine;
+     if (residual)
+-        return r && r->source ? (ipt ? 0xfu : 0x7u) : 0xfu;
+-    /* Hades: the source transport scales up no composed plane (its last picture went out so) */
++        return 0xfu;
++    /* Hades: level 3 switches source transport 4:2:2 chroma upscaling to 2-tap bilinear for
++     * both IPT and non-IPT source transport */
+     if (r && r->source)
+-        return ipt ? 0x9u : 0x1u;
++        return 0x9u;
+     return r && !r->legacy_composer ? 0x9u : 0x3u;
+ }
+ 
