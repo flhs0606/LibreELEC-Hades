@@ -1,0 +1,181 @@
+From 6d6059460b9675fc9d103600bb2b0b54e51dda6d Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 8 Dec 2026 15:20:27 +0800
+Subject: [PATCH] guilib: CJK line wrapping, FileItem art lookup, and Estuary
+ description left align
+
+---
+ addons/skin.estuary/xml/SettingsCategory.xml |  2 +-
+ xbmc/FileItem.cpp                            | 20 +++++
+ xbmc/guilib/GUITextLayout.cpp                | 94 +++++++++++++++++++-
+ 3 files changed, 112 insertions(+), 4 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/SettingsCategory.xml b/addons/skin.estuary/xml/SettingsCategory.xml
+index cd305a1..149a0c6 100644
+--- a/addons/skin.estuary/xml/SettingsCategory.xml
++++ b/addons/skin.estuary/xml/SettingsCategory.xml
+@@ -177,7 +177,7 @@
+ 				<right>60</right>
+ 				<height>104</height>
+ 				<font>font12</font>
+-				<align>justify</align>
++				<align>left</align>
+ 				<textcolor>button_focus</textcolor>
+ 				<autoscroll time="3000" delay="5000" repeat="5000">true</autoscroll>
+ 			</control>
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index 33c7755..f312307 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -961,6 +961,14 @@ bool CFileItem::IsNFO() const
+ 
+ bool CFileItem::IsDiscImage() const
+ {
++  // A bluray:// virtual path or playlist represents an unpacked stream, not a raw disc image
++  if (URIUtils::IsBlurayPath(GetDynPath()) || GetDynURL().IsProtocol("udf") ||
++      IsType(".mpls") || IsType(".bdmv"))
++    return false;
++
++  if (HasProperty("httpurl.disc_image"))
++    return GetProperty("httpurl.disc_image").asBoolean(false);
++
+   return GetDynURL().IsDiscImage();
+ }
+ 
+@@ -2227,6 +2235,12 @@ bool CFileItem::LoadDetails()
+     {
+       const CFileItem loadedItem{*tag};
+       UpdateInfo(loadedItem);
++      if (GetArt().empty() && tag->m_iDbId >= 0 && !tag->m_type.empty())
++      {
++        KODI::ART::Artwork artwork;
++        if (db.GetArtForItem(tag->m_iDbId, tag->m_type, artwork))
++          AppendArt(artwork);
++      }
+ 
+       // The record names the file a videodb:// path plays, and nothing later resolves it
+       if (!HasDynPath())
+@@ -2265,6 +2279,12 @@ bool CFileItem::LoadDetails()
+     {
+       const CFileItem loadedItem{*tag};
+       UpdateInfo(loadedItem);
++      if (GetArt().empty() && tag->m_iDbId >= 0 && !tag->m_type.empty())
++      {
++        KODI::ART::Artwork artwork;
++        if (db.GetArtForItem(tag->m_iDbId, tag->m_type, artwork))
++          AppendArt(artwork);
++      }
+       return true;
+     }
+ 
+diff --git a/xbmc/guilib/GUITextLayout.cpp b/xbmc/guilib/GUITextLayout.cpp
+index 409e77e..b32fa7f 100644
+--- a/xbmc/guilib/GUITextLayout.cpp
++++ b/xbmc/guilib/GUITextLayout.cpp
+@@ -669,12 +669,100 @@ void CGUITextLayout::WrapText(const vecText &text, float maxWidth)
+     // track end without trailing spaces
+     std::vector<character_t>::const_iterator lastNonSpaceInLine = currentStart;
+ 
++    // Hades: CJK-aware wrap tokeniser so mixed CJK/ASCII paragraphs wrap naturally at CJK
++    // character boundaries instead of treating space-delimited Chinese runs as oversized words.
++    auto isCJKBreakable = [](character_t letter)
++    {
++      const uint32_t ch = letter & 0xffff;
++      return (ch >= 0x2E80 && ch <= 0x9FFF) || (ch >= 0xF900 && ch <= 0xFAFF) ||
++             (ch >= 0xFF00 && ch <= 0xFFEF);
++    };
++    auto isNoLineStart = [](character_t letter)
++    {
++      const uint32_t ch = letter & 0xffff;
++      switch (ch)
++      {
++        case 0x3001:
++        case 0x3002:
++        case 0x3009:
++        case 0x300B:
++        case 0x300D:
++        case 0x300F:
++        case 0x3011:
++        case 0x3015:
++        case 0xFF01:
++        case 0xFF09:
++        case 0xFF0C:
++        case 0xFF0E:
++        case 0xFF1A:
++        case 0xFF1B:
++        case 0xFF1F:
++        case 0xFF3D:
++        case 0xFF5D:
++        case 0x2019:
++        case 0x201D:
++        case 0x2026:
++        case 0x00B7:
++        case ',':
++        case '.':
++        case ';':
++        case ':':
++        case '!':
++        case '?':
++        case ')':
++        case ']':
++        case '}':
++          return true;
++        default:
++          return false;
++      }
++    };
++    auto isNoLineEnd = [](character_t letter)
++    {
++      const uint32_t ch = letter & 0xffff;
++      switch (ch)
++      {
++        case 0x3008:
++        case 0x300A:
++        case 0x300C:
++        case 0x300E:
++        case 0x3010:
++        case 0x3014:
++        case 0xFF08:
++        case 0xFF3B:
++        case 0xFF5B:
++        case 0x2018:
++        case 0x201C:
++          return true;
++        default:
++          return false;
++      }
++    };
++    auto findNextWrapToken = [&](vecText::const_iterator start, vecText::const_iterator end)
++    {
++      auto it = start;
++      while (it != end && isNoLineEnd(*it))
++        ++it;
++      if (it != end && !CanWrapAtLetter(*it))
++      {
++        if (isCJKBreakable(*it))
++          ++it;
++        else
++        {
++          while (it != end && !CanWrapAtLetter(*it) && !isCJKBreakable(*it) && !isNoLineEnd(*it))
++            ++it;
++        }
++      }
++      while (it != end && isNoLineStart(*it))
++        ++it;
++      return it;
++    };
++
+     while (current != line.m_text.end())
+     {
+       // Find next candidate wrap position
+-      auto wordEnd = std::find_if(current, line.m_text.end(),
+-                                  std::bind_front(&CGUITextLayout::CanWrapAtLetter, this));
+-      const bool hasSpace = (wordEnd != line.m_text.end());
++      auto wordEnd = findNextWrapToken(current, line.m_text.end());
++      const bool hasSpace = (wordEnd != line.m_text.end() && CanWrapAtLetter(*wordEnd));
+       const float wordWidth = widthOf(current, wordEnd);
+ 
+       // Try to include word + trailing space
+-- 
+2.43.0
+

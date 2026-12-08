@@ -1,0 +1,2977 @@
+From 8a83883bc8f2f55710483e8dc8d92aefc737dba6 Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 8 Dec 2026 15:20:26 +0800
+Subject: [PATCH] videorenderers: in-place GUI compositing, dynamic subtitle
+ offset, and L5 edge protection
+
+---
+ .../resources/strings.po                      | 150 ++++++---
+ system/settings/settings.xml                  |  49 +++
+ .../shaders/GLES/2.0/gles_gui_composite.frag  |  23 ++
+ tools/dvbridge/dvbridge_gl_pack.c             | 140 +++++++-
+ tools/dvbridge/dvbridge_gl_pack.h             |   8 +-
+ tools/dvbridge/dvbridge_render.c              |  87 ++++-
+ tools/dvbridge/dvbridge_render.h              |  16 +-
+ tools/dvbridge/dvbridge_source.c              |  19 +-
+ tools/dvbridge/dvbridge_source.h              |   3 +
+ tools/dvbridge/pack_gles300.frag              |  43 ++-
+ xbmc/application/ApplicationPlayer.cpp        |  17 +
+ xbmc/application/ApplicationPlayer.h          |  13 +
+ xbmc/cores/IPlayer.h                          |  16 +
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |   5 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  10 +
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |   4 +
+ .../VideoRenderers/DVBridgeGLES.cpp           |  46 ++-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  14 +-
+ .../HwDecRender/RendererDRMPRIMEGLES.cpp      | 300 +++++++++++++++++-
+ .../HwDecRender/RendererDRMPRIMEGLES.h        |  66 +++-
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  12 +-
+ .../VideoRenderers/OverlayRenderer.cpp        | 124 +++++++-
+ .../VideoRenderers/OverlayRenderer.h          |  25 ++
+ .../VideoRenderers/RenderManager.cpp          |  10 +
+ .../VideoRenderers/RenderManager.h            |   4 +
+ .../rendering/gles/GuiCompositeShaderGLES.cpp |  92 +++++-
+ xbmc/rendering/gles/GuiCompositeShaderGLES.h  |  17 +-
+ xbmc/settings/AdvancedSettings.cpp            |   4 +
+ xbmc/settings/AdvancedSettings.h              |   7 +
+ xbmc/settings/DisplaySettings.cpp             |   5 +
+ xbmc/settings/Settings.h                      |   5 +
+ xbmc/settings/SubtitlesSettings.cpp           |  38 ++-
+ xbmc/settings/SubtitlesSettings.h             |  30 ++
+ .../dialogs/GUIDialogSettingsBase.cpp         |   6 +
+ xbmc/video/PlayerController.cpp               |  84 +----
+ xbmc/video/PlayerController.h                 |  10 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  79 ++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   5 +
+ 38 files changed, 1375 insertions(+), 211 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 6f8c2e3..838a50e 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29441,28 +29441,28 @@ msgstr ""
+ 
+ #. Hades: the script of a PGS subtitle in the subtitle list; the label of the
+ #. "simplified Chinese" option of "subtitles.pgspreferredtype"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64000"
+ msgid "Simplified Chinese"
+ msgstr ""
+ 
+ #. Hades: the script of a PGS subtitle in the subtitle list; the label of the
+ #. "traditional Chinese" option of "subtitles.pgspreferredtype"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64001"
+ msgid "Traditional Chinese"
+ msgstr ""
+ 
+ #. Hades: the script of a bilingual PGS subtitle in the subtitle list; the label
+ #. of the "simplified Chinese and English" option of "subtitles.pgspreferredtype"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64002"
+ msgid "Simplified Chinese and English"
+ msgstr ""
+ 
+ #. Hades: the script of a bilingual PGS subtitle in the subtitle list; the label
+ #. of the "traditional Chinese and English" option of "subtitles.pgspreferredtype"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64003"
+ msgid "Traditional Chinese and English"
+ msgstr ""
+@@ -29474,13 +29474,13 @@ msgid "Chinese and English"
+ msgstr ""
+ 
+ #. Hades: setting label "subtitles.identifypgs"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64005"
+ msgid "Identify Chinese PGS subtitles"
+ msgstr ""
+ 
+ #. Hades: setting help "subtitles.identifypgs"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64006"
+ msgid "Reads a few subtitle events of each PGS track with a local OCR model, tells simplified from traditional Chinese, and labels the track in the subtitle list. The model runs on this machine; nothing is uploaded."
+ msgstr ""
+@@ -29510,25 +29510,25 @@ msgid "Forced"
+ msgstr ""
+ 
+ #. Hades: setting label "subtitles.pgsautoswitch"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64014"
+ msgid "Switch to the preferred PGS subtitle"
+ msgstr ""
+ 
+ #. Hades: setting help "subtitles.pgsautoswitch"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64015"
+ msgid "Once the tracks are identified, selects the one that matches the preferred type below. A track you selected yourself is never replaced."
+ msgstr ""
+ 
+ #. Hades: setting label "subtitles.pgspreferredtype"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64016"
+ msgid "Preferred PGS subtitle type"
+ msgstr ""
+ 
+ #. Hades: setting help "subtitles.pgspreferredtype"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64017"
+ msgid "Which track identification selects when a video has more than one Chinese PGS track: simplified or traditional, with or without the English line."
+ msgstr ""
+@@ -29552,205 +29552,205 @@ msgid "For a display that takes Dolby Vision. An HDR Vivid video is sent as Dolb
+ msgstr ""
+ 
+ #. Hades: group label of the frame-by-frame dynamic tone mapping settings
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64040"
+ msgid "Dynamic tone mapping"
+ msgstr ""
+ 
+ #. Hades: group label of the quality preset
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64041"
+ msgid "Picture quality"
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmsdr"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64042"
+ msgid "Map every frame to SDR"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmsdr"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64043"
+ msgid "The picture of every HDR video is measured frame by frame and mapped to the white, the gamma and the gamut chosen below, whatever the TV or projector takes. HDR videos then play with the lights of the room in mind instead of the mastering display's: on an SDR display, with HDR turned off, and on an HDR display by choice. While this is on, it takes the place of Dolby Vision output, HDR10 output and Kodi's own tone mapping."
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmsdrwhite"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64044"
+ msgid "Target white"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmsdrwhite"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64045"
+ msgid "The white that the mapped picture is made for, in cd/m². 500 suits a bright room; a dark one takes 100 to 200. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmsdrgamma"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64046"
+ msgid "Target gamma"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmsdrgamma"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64047"
+ msgid "The gamma of the mapped picture, 1.8 to 2.4. 2.4 is the BT.1886 of a dark room, which is what the mapping is made for; a bright room takes 2.2, or 1.8 where daylight falls on the screen. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmsdrgamut"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64048"
+ msgid "Target colour gamut"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmsdrgamut"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64049"
+ msgid "The gamut that the mapped picture is made for: BT.709 leaves the colours of an SDR picture as they are; BT.2020 and DCI-P3 (D65) make a wider gamut of them, which the display is then to be locked to, as the output does not say which gamut its SDR picture has. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmsdrcurve"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64050"
+ msgid "Tone curve"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmsdrcurve"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64051"
+ msgid "The curve that maps the picture: BT.2390 as Dolby Vision maps it, BT.2390 with libplacebo's knee, or the spline of the ITU's reference display. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmsdrrecovery"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64052"
+ msgid "Contrast recovery"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmsdrrecovery"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64053"
+ msgid "How much of the contrast that the frame-by-frame mapping takes from a dark scene is given back to it, in percent. 0 leaves the frame as the curve maps it, which is what the mapping is made for; 20 keeps most of the life of a night scene. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmhdr"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64054"
+ msgid "Map every frame to HDR"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmhdr"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64055"
+ msgid "The picture of every HDR video is measured frame by frame and mapped to the peak and the gamut chosen below: an HDR10 output whose picture follows what the video shows, frame by frame, where its own metadata say less. While this is on, it takes the place of Dolby Vision output, HDR10 output and Kodi's own tone mapping."
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmhdrpeak"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64056"
+ msgid "Target display peak"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmhdrpeak"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64057"
+ msgid "The peak that the mapped picture is made for, in cd/m², where the display's own peak is not taken: 800 suits a bright room. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmhdrgamut"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64058"
+ msgid "Target colour gamut"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmhdrgamut"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64059"
+ msgid "The gamut that the mapped picture is made for: that of the display, or a wider one where its screen shows it. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmhdrcurve"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64060"
+ msgid "Tone curve"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmhdrcurve"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64061"
+ msgid "The curve that maps the picture: BT.2390 as Dolby Vision maps it, BT.2390 with libplacebo's knee, or the spline of the ITU's reference display. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmhdrrecovery"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64062"
+ msgid "Contrast recovery"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmhdrrecovery"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64063"
+ msgid "How much of the contrast that the frame-by-frame mapping takes from a dark scene is given back to it, in percent. 0 leaves the frame as the curve maps it, which is what the mapping is made for; 20 keeps most of the life of a night scene. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesqualitypreset"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64064"
+ msgid "Picture quality mode"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesqualitypreset"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64065"
+ msgid "How much of the graphics card's power is spent on the picture: Standard keeps a small card in step with the film, High spends more of a faster one, and Ultra takes a card of its own. Standard is what Hades plays without this setting."
+ msgstr ""
+ 
+ #. Hades: quality preset option 0 of "videoscreen.hadesqualitypreset"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64066"
+ msgid "Standard"
+ msgstr ""
+ 
+ #. Hades: quality preset option 1 of "videoscreen.hadesqualitypreset"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64067"
+ msgid "High"
+ msgstr ""
+ 
+ #. Hades: quality preset option 2 of "videoscreen.hadesqualitypreset"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64068"
+ msgid "Ultra"
+ msgstr ""
+ 
+ #. Hades: setting label "videoscreen.hadesdtmfastmode"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64069"
+ msgid "Fast mode"
+ msgstr ""
+ 
+ #. Hades: setting help "videoscreen.hadesdtmfastmode"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64070"
+ msgid "Optimises frame-by-frame dynamic tone mapping for lower-powered GPUs while keeping the full Dolby Vision enhancement layer (FEL) and ETSI GS CCM 001 composition: uses matrix gamut mapping instead of the 3D gamut table, 16-bit half-float rendering buffers, bilinear chroma upscaling on both Dolby Vision and HDR10/HDR10+/HLG, fidelity step-down level 3 on Dolby Vision reconstruction, and subsampled every-other-frame GPU L1 measurement. Does nothing while frame-by-frame dynamic tone mapping is off; takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: fast mode option 0 of "videoscreen.hadesdtmfastmode"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64071"
+ msgid "Off"
+ msgstr ""
+ 
+ #. Hades: fast mode option 1 of "videoscreen.hadesdtmfastmode"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64072"
+ msgid "Fast, no enhancement layer"
+ msgstr ""
+ 
+ #. Hades: fast mode option 2 of "videoscreen.hadesdtmfastmode"
+-#: System/settings/settings.xml
++#: system/settings/settings.xml
+ msgctxt "#64073"
+ msgid "Fast, full enhancement layer"
+ msgstr ""
+@@ -29766,3 +29766,65 @@ msgstr ""
+ msgctxt "#64078"
+ msgid "Quality preset, fast mode, and frame-by-frame dynamic tone mapping to SDR or HDR."
+ msgstr ""
++
++#. Hades: label of setting "videoscreen.hadesdvguipackfold" (group "Picture quality")
++#: system/settings/settings.xml
++msgctxt "#64074"
++msgid "Smooth menus and subtitles"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadesdvguipackfold"
++#: system/settings/settings.xml
++msgctxt "#64075"
++msgid "How the menus, the subtitles and every other element of the interface is drawn over a native Dolby Vision picture. On (the default): blended by the packing of the transport, which reads the picture anyway, measured the steadier pace of the two. Off: composited into the picture by a pass of its own, as the builds before drew them. The picture is the same either way, and a change takes effect at once."
++msgstr ""
++
++#. Label of setting with label #39186 "Styles for text based subtitles"
++#: system/settings/settings.xml
++msgctxt "#64100"
++msgid "Enable local subtitle movement"
++msgstr ""
++
++#. Help text for setting "Enable local subtitle movement" of label #64100
++#: system/settings/settings.xml
++msgctxt "#64101"
++msgid "When enabled, only subtitles in the lower portion of the screen will be moved. When disabled, all subtitles on the screen will be moved together."
++msgstr ""
++
++#. Label of setting "subtitles.positionpercentage"
++#: system/settings/settings.xml
++msgctxt "#64102"
++msgid "Subtitle position from top"
++msgstr ""
++
++#. Help text for setting "Subtitle position from top" of label #64102
++#: system/settings/settings.xml
++msgctxt "#64103"
++msgid "Defines the threshold percentage from the top of screen below which subtitles are affected by local movement."
++msgstr ""
++
++#. Label of setting "subtitles.rememberoffset"
++#: system/settings/settings.xml
++msgctxt "#64104"
++msgid "Remember subtitle offset"
++msgstr ""
++
++#. Help text for setting "Remember subtitle offset" of label #64104
++#: system/settings/settings.xml
++msgctxt "#64105"
++msgid "When enabled, the position of subtitles moved during playback is saved and restored on next playback."
++msgstr ""
++
++#. Label of setting "subtitles.subtitleoffset"
++#: system/settings/settings.xml
++msgctxt "#64106"
++msgid "Subtitle offset (remembered)"
++msgstr ""
++
++#. Help text for setting "Subtitle offset (remembered)" of label #64106
++#: system/settings/settings.xml
++msgctxt "#64107"
++msgid "Offset from default position, in percentage of screen height. Negative moves up, positive moves down."
++msgstr ""
++
++# 40000 to 40800 are reserved for Video Versions feature
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 22b5a5e..51d171e 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -930,6 +930,44 @@
+           </dependencies>
+           <control type="toggle" />
+         </setting>
++        <setting id="subtitles.localmovement" type="boolean" label="64100" help="64101">
++          <level>2</level>
++          <default>true</default>
++          <control type="toggle" />
++        </setting>
++        <setting id="subtitles.positionpercentage" type="integer" parent="subtitles.localmovement" label="64102" help="64103">
++          <level>2</level>
++          <default>80</default>
++          <constraints>
++            <minimum>10</minimum>
++            <step>1</step>
++            <maximum>90</maximum>
++          </constraints>
++          <dependencies>
++            <dependency type="visible" setting="subtitles.localmovement" operator="is">true</dependency>
++          </dependencies>
++          <control type="slider" format="percentage" />
++        </setting>
++        <setting id="subtitles.rememberoffset" type="boolean" label="64104" help="64105">
++          <level>2</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
++        <setting id="subtitles.subtitleoffset" type="number" parent="subtitles.rememberoffset" label="64106" help="64107">
++          <level>2</level>
++          <default>0.0</default>
++          <constraints>
++            <minimum>-100.0</minimum>
++            <step>0.5</step>
++            <maximum>100.0</maximum>
++          </constraints>
++          <dependencies>
++            <dependency type="visible" setting="subtitles.rememberoffset" operator="is">true</dependency>
++          </dependencies>
++          <control type="slider" format="number">
++            <format>{:+.1f} %</format>
++          </control>
++        </setting>
+         <setting id="subtitles.fontname" type="string" label="14089" help="36185">
+           <level>1</level>
+           <default>DEFAULT</default>
+@@ -5157,6 +5195,17 @@
+           <default>false</default>
+           <control type="toggle" />
+         </setting>
++        <setting id="videoscreen.hadesdvguipackfold" type="boolean" label="64074" help="64075">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>1</level>
++          <default>true</default>
++          <control type="toggle" />
++        </setting>
+       </group>
+     </category>
+     <category id="hdr" label="63702" help="63703">
+diff --git a/system/shaders/GLES/2.0/gles_gui_composite.frag b/system/shaders/GLES/2.0/gles_gui_composite.frag
+index 58e5d8d..9161756 100644
+--- a/system/shaders/GLES/2.0/gles_gui_composite.frag
++++ b/system/shaders/GLES/2.0/gles_gui_composite.frag
+@@ -42,6 +42,12 @@ uniform float u_sdrWide;
+ // pure power, 2.4 (BT.1886 with its black at zero: how a TV shows the same GUI in SDR, and how ITU-R
+ // BT.2408 maps SDR into HDR) or 2.2; 0, the sRGB EOTF of IEC 61966-2-1, Kodi's own
+ uniform float u_guiGamma;
++// Hades: grey - nearly all of the GUI: its text, bars and shades - by one lookup of a table the
++// CPU filled with the arithmetic below (the matrix of BT.709 -> BT.2020 leaves grey grey), where
++// that table was made; a pixel a code of grey off reads it as well, for the matrix would move it
++// by less than the rounding of the packing
++uniform sampler2D u_lutGray; // the tone-curve code of grey -> its PQ signal (256 entries, exact a code)
++uniform int u_grayFast; // 1 where that table exists; 0: the arithmetic below for every pixel
+ #endif
+ 
+ // BT.709 -> BT.2020 color space conversion matrix (applied in linear light)
+@@ -126,6 +132,23 @@ void main()
+     return;
+   }
+ 
++  // Hades: grey by one lookup (u_lutGray): an achromatic pixel returns the signal of its code,
++  // and the powers are not run for it; white antialiased text is grey this way, for the alpha of
++  // the edge carries the coverage, and the colour under the edge is grey itself
++  if (u_grayFast != 0 && u_ootfGamma <= 0.0)
++  {
++    vec3 g = gui.rgb;
++    if (max(max(g.r, g.g), g.b) - min(min(g.r, g.g), g.b) < 0.75 / 255.0)
++    {
++      // Hades: the entry of that code read at the centre of its texel: the table is sampled
++      // GL_NEAREST, and the coordinate of the code itself lies on the edge of its texel, a
++      // rounding away from the entry after it (the brightest step of the table, at the code 254)
++      float y =
++          texture2D(u_lutGray, vec2((clamp(g.r, 0.0, 1.0) * 255.0 + 0.5) / 256.0, 0.5)).r;
++      gl_FragColor = vec4(vec3(y), gui.a * gui.a);
++      return;
++    }
++  }
+   vec3 linear = guiToLinear(clamp(gui.rgb, 0.0, 1.0));
+   if (u_ootfGamma > 0.0)
+     linear *= u_hlgWhite;
+diff --git a/tools/dvbridge/dvbridge_gl_pack.c b/tools/dvbridge/dvbridge_gl_pack.c
+index 6e97fa0..adf23b9 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.c
++++ b/tools/dvbridge/dvbridge_gl_pack.c
+@@ -22,22 +22,27 @@ void dvbridge_gl_drain_errors(void)
+         ;
+ }
+ 
+-/* Hades: a program of the packer and the locations of its uniforms (gui, gui_peak, gui_gamma: the
+- * program with Kodi's GUI composited, DVBRIDGE_PACK_GUI; -1 in the other one) */
++/* Hades: a program of the packer and the locations of its uniforms (gui, peak, gamma,
++ * gui_gray, gui_gray_on: the program with Kodi's GUI composited, DVBRIDGE_PACK_GUI; -1 in the
++ * other one) */
+ struct pack_program {
+     GLuint program;
+-    GLint input, words, count, flip, gui, peak, gamma;
++    GLint input, words, count, flip, gui, peak, gamma, gui_gray, gui_gray_on;
+ };
+ 
+ struct dvbridge_gl_packer {
+     struct pack_program main;
+     GLuint vao, sampler;
+     bool quad;
+-    /* Hades: the program that composites Kodi's GUI as it packs
+-     * (dvbridge_gl_pack_no_metadata_gui()); gui_failed: a pack with it failed on this GPU (never
+-     * used again) */
++    /* Hades: the program that composites Kodi's GUI as it packs (both for standard DV converted
++     * transport and for Low-Latency); gui_failed: a pack with it failed on this GPU (never used
++     * again) */
+     struct pack_program gui;
+     bool gui_failed;
++    /* Hades: the grey of the GUI by one lookup (pack_gles300.frag: gui_lut_gray), an entry a
++     * code of its 8 bits, baked for the peak and tone curve it last was; 0 where not made */
++    GLuint gui_gray_tex;
++    float gui_gray_peak, gui_gray_gamma;
+ };
+ 
+ /* first: lines in place of the first line of the source, its #version. quiet: a shader that does
+@@ -91,6 +96,75 @@ static bool make_objects(GLuint *vao, GLuint *sampler)
+     return made;
+ }
+ 
++/* Hades: the GUI's tone curve (as guiToLinear() in gles_gui_composite.frag and gui_to_linear()
++ * in pack_gles300.frag) and SMPTE ST 2084, for the GUI's table of a code */
++static float gui_srgb_to_linear(float v)
++{
++    return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
++}
++
++static float gui_to_linear(float v, float gamma)
++{
++    return gamma > 0.0f ? powf(v, gamma) : gui_srgb_to_linear(v);
++}
++
++static float gui_forward_pq(float L)
++{
++    const float Lm1 = powf(L, 0.1593017578125f);
++    return powf((0.8359375f + 18.8515625f * Lm1) / (1.0f + 18.6875f * Lm1), 78.84375f);
++}
++
++/* Hades: a table of 256 entries, one a code of the GUI's 8 bits, in 32-bit floats where the GPU
++ * takes them (half floats as it does not): read exact, a texel of the index, which no filtering
++ * of the texture takes part in. Filled by gui_fill_gray(). */
++static GLuint gui_make_lut(void)
++{
++    GLuint tex = 0;
++    glGenTextures(1, &tex);
++    if (!tex)
++        return 0;
++    /* Hades: 1024x3 LUT (12 KiB): row 0 = 256-entry grey PQ, row 1 = 256-entry sRGB/gamma to
++     * linear, row 2 = 1024-entry forward PQ indexed by sqrt(sqrt(x)) for colored GUI/subtitles. */
++    static const float zero[1024 * 3];
++    glBindTexture(GL_TEXTURE_2D, tex);
++    dvbridge_gl_drain_errors();
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, 1024, 3, 0, GL_RED, GL_FLOAT, zero);
++    if (glGetError() != GL_NO_ERROR) {
++        dvbridge_gl_drain_errors();
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, 1024, 3, 0, GL_RED, GL_FLOAT, zero);
++        if (glGetError() != GL_NO_ERROR) {
++            dvbridge_gl_drain_errors();
++            glDeleteTextures(1, &tex);
++            return 0;
++        }
++    }
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    return tex;
++}
++
++/* Hades: bake all three GUI LUT rows (grey PQ, linearisation, and sqrt(sqrt(x)) forward PQ)
++ * whenever peak or gamma changes. */
++static void gui_fill_gray(GLuint tex, float peak, float gamma)
++{
++    float rows[3][1024];
++    memset(rows, 0, sizeof(rows));
++    for (int i = 0; i < 256; ++i) {
++        const float lin = gui_to_linear(i / 255.0f, gamma);
++        rows[0][i] = gui_forward_pq(lin * peak);
++        rows[1][i] = lin;
++    }
++    for (int k = 0; k < 1024; ++k) {
++        const float u = k / 1023.0f;
++        const float u2 = u * u;
++        rows[2][k] = gui_forward_pq((u2 * u2) * peak);
++    }
++    glBindTexture(GL_TEXTURE_2D, tex);
++    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1024, 3, GL_RED, GL_FLOAT, rows);
++}
++
+ /* Hades: whether fragment shaders have the quad operations of GL_KHR_shader_subgroup, asked as
+  * dvbridge_render.c asks it for the direct way. */
+ bool dvbridge_gl_fragment_quad(void)
+@@ -156,8 +230,11 @@ static bool build_program(struct pack_program *p, const char *vertex, const char
+     p->gui = gui ? glGetUniformLocation(p->program, "gui") : -1;
+     p->peak = gui ? glGetUniformLocation(p->program, "gui_peak") : -1;
+     p->gamma = gui ? glGetUniformLocation(p->program, "gui_gamma") : -1;
++    p->gui_gray = gui ? glGetUniformLocation(p->program, "gui_lut_gray") : -1;
++    p->gui_gray_on = gui ? glGetUniformLocation(p->program, "gui_gray_on") : -1;
+     if (!linked || p->input < 0 || p->words < 0 || p->count < 0 || p->flip < 0 ||
+-        (gui && (p->gui < 0 || p->peak < 0 || p->gamma < 0))) {
++        (gui && (p->gui < 0 || p->peak < 0 || p->gamma < 0 || p->gui_gray < 0 ||
++                 p->gui_gray_on < 0))) {
+         glDeleteProgram(p->program);
+         p->program = 0;
+         return false;
+@@ -194,6 +271,13 @@ static struct dvbridge_gl_packer *create_packer(const char *vertex, const char *
+      * libplacebo. */
+     if (gui && p->quad && !build_program(&p->gui, vertex, fragment, true, true))
+         p->gui.program = 0;
++    /* Hades: the grey LUT for the GUI program (if not created, gui_gray_on stays 0 and the
++     * shader falls back to exact arithmetic for grey pixels too) */
++    if (p->gui.program) {
++        p->gui_gray_tex = gui_make_lut();
++        p->gui_gray_gamma = -1.0f;
++        glBindTexture(GL_TEXTURE_2D, 0);
++    }
+     dvbridge_gl_drain_errors();
+     return p;
+ }
+@@ -214,6 +298,7 @@ void dvbridge_gl_packer_destroy(struct dvbridge_gl_packer *p)
+ {
+     if (!p)
+         return;
++    glDeleteTextures(1, &p->gui_gray_tex);
+     glDeleteVertexArrays(1, &p->vao);
+     glDeleteSamplers(1, &p->sampler);
+     glDeleteProgram(p->main.program);
+@@ -645,13 +730,27 @@ static bool pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned frameb
+                  const struct pack_program *program, unsigned gui, float peak, float gamma);
+ 
+ bool dvbridge_gl_pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned framebuffer,
+-                     int width, int height, const uint32_t packets[512], unsigned count, bool flip)
++                     int width, int height, const uint32_t packets[512], unsigned count, bool flip,
++                     unsigned gui_texture, float gui_peak, float gui_gamma)
+ {
+     /* (16 packets of 32 words: dvbridge_packets()) */
+     if (!p || !texture || !packets || !count || count > 16 || width != 3840 || height != 2160)
+         return false;
+-    return pack(p, texture, framebuffer, width, height, packets, count, flip, &p->main, 0, 0.0f,
+-                0.0f);
++    if (!gui_texture)
++        return pack(p, texture, framebuffer, width, height, packets, count, flip, &p->main, 0, 0.0f,
++                    0.0f);
++    if (!dvbridge_gl_packer_gui(p) || !dvbridge_gl_pack_gui_curve(gui_peak, gui_gamma))
++        return false;
++    const bool ok = pack(p, texture, framebuffer, width, height, packets, count, flip, &p->gui,
++                         gui_texture, gui_peak, gui_gamma);
++    /* (a GPU that cannot draw it once is not asked again: the GUI is composited over the picture
++     * first, as before, from the next frame on) */
++    if (!ok) {
++        p->gui_failed = true;
++        fprintf(stderr, "DV transport: the packing that composites the GUI failed; the GUI is "
++                        "composited over the picture from the next frame on\n");
++    }
++    return ok;
+ }
+ 
+ bool dvbridge_gl_pack_no_metadata(struct dvbridge_gl_packer *p, unsigned texture,
+@@ -679,8 +778,8 @@ bool dvbridge_gl_pack_no_metadata_gui(struct dvbridge_gl_packer *p, unsigned tex
+     if (!dvbridge_gl_packer_gui(p) || !texture || !gui || width != 3840 || height != 2160 ||
+         !dvbridge_gl_pack_gui_curve(peak, gamma))
+         return false;
+-    const bool ok = pack(p, texture, framebuffer, width, height, none, 0, flip, &p->gui, gui, peak,
+-                         gamma);
++    const bool ok =
++        pack(p, texture, framebuffer, width, height, none, 0, flip, &p->gui, gui, peak, gamma);
+     /* (a GPU that cannot draw it once is not asked again: the GUI is composited over the picture
+      * first, as before, from the next frame on) */
+     if (!ok) {
+@@ -733,18 +832,29 @@ static bool pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned frameb
+     glBindSampler(0, p->sampler);
+     glBindTexture(GL_TEXTURE_2D, texture);
+     glUniform1i(program->input, 0);
+-    glUniform4uiv(program->words, 128, packets);
+-    glUniform1ui(program->count, count);
+-    glUniform1ui(program->flip, flip);
+     if (program->gui >= 0) {
++        const bool gray = p->gui_gray_tex != 0;
++        if (gray && (peak != p->gui_gray_peak || gamma != p->gui_gray_gamma)) {
++            gui_fill_gray(p->gui_gray_tex, peak, gamma);
++            p->gui_gray_peak = peak;
++            p->gui_gray_gamma = gamma;
++        }
+         glActiveTexture(GL_TEXTURE1);
+         glBindTexture(GL_TEXTURE_2D, gui);
+         glBindSampler(1, 0);
+         glUniform1i(program->gui, 1);
+         glUniform1f(program->peak, peak);
+         glUniform1f(program->gamma, gamma);
++        glActiveTexture(GL_TEXTURE2);
++        glBindSampler(2, 0);
++        glBindTexture(GL_TEXTURE_2D, p->gui_gray_tex);
++        glUniform1i(program->gui_gray, 2);
++        glUniform1ui(program->gui_gray_on, gray ? 1u : 0u);
+         glActiveTexture(GL_TEXTURE0);
+     }
++    glUniform4uiv(program->words, 128, packets);
++    glUniform1ui(program->count, count);
++    glUniform1ui(program->flip, flip);
+     glDrawArrays(GL_TRIANGLES, 0, 3);
+     ok = glGetError() == GL_NO_ERROR;
+ restore:
+diff --git a/tools/dvbridge/dvbridge_gl_pack.h b/tools/dvbridge/dvbridge_gl_pack.h
+index 463b69d..777fb56 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.h
++++ b/tools/dvbridge/dvbridge_gl_pack.h
+@@ -33,9 +33,15 @@ bool dvbridge_gl_fragment_quad(void);
+ /* Current GLES3 context; PQ texture and destination must both be 3840x2160.
+  * Destination must be linear RGB8/RGBA8, without multisampling.
+  * packets: as dvbridge_packets() gives them, count of them (1 to 16). */
++/* Hades: gui_texture, the GUI of Kodi over the picture (0: none), gui_pq_peak, the GUI white
++ * in PQ units its conversion has baked in (as the composite's LUTs had it), and gui_gamma, its
++ * tone curve (0 for sRGB, 1..3 for a pure power): when gui_texture is non-zero, the shader blends
++ * it over every pixel it packs (pack_gles300.frag), as the composite pass blended it into the
++ * picture. */
+ bool dvbridge_gl_pack(struct dvbridge_gl_packer *packer, unsigned pq_texture,
+                      unsigned framebuffer, int width, int height,
+-                     const uint32_t packets[512], unsigned count, bool flip_y);
++                     const uint32_t packets[512], unsigned count, bool flip_y,
++                     unsigned gui_texture, float gui_pq_peak, float gui_gamma);
+ /* Hades: Dolby Vision Low-Latency: the same packing, with no metadata in the chroma LSBs (no packet:
+  * the picture's own bits), for a picture that is already mapped to the display */
+ #define DVBRIDGE_GL_PACK_NO_METADATA 1
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 86c4c4a..d395f45 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -244,6 +244,9 @@ struct dvbridge_renderer {
+      * out so; source_why: why it does not while it is asked for. */
+     bool source_wanted, source;
+     const char *source_why;
++    /* Hades: the picture that Kodi draws over (rgb) in 16-bit codes where it serves (half the
++     * bytes of the 32-bit floats, the same codes; picture16_take()): asked for, and it is one */
++    bool picture16_wanted, picture16;
+     /* Hades: the last picture prepared is scaled, and goes out in the source transport at level 0 of
+      * the step-down; from level 1 on it goes out converted (dvbridge_render_step_levels()) */
+     bool scaled_source;
+@@ -889,6 +892,18 @@ static struct dvbridge_renderer *create_renderer(pl_gpu gpu, pl_log log, bool tr
+     r->context = dvbridge_create();
+     pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+                              PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
++    /* Hades: the picture that Kodi draws over in 16-bit codes, the same codes at half the bytes:
++     * where this GPU renders to one, and until the source transport is asked for, whose passes
++     * read the alpha of the picture as their 2.0 (PICTURE_ALPHA), which the 16 bits cannot hold
++     * (picture16_take() takes the floats again there) */
++    r->picture16_wanted = true;
++    pl_fmt const codes16 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
++                                       PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
++    if (codes16)
++    {
++        fmt = codes16;
++        r->picture16 = true;
++    }
+     if (fmt && transport)
+         r->rgb = pl_tex_create(gpu, pl_tex_params(.w = 3840, .h = 2160, .format = fmt,
+             .sampleable = true, .renderable = true, .blit_dst = true, .blit_src = true));
+@@ -4467,7 +4482,7 @@ bool dvbridge_render_reference(struct dvbridge_renderer *ref, const struct dvbri
+         /* packed in its transport: by packer where it goes out converted. Nothing is drawn over
+          * its picture (a frame with GUI elements is not checked): the film's active area */
+         ok = ok && dvbridge_render_pack(ref, packer, framebuffer, 3840, 2160, true,
+-                                        DVBRIDGE_COVER_NONE);
++                                        DVBRIDGE_COVER_NONE, 0, 0.0f);
+     }
+     if (ok && packets && !ref->low_latency)
+         dvbridge_packets(ref->pending, packets);
+@@ -4660,8 +4675,9 @@ int dvbridge_render_warm(struct dvbridge_renderer *r, const struct pl_frame *sou
+                          * target of the frames, which the first one writes whole. With what is
+                          * over the bars measured, as with the GUI over the picture: the program of
+                          * that measurement is made too (the packer's are the same either way) */
+-                        packed_once = dvbridge_render_pack(r, packer, framebuffer, 3840, 2160, true,
+-                                                           DVBRIDGE_COVER_MEASURE);
++                        packed_once = dvbridge_render_pack(r, packer, framebuffer, 3840, 2160,
++                                                           true, DVBRIDGE_COVER_MEASURE, 0,
++                                                           0.0f);
+                     }
+                 } else {
+                     ok = dvbridge_render_packed(r, frame, metadata, bytes, pts, frame_el, geometry,
+@@ -4699,7 +4715,7 @@ int dvbridge_render_warm(struct dvbridge_renderer *r, const struct pl_frame *sou
+             const bool ok =
+                 dvbridge_render_rgb(r, source, metadata, bytes, pts, el_pts, geometry) &&
+                 (!packer || dvbridge_render_pack(r, packer, framebuffer, 3840, 2160, true,
+-                                                 DVBRIDGE_COVER_MEASURE));
++                                                 DVBRIDGE_COVER_MEASURE, 0, 0.0f));
+             r->gui_level = level;
+             glFinish();
+             done.made += ok;
+@@ -4719,10 +4735,57 @@ int dvbridge_render_warm(struct dvbridge_renderer *r, const struct pl_frame *sou
+     return done.made;
+ }
+ 
++/* Hades: the picture that Kodi draws over (r->rgb) taken again in the form that serves: 16-bit
++ * codes where they are asked for and the source transport does not take the picture, the 32-bit
++ * floats otherwise. The codes are the same either way; the alpha of the picture, which the level 5
++ * measurement reads (dvbridge_source_cover()), is 1.0 for a pixel that nothing is drawn over in
++ * the 16 bits and 2.0 in the floats (dvbridge_source_picture_alpha()). */
++static void picture16_take(struct dvbridge_renderer *r)
++{
++    const bool wanted = r->picture16_wanted && !r->source_wanted;
++    if (wanted == r->picture16)
++        return;
++    pl_fmt fmt = wanted ? pl_find_fmt(r->gpu, PL_FMT_UNORM, 4, 16, 16,
++                                      PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE)
++                        : pl_find_fmt(r->gpu, PL_FMT_FLOAT, 4, 32, 32,
++                                      PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
++    pl_tex made = fmt ? pl_tex_create(r->gpu, pl_tex_params(.w = 3840, .h = 2160, .format = fmt,
++                               .sampleable = true, .renderable = true, .blit_dst = true))
++                      : NULL;
++    if (made)
++    {
++        pl_tex_destroy(r->gpu, &r->rgb);
++        r->rgb = made;
++        r->picture16 = wanted;
++        r->rgb_clean = false; /* (a new picture: what is outside the place of the next one is not
++                                  known to be black, as a new texture) */
++        dvbridge_source_picture_alpha(r->source_packer, wanted ? 1.0f : 2.0f);
++    }
++    /* (a 16-bit one that this GPU cannot make: the floats as they are, asked again at the next
++     * output) */
++}
++
+ void dvbridge_render_use_source_transport(struct dvbridge_renderer *r, bool use)
+ {
+     if (r)
++    {
+         r->source_wanted = use;
++        picture16_take(r);
++    }
++}
++
++void dvbridge_render_use_picture16(struct dvbridge_renderer *r, bool use)
++{
++    if (r)
++    {
++        r->picture16_wanted = use;
++        picture16_take(r);
++    }
++}
++
++bool dvbridge_render_picture16(const struct dvbridge_renderer *r)
++{
++    return r && r->picture16;
+ }
+ 
+ void dvbridge_render_use_ipt(struct dvbridge_renderer *r, bool use)
+@@ -5053,8 +5116,18 @@ static void subtitles_gone(struct dvbridge_renderer *r)
+     r->sub_gone = false;
+ }
+ 
++/* Hades: whether the pack of the frame that is prepared would take the GUI over its picture
++ * (dvbridge_render_pack(): the converted transport, not the source transport, Low-Latency or the
++ * tunnel), for Kodi to hand it the GUI instead of compositing the GUI into the picture itself */
++bool dvbridge_render_pack_takes_gui(const struct dvbridge_renderer *r)
++{
++    return r && r->ready && !r->packed && r->pending && !r->source && !r->low_latency &&
++           !r->tunnel_frame;
++}
++
+ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer *packer,
+-                          unsigned framebuffer, int width, int height, bool flip, int cover)
++                          unsigned framebuffer, int width, int height, bool flip, int cover,
++                          unsigned gui_texture, float gui_peak)
+ {
+     if (r)
+         r->gui_drawn = 0; /* (Hades: until a pack in the source transport says otherwise) */
+@@ -5126,7 +5199,9 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+         unsigned count = 0;
+         const uint32_t *packets = dvbridge_packets(r->pending, &count);
+         timer_begin(r, TIMER_PACK_CONVERTED);
+-        const bool packed = dvbridge_gl_pack(packer, rgb, framebuffer, width, height, packets, count, flip);
++        const bool packed = dvbridge_gl_pack(packer, rgb, framebuffer, width, height, packets,
++                                             count, flip, gui_texture, gui_peak,
++                                             r->inplace_gamma);
+         timer_end(r, TIMER_PACK_CONVERTED);
+         /* Hades: a frame sent converted at level 1 of the conversion under the GUI */
+         r->gui_drawn = packed && r->gui_converted ? 1 : 0;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 5518a54..a096f68 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -707,6 +707,10 @@ int dvbridge_render_warm(struct dvbridge_renderer *renderer, const struct pl_fra
+  * the renderer): reconstructed and converted to BT.2020 YCbCr, as before. */
+ #define DVBRIDGE_RENDER_SOURCE 1
+ void dvbridge_render_use_source_transport(struct dvbridge_renderer *renderer, bool use);
++/* Hades: the picture that Kodi draws over in 16-bit codes where it serves (the same codes at half
++ * the bytes of the 32-bit floats; not with the source transport) */
++void dvbridge_render_use_picture16(struct dvbridge_renderer *renderer, bool use);
++bool dvbridge_render_picture16(const struct dvbridge_renderer *renderer);
+ /* Hades: with the source transport, a picture (YCbCr of profiles 7 and 8, or IPT of profile 5 in the
+  * matrices of its RPU) goes out in IPT-PQ-c2 with the matrices of a licensed core, as a licensed core
+  * sends it (dvbridge_source_to_ipt(), dvbridge_ipt.h), below step-down level 3; false: as composed. Off by default. ipt: the last picture
+@@ -882,7 +886,9 @@ bool dvbridge_render_source_scales(const struct dvbridge_renderer *renderer,
+  * display is sent describes it (dvbridge_candidate_cover()): nothing was (as prepared, the film's
+  * active area); something was, and the edges of the active picture it goes beyond are measured on
+  * the GPU (the call waits for it); something was, and the area is taken out on every edge that has
+- * bars (where the caller does not wait for the GPU). */
++ * bars (where the caller does not wait for the GPU); something was, and the area is taken out on
++ * the edges the caller gives in given (1 left, 2 right, 4 top, 8 bottom), of those that have bars
++ * (a caller that does not wait for the GPU either, and knows what its GUI reaches). */
+ #define DVBRIDGE_COVER_NONE 0
+ #define DVBRIDGE_COVER_MEASURE 1
+ #define DVBRIDGE_COVER_BARS 2
+@@ -901,7 +907,13 @@ void dvbridge_render_set_cover_box(struct dvbridge_renderer *renderer, const int
+ void dvbridge_render_set_subtitles(struct dvbridge_renderer *renderer, const int box[4], unsigned stream);
+ struct dvbridge_gl_packer;
+ bool dvbridge_render_pack(struct dvbridge_renderer *renderer, struct dvbridge_gl_packer *packer,
+-                          unsigned framebuffer, int width, int height, bool flip_y, int cover);
++                          unsigned framebuffer, int width, int height, bool flip_y, int cover,
++                          unsigned gui_texture, float gui_pq_peak);
++/* Hades: whether the pack of the frame that is prepared would take the GUI over its picture (the
++ * converted transport), for the caller to hand it the GUI (dvbridge_render_pack()) instead of
++ * compositing the GUI into the picture itself: the pass of the composite is not run then */
++#define DVBRIDGE_RENDER_PACK_TAKES_GUI 1
++bool dvbridge_render_pack_takes_gui(const struct dvbridge_renderer *renderer);
+ /* Hades: a frame of graphics alone, without a picture (Kodi's menus in Dolby Vision, videoscreen.hadesdvmenus):
+  * nothing is composed. The transport picture is made black (PQ 0, and the alpha of a pixel that nothing is drawn
+  * over) for the caller to draw the GUI into (dvbridge_render_texture()), and the frame is made with metadata,
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index 312cdc0..c91d527 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -1410,6 +1410,7 @@ static const char COVER[] =
+     "precision highp int;\n"
+     "uniform highp sampler2D drawn;\n"
+     "uniform ivec4 active_rect;\n" /* x0, y0, x1, y1 */
++    "uniform float picture_alpha;\n" /* 2.0 or, in 16-bit codes, 1.0 (dvbridge_source_picture_alpha()) */
+     "uniform highp sampler2D drawn_tiles;\n"
+     "uniform int tiles_mode;\n"
+     "out vec4 color;\n"
+@@ -1425,7 +1426,7 @@ static const char COVER[] =
+     "            for (int x = b0.x; x < b0.x + 4; ++x)\n"
+     /* a pixel of the bars: beyond an edge of the active picture */
+     "                if ((x < active_rect.x || x >= active_rect.z || y < active_rect.y || y >= active_rect.w) &&\n"
+-    "                    texelFetch(drawn, ivec2(x, y), 0).a != 2.0)\n"
++    "                    texelFetch(drawn, ivec2(x, y), 0).a != picture_alpha)\n"
+     "                    edges = max(edges, vec4(x < active_rect.x, x >= active_rect.z, y < active_rect.y,\n"
+     "                                            y >= active_rect.w));\n"
+     "    color = edges;\n"
+@@ -1993,6 +1994,10 @@ struct dvbridge_source_packer {
+     GLuint pack, picture, resite, rows, cover, vao, sampler;
+     struct texture resited, chroma, edges;
+     GLint cover_drawn, cover_active;
++    /* Hades: the alpha of the picture that says a pixel nothing is drawn over (PICTURE_ALPHA as
++     * the 32-bit floats have it, 1.0 as the 16-bit codes do: dvbridge_source_picture_alpha()) */
++    float picture_alpha;
++    GLint cover_alpha;
+     /* Hades: the second draw of pass 5, and what the first leaves it */
+     GLuint cover_blocks;
+     GLint cover_quads;
+@@ -2371,6 +2376,8 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+     p->cover = link(COVER);
+     p->cover_drawn = p->cover ? glGetUniformLocation(p->cover, "drawn") : -1;
+     p->cover_active = p->cover ? glGetUniformLocation(p->cover, "active_rect") : -1;
++    p->cover_alpha = p->cover ? glGetUniformLocation(p->cover, "picture_alpha") : -1;
++    p->picture_alpha = 2.0f;
+     p->cover_blocks = link(COVER_BLOCKS);
+     p->cover_quads = p->cover_blocks ? glGetUniformLocation(p->cover_blocks, "quads") : -1;
+     /* Hades: passes 6 and 7, and how 3, 4 and 5 take their tiles */
+@@ -2397,7 +2404,8 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+     p->drawn_usable = p->gt_gui >= 0 && p->gt_size >= 0 && p->gt_alpha >= 0 && p->dr_tiles >= 0 &&
+                       p->dr_size >= 0;
+     if (!p->pack || !p->picture || !p->resite || !p->rows || !p->cover || p->cover_drawn < 0 ||
+-        p->cover_active < 0 || !p->cover_blocks || p->cover_quads < 0 || !found ||
++        p->cover_active < 0 || p->cover_alpha < 0 || !p->cover_blocks || p->cover_quads < 0 ||
++        !found ||
+         !locate(p->pack, &p->pc.luma, COMMON_NAMES, COUNT(COMMON_NAMES)) ||
+         !locate(p->picture, &p->cc.luma, COMMON_NAMES, COUNT(COMMON_NAMES)) ||
+         !locate(p->pack, &p->u.drawn, pack, COUNT(pack)) ||
+@@ -3447,6 +3455,12 @@ void dvbridge_source_gui_in_place(struct dvbridge_source_packer *p, float peak,
+     p->inplace_gamma_asked = curve ? gamma : 0.0f;
+ }
+ 
++void dvbridge_source_picture_alpha(struct dvbridge_source_packer *p, float alpha)
++{
++    if (p)
++        p->picture_alpha = alpha;
++}
++
+ bool dvbridge_source_can_gui_in_place(const struct dvbridge_source_packer *p)
+ {
+     return p && p->pack_gui && !p->inplace_failed;
+@@ -4325,6 +4339,7 @@ bool dvbridge_source_cover(struct dvbridge_source_packer *p, unsigned layer,
+     glUseProgram(p->cover);
+     bind(p, 0, layer);
+     glUniform1i(p->cover_drawn, 0);
++    glUniform1f(p->cover_alpha, p->picture_alpha);
+     glUniform4i(p->cover_active, x0, y0, x1, y1);
+     set_tiles(p, p->cv_tiles, p->cv_mode, p->tiles_mode);
+     glDrawArrays(GL_TRIANGLES, 0, 3);
+diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
+index c053314..3ecdbe8 100644
+--- a/tools/dvbridge/dvbridge_source.h
++++ b/tools/dvbridge/dvbridge_source.h
+@@ -232,6 +232,9 @@ bool dvbridge_source_complete(struct dvbridge_source_packer *packer,
+  * composite (its u_guiGamma: the exponent of a pure power from 1 to 3, or 0 for the sRGB EOTF of IEC
+  * 61966-2-1); another value is not asked (peak 0). */
+ void dvbridge_source_gui_in_place(struct dvbridge_source_packer *packer, float peak, float gamma);
++/* Hades: the alpha of the picture that says a pixel nothing is drawn over (2.0 as the 32-bit
++ * floats have it, 1.0 as its 16-bit codes do), for pass 5 (dvbridge_source_cover()) */
++void dvbridge_source_picture_alpha(struct dvbridge_source_packer *packer, float alpha);
+ bool dvbridge_source_can_gui_in_place(const struct dvbridge_source_packer *packer);
+ bool dvbridge_source_gui_in_placed(const struct dvbridge_source_packer *packer);
+ /* Hades: the tile mask of what is drawn over the picture of the last dvbridge_source_picture(), to
+diff --git a/tools/dvbridge/pack_gles300.frag b/tools/dvbridge/pack_gles300.frag
+index d54a7d9..dcd6e4c 100644
+--- a/tools/dvbridge/pack_gles300.frag
++++ b/tools/dvbridge/pack_gles300.frag
+@@ -74,6 +74,14 @@ uint parity(uint v)
+ uniform highp sampler2D gui;
+ uniform float gui_peak;
+ uniform float gui_gamma;
++// Hades: the grey of the GUI by one lookup: an entry a code of its 8 bits (read exact, a texel
++// of the index) holding the signal of the code - the tone curve, the matrix that leaves grey grey
++// (its rows add to 1), and the PQ of the white the peak names. Nearly all the pixels of the GUI
++// are grey - its text, bars and shades, the subtitles among them - and take the lookup alone; a
++// colour is converted in place, by the arithmetic below. gui_gray_on is 0 where that table was
++// not made (its texture failed).
++uniform highp sampler2D gui_lut_gray;
++uniform uint gui_gray_on;
+ 
+ const mat3 bt709_to_bt2020 = mat3(0.627403896, 0.069097289, 0.016391439,
+                                   0.329283038, 0.919540395, 0.088013308,
+@@ -98,6 +106,37 @@ vec3 gui_pq(vec3 l)
+     return pow((c1 + c2 * t) / (1.0 + c3 * t), vec3(m2));
+ }
+ 
++float gui_lut_lin(float c)
++{
++    float u = clamp(c, 0.0, 1.0) * 255.0;
++    int k = min(int(u), 254);
++    float a = texelFetch(gui_lut_gray, ivec2(k, 1), 0).r;
++    float b = texelFetch(gui_lut_gray, ivec2(k + 1, 1), 0).r;
++    return mix(a, b, u - float(k));
++}
++
++float gui_lut_pq_scaled(float x)
++{
++    float u = sqrt(sqrt(clamp(x, 0.0, 1.0))) * 1023.0;
++    int k = min(int(u), 1022);
++    float a = texelFetch(gui_lut_gray, ivec2(k, 2), 0).r;
++    float b = texelFetch(gui_lut_gray, ivec2(k + 1, 2), 0).r;
++    return mix(a, b, u - float(k));
++}
++
++vec3 gui_colour_pq(vec3 rgb)
++{
++    if (gui_gray_on != 0u) {
++        if (max(max(rgb.r, rgb.g), rgb.b) - min(min(rgb.r, rgb.g), rgb.b) < 0.75 / 255.0)
++            return vec3(texelFetch(gui_lut_gray,
++                                   ivec2(int(clamp(rgb.r, 0.0, 1.0) * 255.0 + 0.5), 0), 0).r);
++        vec3 lin = vec3(gui_lut_lin(rgb.r), gui_lut_lin(rgb.g), gui_lut_lin(rgb.b));
++        vec3 b20 = bt709_to_bt2020 * lin;
++        return vec3(gui_lut_pq_scaled(b20.r), gui_lut_pq_scaled(b20.g), gui_lut_pq_scaled(b20.b));
++    }
++    return gui_pq((bt709_to_bt2020 * gui_to_linear(clamp(rgb, 0.0, 1.0))) * gui_peak);
++}
++
+ // (level 0, without implicit derivatives: this runs in control flow that is
+ // not uniform within a quad; the GUI texture has no mipmaps, and the composite
+ // samples level 0 with the same filter)
+@@ -117,7 +156,7 @@ vec3 picture_alone(ivec2 p)
+     // white leave exactly +0: its PQ signal made once, from the texel's red)
+     vec3 colour = all(equal(g.rgb, vec3(0.0)))
+         ? vec3(gui_pq(vec3(g.r)).x)
+-        : gui_pq((bt709_to_bt2020 * gui_to_linear(clamp(g.rgb, 0.0, 1.0))) * gui_peak);
++        : gui_colour_pq(g.rgb);
+     float a = g.a * g.a;
+     // (opaque, a = 1: the picture under it times 1 - a = 0 is nothing; not read)
+     if (a == 1.0)
+@@ -165,7 +204,7 @@ vec3 picture_at(ivec2 p)
+         if (black)
+             colour = vec3(gui_pq(vec3(g.r)).x);
+         else
+-            colour = gui_pq((bt709_to_bt2020 * gui_to_linear(clamp(g.rgb, 0.0, 1.0))) * gui_peak);
++            colour = gui_colour_pq(g.rgb);
+         float a = g.a * g.a;
+         if (quad_all(a == 1.0)) {
+             r = colour;
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index 24b791f..b63b9f6 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -830,6 +830,23 @@ void CApplicationPlayer::SetSubtitleVerticalPosition(int value, bool save)
+   }
+ }
+ 
++void CApplicationPlayer::SetDynamicSubtitleOffset(float value)
++{
++  std::shared_ptr<IPlayer> player = GetInternal();
++  if (player)
++  {
++    player->SetDynamicSubtitleOffset(value);
++  }
++}
++
++float CApplicationPlayer::AdjustDynamicSubtitleOffset(float delta)
++{
++  std::shared_ptr<IPlayer> player = GetInternal();
++  if (player)
++    return player->AdjustDynamicSubtitleOffset(delta);
++  return 0.0f;
++}
++
+ void CApplicationPlayer::SetTime(int64_t time)
+ {
+   std::shared_ptr<IPlayer> player = GetInternal();
+diff --git a/xbmc/application/ApplicationPlayer.h b/xbmc/application/ApplicationPlayer.h
+index 6756516..8cd95d7 100644
+--- a/xbmc/application/ApplicationPlayer.h
++++ b/xbmc/application/ApplicationPlayer.h
+@@ -189,6 +189,19 @@ public:
+    */
+   void SetSubtitleVerticalPosition(const int value, bool save);
+ 
++  /*!
++   * \brief Set the dynamic subtitle offset,
++   * in percentage of screen height (-100 ~ 100, negative = up, positive = down)
++   * \param value The offset percentage
++   */
++  void SetDynamicSubtitleOffset(const float value);
++
++  /*!
++   * \brief Adjust the dynamic subtitle offset by \p delta, clamped to [-100, 100].
++   *        See IPlayer::AdjustDynamicSubtitleOffset.
++   */
++  float AdjustDynamicSubtitleOffset(float delta);
++
+   void SetTime(int64_t time);
+   void SetTotalTime(int64_t time);
+   void SetVideoStream(int iStream);
+diff --git a/xbmc/cores/IPlayer.h b/xbmc/cores/IPlayer.h
+index 054e1d7..417ba09 100644
+--- a/xbmc/cores/IPlayer.h
++++ b/xbmc/cores/IPlayer.h
+@@ -145,6 +145,22 @@ public:
+    */
+   virtual void SetSubtitleVerticalPosition(int value, bool save) {}
+ 
++  /*!
++   * \brief Set the dynamic subtitle offset,
++   * in percentage of screen height (-100 ~ 100, negative = up, positive = down)
++   * \param value The offset percentage
++   */
++  virtual void SetDynamicSubtitleOffset(float value) {}
++
++  /*!
++   * \brief Adjust the dynamic subtitle offset by \p delta, clamped to [-100, 100].
++   *        Reads, clamps and stores the value; callers don't need to fetch
++   *        the current value and write it back.
++   * \param delta The offset change in percentage of screen height
++   * \return The clamped offset value after adjustment
++   */
++  virtual float AdjustDynamicSubtitleOffset(float delta) { return 0.0f; }
++
+   /** \brief Adds the subtitle(s) provided by the given file to the available player streams
+   *          and actives the first of the added stream(s). E.g., vob subs can contain multiple streams.
+   *   \param[in] strSubPath The full path of the subtitle file.
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 0ec59c6..d7e293c 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -2105,6 +2105,11 @@ bool HlgAsDolbyVision();
+ void MeasurementFailed();
+ //! ... whether it could not (any thread; false until it was tried and failed)
+ bool MeasurementUnavailable();
++//! Hades: the serial of a picture that a renderer draws, one counter for the whole process (every
++//! renderer's pictures take theirs from it: CLinuxRendererGLES::AddVideoPicture(),
++//! CRendererDRMPRIMEGLES::AddVideoPicture()): the window system tells by it whether the picture
++//! that a frame draws is the one that is on the screen, which an earlier renderer may have drawn
++unsigned int NextPictureSerial();
+ //! Hades: whether a picture of HDR10+ sent as Dolby Vision that has no statistics of its own is
+ //! filled with a level 1 block measured from the picture (CDVHdr10PlusFill): the expert switch is
+ //! on (<video><dvhdr10plusfill>, m_videoDVHdr10PlusFill) and the measurement is not known to be
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 9eb4ab2..c8d7efb 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -6178,6 +6178,16 @@ void CVideoPlayer::SetSubtitleVerticalPosition(int value, bool save)
+   m_renderManager.SetSubtitleVerticalPosition(value, save);
+ }
+ 
++void CVideoPlayer::SetDynamicSubtitleOffset(float value)
++{
++  m_renderManager.SetDynamicSubtitleOffset(value);
++}
++
++float CVideoPlayer::AdjustDynamicSubtitleOffset(float delta)
++{
++  return m_renderManager.AdjustDynamicSubtitleOffset(delta);
++}
++
+ std::shared_ptr<TextCacheStruct_t> CVideoPlayer::GetTeletextCache()
+ {
+   if (m_CurrentTeletext.id < 0)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index c917410..8470e3b 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -354,6 +354,10 @@ public:
+    */
+   void SetSubtitleVerticalPosition(const int value, bool save) override;
+ 
++  void SetDynamicSubtitleOffset(const float value) override;
++
++  float AdjustDynamicSubtitleOffset(float delta) override;
++
+   void AddSubtitle(const std::string& strSubPath) override;
+ 
+   int GetAudioStreamCount() const override;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index c8e49ce..409d756 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -601,6 +601,18 @@ bool CDVBridgeGLES::Initialize(bool allowSoftware)
+     CLog::Log(LOGINFO, "DVBridge: the area outside the active picture is written after the "
+                        "reconstruction, as advancedsettings.xml asks (dvearlymask)");
+   }
++  // Hades: the picture that Kodi draws over in 16-bit codes where it serves (not with the source
++  // transport): the same codes at half the bytes of the 32-bit floats, written by the composite
++  // and read by the pack. advancedsettings.xml can turn it off, to measure what it saves:
++  // <video><dvpicture16>false</dvpicture16></video>
++  {
++    const auto settings = CServiceBroker::GetSettingsComponent();
++    dvbridge_render_use_picture16(m_renderer,
++                                  !settings || settings->GetAdvancedSettings()->m_videoDVPicture16);
++    if (Picture16())
++      CLog::Log(LOGINFO, "DVBridge: the picture that Kodi draws over is held in 16-bit codes, half "
++                         "the bytes of its 32-bit floats (advancedsettings.xml: dvpicture16)");
++  }
+   // Hades: the GUI cache of the source transport: the packed bytes of the GUI where it is opaque and
+   // did not change are copied from the frame that packed them, not converted again (the same bytes;
+   // dvbridge_source.h). advancedsettings.xml can turn it off, to measure what it saves:
+@@ -1503,6 +1515,22 @@ bool CDVBridgeGLES::GuiInPlace() const
+   return m_prepared && !m_direct && dvbridge_render_gui_in_place(m_renderer);
+ }
+ 
++bool CDVBridgeGLES::GuiPackFold() const
++{
++  return m_prepared && !m_direct && dvbridge_gl_packer_gui(m_packer) &&
++         dvbridge_render_pack_takes_gui(m_renderer);
++}
++
++void CDVBridgeGLES::SetPicture16(bool use)
++{
++  dvbridge_render_use_picture16(m_renderer, use);
++}
++
++bool CDVBridgeGLES::Picture16() const
++{
++  return m_renderer && dvbridge_render_picture16(m_renderer);
++}
++
+ bool CDVBridgeGLES::RequestDrawnTiles(unsigned int serial)
+ {
+   return m_prepared && !m_direct && m_renderer && dvbridge_render_tiles_request(m_renderer, serial);
+@@ -1944,7 +1972,8 @@ bool CDVBridgeGLES::GraphicsRange(int whitePercent, dvbridge_graphics_range& ran
+   return dvbridge_graphics_range_of(203.0 * whitePercent / 100.0, &range);
+ }
+ 
+-bool CDVBridgeGLES::Pack(unsigned int framebuffer, int width, int height, bool flipY, Cover cover)
++bool CDVBridgeGLES::Pack(unsigned int framebuffer, int width, int height, bool flipY, Cover cover,
++                         unsigned guiTexture, float guiPeak)
+ {
+   m_packed = false;
+   if (!m_prepared)
+@@ -1957,14 +1986,15 @@ bool CDVBridgeGLES::Pack(unsigned int framebuffer, int width, int height, bool f
+                                   cover == Cover::MEASURE ? DVBRIDGE_COVER_MEASURE
+                                   : cover == Cover::BARS  ? DVBRIDGE_COVER_BARS
+                                   : cover == Cover::BOX   ? DVBRIDGE_COVER_BOX
+-                                                          : DVBRIDGE_COVER_NONE);
+-  // Hades: a pack that composites the GUI that failed (Low-Latency): this frame is not shown, and
+-  // the packer never packs so again (SetDrawnOver())
+-  if (!m_packed && lowLatencyGui && !dvbridge_gl_packer_gui(m_packer) &&
++                                                          : DVBRIDGE_COVER_NONE,
++                                  guiTexture, guiPeak);
++  // Hades: a pack that composites the GUI that failed (Low-Latency or the fold): this frame is
++  // not shown, and the packer never packs so again
++  if (!m_packed && (lowLatencyGui || guiTexture) && !dvbridge_gl_packer_gui(m_packer) &&
+       !std::exchange(m_lowLatencyGuiFailedSaid, true))
+-    CLog::Log(LOGWARNING, "DVBridge: the packing that composites the GUI as it packs (Low-Latency) "
+-                          "failed on this GPU: that frame was not shown, and the GUI is composited "
+-                          "over the picture first from the next frame on");
++    CLog::Log(LOGWARNING, "DVBridge: the packing that composites the GUI as it packs failed on "
++                          "this GPU: that frame was not shown, and the GUI is composited over "
++                          "the picture first from the next frame on");
+   if (!m_packed)
+     return Fail("transport-packing");
+   // Hades: a bar held in the level 5 area for subtitles that keep coming over it (issue #40): a line
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index d093756..1da453c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -359,7 +359,10 @@ public:
+   //! (nullptr: none), and which subtitles are on (0: none), so that a bar that they keep coming over
+   //! stays in the level 5 area sent (issue #40, dvbridge_render_set_subtitles())
+   void SetSubtitles(const int box[4], unsigned int stream);
+-  bool Pack(unsigned int framebuffer, int width, int height, bool flipY, Cover cover = Cover::NONE);
++  //! Hades: guiTexture/guiPeak - the GUI over the picture, blended by the pack itself (the fold,
++  //! GuiPackFold(); 0: none)
++  bool Pack(unsigned int framebuffer, int width, int height, bool flipY, Cover cover = Cover::NONE,
++            unsigned guiTexture = 0, float guiPeak = 0.0f);
+   //! Hades: a transport frame that marks the end of the signal (video/dveos): black, with the
+   //! packets of the last frame with EOS set (dvbridge_eos.h), into framebuffer as Pack() packs.
+   //! packets: how many; false, with why, where there is no frame whose packets it can take.
+@@ -414,6 +417,15 @@ public:
+   //! Hades: the packer composites the GUI over the prepared frame itself (SetDrawnOver()): nothing is
+   //! to be drawn into the PQ picture for it. False once the picture is made whole (CompletePicture()).
+   bool GuiInPlace() const;
++  //! Hades: the picture that Kodi draws over in 16-bit codes where it serves (SetPicture16(),
++  //! advancedsettings.xml: dvpicture16): the alpha of it tells 1.0 - a, not 2 - a
++  void SetPicture16(bool use);
++  bool Picture16() const;
++  //! Hades: the pack of the converted transport takes the GUI over the picture of the frame that
++  //! is prepared (dvbridge_render_pack_takes_gui()): the GUI is handed to Pack() and nothing is
++  //! composited into the picture - the pass of the composite, whose every byte was bandwidth on
++  //! this GPU, is not run (the fold; advancedsettings.xml: dvguipackfold)
++  bool GuiPackFold() const;
+   //! Hades: the tile mask of what is drawn over the prepared frame, to the CPU without waiting
+   //! (dvbridge_render_tiles_request(), _poll()): one byte a tile of 16 x 16 pixels, 240 x 135, row
+   //! 0 the top of the raster. Request only after PrepareHardware() of a frame composed in the
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+index dea2c22..1e533c9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
+@@ -31,6 +31,13 @@
+ 
+ #include <memory>
+ 
++#ifdef HAVE_DVBRIDGE
++#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
++#include "cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h"
++#include "dvbridge_hdr10plus.h"
++#include "windowing/gbm/WinSystemGbmGLESContext.h"
++#endif
++
+ using namespace KODI::UTILS::EGL;
+ 
+ CRendererDRMPRIMEGLES::~CRendererDRMPRIMEGLES()
+@@ -93,6 +100,9 @@ bool CRendererDRMPRIMEGLES::Configure(const VideoPicture& picture,
+                                       unsigned int orientation)
+ {
+   m_format = picture.videoBuffer->GetFormat();
++  // Hades: the copy that ConfigChanged() reads from the player thread (m_format of the base class
++  // is that value as well)
++  m_configuredFormat = m_format;
+   m_sourceWidth = picture.iWidth;
+   m_sourceHeight = picture.iHeight;
+   m_renderOrientation = orientation;
+@@ -114,9 +124,54 @@ bool CRendererDRMPRIMEGLES::Configure(const VideoPicture& picture,
+   if (!winSystem)
+     return false;
+ 
++  uint32_t sourceFourcc = 0;
++  auto* drmBuf = dynamic_cast<CVideoBufferDRMPRIME*>(picture.videoBuffer);
++  if (drmBuf && drmBuf->AcquireDescriptor())
++  {
++    auto* desc = drmBuf->GetDescriptor();
++    if (desc && desc->nb_layers == 1)
++      sourceFourcc = desc->layers[0].format;
++    drmBuf->ReleaseDescriptor();
++  }
++
++#ifdef HAVE_DVBRIDGE
++  m_sourceFourcc = sourceFourcc;
++  // Hades: an HDR10 or HLG picture that the bridge maps to SDR, or to the peak of the display
++  // where it is adapted to it (m_plainMap), as CLinuxRendererGLES::Configure() decides it: the
++  // output is set up for the picture that is sent (an SDR picture of BT.709, or HDR10 told the
++  // peak of the display), and the pictures are drawn by the bridge (RenderPlainMapping()); Kodi's
++  // own way where it is off or a picture could not be mapped
++  auto* dvWindow =
++      dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  bool plain = dvWindow && WantsPlainMapping(picture);
++  VideoPicture told;
++  if (plain)
++  {
++    const dvbridge_hdr10_mapping mapping =
++        dvWindow->TakeDVConversionMapping(picture, true, true, LibplaceboKneeWanted());
++    CDVBridgeGLES::ConversionOutputSdr(picture, told, &mapping);
++    dvWindow->DVConversionAhead(false);
++  }
++  // Hades: ... or an HDR10 or HDR10+ picture adapted to the display (videoscreen.hadeshdr10adapt)
++  bool adapt = dvWindow && !plain && WantsHdr10Adapt(picture);
++  if (adapt)
++  {
++    const dvbridge_hdr10_mapping mapping = dvWindow->TakeHdr10AdaptMapping(picture);
++    adapt = CDVBridgeGLES::ConversionOutputAdapted(picture, told, mapping);
++    if (adapt)
++      dvWindow->DVConversionAhead(false);
++    if (!adapt)
++      DVBRIDGE::PlainMappingFailed("no mapping to the display could be made of it");
++  }
++  plain = plain || adapt;
++  const VideoPicture& output = plain ? told : picture;
++#else
++  const VideoPicture& output = picture;
++#endif
++
+   m_configured = true;
+ 
+-  if (!winSystem->SetVideoOutput(&picture))
++  if (!winSystem->SetVideoOutput(&output))
+     CLog::Log(LOGWARNING, "RendererDRMPRIMEGLES::Configure: SetVideoOutput failed");
+ 
+   auto winSystemEGL = dynamic_cast<KODI::WINDOWING::LINUX::CWinSystemEGL*>(winSystem);
+@@ -143,16 +198,6 @@ bool CRendererDRMPRIMEGLES::Configure(const VideoPicture& picture,
+   //    here when the source fourcc is one we can per-plane import.
+   m_yuvShader.reset();
+ 
+-  uint32_t sourceFourcc = 0;
+-  auto* drmBuf = dynamic_cast<CVideoBufferDRMPRIME*>(picture.videoBuffer);
+-  if (drmBuf && drmBuf->AcquireDescriptor())
+-  {
+-    auto* desc = drmBuf->GetDescriptor();
+-    if (desc && desc->nb_layers == 1)
+-      sourceFourcc = desc->layers[0].format;
+-    drmBuf->ReleaseDescriptor();
+-  }
+-
+   if (CDRMPRIMETextureYUV::SupportsFormat(sourceFourcc))
+   {
+     using namespace Shaders::GLES;
+@@ -243,12 +288,43 @@ bool CRendererDRMPRIMEGLES::Configure(const VideoPicture& picture,
+       rangeSettings->SetInt("videoscreen.colorrange", 0);
+   }
+ 
+-  winSystem->SetColorimetry(&picture);
+-  m_passthroughHDR = winSystem->SetHDR(&picture);
++  winSystem->SetColorimetry(&output);
++  m_passthroughHDR = winSystem->SetHDR(&output);
++#ifdef HAVE_DVBRIDGE
++  // Hades: fail closed, as CLinuxRendererGLES::Configure(): a picture mapped to SDR does not go
++  // out with HDR signalling, nor one adapted to the display without it. The video plays as Kodi
++  // plays it, through the output of its own picture.
++  if (plain && m_passthroughHDR != adapt)
++  {
++    DVBRIDGE::PlainMappingFailed(adapt ? "the output did not take HDR10 for a picture adapted to "
++                                        "the display"
++                                       : "the output took HDR signalling for a picture mapped to SDR");
++    adapt = false;
++    plain = false;
++    if (!winSystem->SetVideoOutput(&picture))
++      CLog::Log(LOGWARNING, "RendererDRMPRIMEGLES::Configure: SetVideoOutput failed");
++    winSystem->SetColorimetry(&picture);
++    m_passthroughHDR = winSystem->SetHDR(&picture);
++  }
++  // Hades: the player information tells what the video says of itself, which SetHDR() took from
++  // the picture made for the output
++  if (plain)
++    dvWindow->NoteSourceColour(&picture);
++  m_plainMap = plain;
++  m_plainAdapt = plain && adapt;
++  m_plainFailures = 0;
++  m_plainFailedSerial = 0;
++  m_dvLibplaceboKnee = LibplaceboKneeWanted();
++  // (the transfer of what is sent: that of the told picture, or of the video's own picture where
++  // the fail-closed above set the output up for it again)
++  const int transfer = (plain ? output : picture).color_transfer;
++#else
++  const int transfer = picture.color_transfer;
++#endif
+   CLog::Log(LOGDEBUG, "RendererDRMPRIMEGLES::Configure: HDR passthrough: {}",
+             m_passthroughHDR ? "on" : "off");
+ 
+-  m_hdrFboActive = m_passthroughHDR && winSystem->SetGuiCompositing(picture.color_transfer);
++  m_hdrFboActive = m_passthroughHDR && winSystem->SetGuiCompositing(transfer);
+   if (m_passthroughHDR && !m_hdrFboActive)
+     CLog::Log(LOGWARNING, "RendererDRMPRIMEGLES::Configure: HDR passthrough active but GUI "
+                           "compositing not supported by windowing system");
+@@ -293,6 +369,26 @@ void CRendererDRMPRIMEGLES::AddVideoPicture(const VideoPicture& picture, int ind
+   buf.videoBuffer = picture.videoBuffer;
+   buf.videoBuffer->Acquire();
+   buf.hdr10PlusVsif = picture.hdr10PlusVsif;
++#ifdef HAVE_DVBRIDGE
++  // Hades: what the bridge takes of the picture, as CLinuxRendererGLES::AddVideoPicture() keeps
++  // it of its pictures: its time, the video it is of, its metadata and its colour
++  buf.doviPts = picture.doviSourcePts == AV_NOPTS_VALUE ? DVD_NOPTS_VALUE
++                                                        : static_cast<double>(picture.doviSourcePts);
++  // (DVD_TIME_BASE units, which are those of doviSourcePts: microseconds)
++  buf.doviDuration = picture.iDuration > 0 ? picture.iDuration : 0.0;
++  buf.doviVideo = picture.doviVideo;
++  buf.doviSerial = DVBRIDGE::NextPictureSerial();
++  buf.doviChroma = picture.chroma_position;
++  buf.srcColTransfer = picture.color_transfer;
++  buf.srcFullRange = picture.color_range == 1;
++  buf.hasDisplayMetadata = picture.hasDisplayMetadata;
++  buf.displayMetadata = picture.displayMetadata;
++  buf.hasLightMetadata = picture.hasLightMetadata;
++  buf.lightMetadata = picture.lightMetadata;
++  buf.hdr10PlusDynamic = picture.hdr10PlusDynamic;
++  buf.hdrVividDynamic = picture.hdrVividDynamic;
++  buf.doviMetadata = picture.doviMetadata;
++#endif
+ 
+   // CDVDVideoCodecDRMPRIME fills its buffers at decode; CVideoBufferDMA arrives unfilled
+   auto* drmBuffer = dynamic_cast<CVideoBufferDRMPRIME*>(picture.videoBuffer);
+@@ -321,6 +417,17 @@ void CRendererDRMPRIMEGLES::ReleaseBuffer(int index)
+     buf.videoBuffer->Release();
+     buf.videoBuffer = nullptr;
+   }
++
++#ifdef HAVE_DVBRIDGE
++  // Hades: the metadata of the picture goes with it: a released buffer is drawn again only after
++  // AddVideoPicture() stores the metadata of the picture it is handed, and until then it must not
++  // hold what the stream no longer refers to (the HDR10+ InfoFrame, its dynamic metadata of up to
++  // 1 MiB, and the Dolby Vision RPU)
++  buf.hdr10PlusVsif.reset();
++  buf.hdr10PlusDynamic.reset();
++  buf.hdrVividDynamic.reset();
++  buf.doviMetadata.Reset();
++#endif
+ }
+ 
+ bool CRendererDRMPRIMEGLES::NeedBuffer(int index)
+@@ -462,9 +569,23 @@ void CRendererDRMPRIMEGLES::RenderUpdate(
+ 
+ bool CRendererDRMPRIMEGLES::ConfigChanged(const VideoPicture& picture)
+ {
+-  if (picture.videoBuffer->GetFormat() != m_format)
++  if (picture.videoBuffer->GetFormat() != m_configuredFormat)
+     return true;
+ 
++#ifdef HAVE_DVBRIDGE
++  // Hades: when an HDR picture that is not Dolby Vision starts or stops being mapped by the
++  // bridge: the method of the video, the output, or a failure (as
++  // CLinuxRendererGLES::ConfigChanged()); ... and when the knee of the BT.2390 curve of a mapping
++  // to SDR is no longer the one the method of the video asks for
++  if (m_configured)
++  {
++    const bool wanted = WantsPlainMapping(picture) || WantsHdr10Adapt(picture);
++    if (wanted != m_plainMap.load() ||
++        (m_plainMap && !m_plainAdapt && LibplaceboKneeWanted() != m_dvLibplaceboKnee))
++      return true;
++  }
++#endif
++
+   return false;
+ }
+ 
+@@ -476,6 +597,37 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
+   if (!buffer || !buffer->IsValid())
+     return;
+ 
++#ifdef HAVE_DVBRIDGE
++  // Hades: mapped to SDR (or to the peak of the display) by the bridge. A picture that could not
++  // be mapped falls through to Kodi's own way below (m_plainMap stays for the next picture: after
++  // two seconds of film of those, this video plays as Kodi plays it, ConfigChanged() then has the
++  // renderer configured for that)
++  if (m_plainMap)
++  {
++    constexpr unsigned int FAILURES = 48;
++    const int drawn = RenderPlainMapping(index);
++    const unsigned int serial = buf.doviSerial;
++    if (drawn == 1)
++    {
++      m_plainFailures = 0;
++      m_plainFailedSerial = 0;
++    }
++    else if (serial != m_plainFailedSerial)
++    {
++      m_plainFailedSerial = serial;
++      if (++m_plainFailures == FAILURES)
++        DVBRIDGE::PlainMappingFailed(DVBRIDGE::RendererFailureReason(
++            false, "its pictures could not be mapped"));
++    }
++    if (drawn >= 0)
++    {
++      buf.fence->DestroyFence();
++      buf.fence->CreateFence();
++      return;
++    }
++  }
++#endif
++
+   CRenderSystemGLES* renderSystem =
+       dynamic_cast<CRenderSystemGLES*>(CServiceBroker::GetRenderSystem());
+   if (!renderSystem)
+@@ -676,6 +828,124 @@ void CRendererDRMPRIMEGLES::DrawTexture(CRenderSystemGLES& renderSystem,
+   glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+ }
+ 
++#ifdef HAVE_DVBRIDGE
++bool CRendererDRMPRIMEGLES::LibplaceboKneeWanted() const
++{
++  // Hades: while frame-by-frame dynamic tone mapping is on, its curve decides the knee question,
++  // not the method of the video (DVBRIDGE::ToneMapMethodOf()); with it off, the video's own method
++  // is the authority again
++  return static_cast<ETONEMAPMETHOD>(DVBRIDGE::ToneMapMethodOf(m_videoSettings.m_ToneMapMethod)) ==
++         VS_TONEMAPMETHOD_BT2390_LIBPLACEBO;
++}
++
++bool CRendererDRMPRIMEGLES::CanPlainMap(const VideoPicture& picture) const
++{
++  // The two planes of the dma-buf imported per plane, as the limited-range path takes them: the
++  // layout the bridge imports (dvbridge_gl_frame_import()) and a size it takes; the place and the
++  // size on the screen are free (the bridge scales to where Kodi puts the picture)
++  if (m_renderOrientation != 0 || picture.iWidth < 1 || picture.iHeight < 1)
++    return false;
++  switch (m_sourceFourcc)
++  {
++    case DRM_FORMAT_NV12:
++    case DRM_FORMAT_P010:
++    case DRM_FORMAT_P012:
++    case DRM_FORMAT_P016:
++      break;
++    default:
++      return false;
++  }
++  return DVBRIDGE::SourceFitsRaster(static_cast<int>(picture.iWidth),
++                                    static_cast<int>(picture.iHeight));
++}
++
++bool CRendererDRMPRIMEGLES::WantsPlainMapping(const VideoPicture& picture) const
++{
++  // (not a picture that another renderer reconstructs: the DRM PRIME renderer has no
++  // reconstruction; such a video plays as Kodi plays it, as before)
++  return DVBRIDGE::WantsPlainMapping(&picture, m_videoSettings.m_ToneMapMethod) &&
++         !DVBRIDGE::WantsConversion(&picture, m_videoSettings.m_ToneMapMethod) &&
++         CanPlainMap(picture);
++}
++
++bool CRendererDRMPRIMEGLES::WantsHdr10Adapt(const VideoPicture& picture) const
++{
++  return DVBRIDGE::WantsHdr10Adapt(&picture) &&
++         !DVBRIDGE::WantsConversion(&picture, m_videoSettings.m_ToneMapMethod) &&
++         !WantsPlainMapping(picture) && CanPlainMap(picture);
++}
++
++int CRendererDRMPRIMEGLES::RenderPlainMapping(int index)
++{
++  // Hades: its two planes imported per plane (the limited-range way), its colour (transfer, range
++  // and the HDR10 and HDR10+ metadata of the picture) and the metadata of the stream where it has
++  // them: what CRendererVAAPIGLES::RenderPlainMapping() gives the window of a VAAPI surface
++  if (index < 0 || index >= NUM_BUFFERS || m_renderOrientation != 0)
++    return -1;
++  auto* window =
++      dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  if (!window)
++    return -1;
++  BUFFER& buf = m_buffers[index];
++  auto* buffer = dynamic_cast<CVideoBufferDRMPRIME*>(buf.videoBuffer);
++  if (!buffer || !buffer->IsValid())
++    return -1;
++  CDRMPRIMETextureYUV* yuv = m_texturePool.GetYUV(buffer);
++  if (!yuv)
++    return -1;
++  CDVBridgeGLES::Layer layer{};
++  switch (yuv->GetSourceFormat())
++  {
++    case DRM_FORMAT_NV12:
++      layer.layout = DVBRIDGE_NV12;
++      break;
++    case DRM_FORMAT_P010:
++      layer.layout = DVBRIDGE_P010;
++      break;
++    case DRM_FORMAT_P012:
++      layer.layout = DVBRIDGE_P012;
++      break;
++    case DRM_FORMAT_P016:
++      layer.layout = DVBRIDGE_P016;
++      break;
++    default:
++      return -1;
++  }
++  const CSizeInt texSize = yuv->GetTextureSize();
++  layer.width = m_sourceWidth;
++  layer.height = m_sourceHeight;
++  layer.chroma = buf.doviChroma;
++  layer.pts = (buf.doviPts != DVD_NOPTS_VALUE) ? buf.doviPts : 0.0;
++  layer.duration = buf.doviDuration;
++  layer.video = buf.doviVideo;
++  layer.planes[0] = {yuv->GetTexture(0), texSize.Width(), texSize.Height()};
++  layer.planes[1] = {yuv->GetTexture(1), (texSize.Width() + 1) / 2, (texSize.Height() + 1) / 2};
++  // (the colour of the picture: its transfer, its range and its HDR10 metadata, 0 where not known)
++  dvbridge_plain plain{};
++  plain.hlg = buf.srcColTransfer == AVCOL_TRC_ARIB_STD_B67;
++  plain.full_range = buf.srcFullRange;
++  if (buf.hasDisplayMetadata && buf.displayMetadata.has_luminance &&
++      buf.displayMetadata.max_luminance.den && buf.displayMetadata.min_luminance.den)
++  {
++    plain.max_luma = static_cast<float>(av_q2d(buf.displayMetadata.max_luminance));
++    plain.min_luma = static_cast<float>(av_q2d(buf.displayMetadata.min_luminance));
++  }
++  if (buf.hasLightMetadata)
++  {
++    plain.max_cll = static_cast<float>(buf.lightMetadata.MaxCLL);
++    plain.max_fall = static_cast<float>(buf.lightMetadata.MaxFALL);
++  }
++  // ... and its HDR10+ / HDR Vivid metadata, which guide the mapping where it has them (a PQ picture only)
++  if (buf.hdr10PlusDynamic && buf.srcColTransfer == AVCOL_TRC_SMPTE2084)
++    dvbridge_hdr10plus_plain(buf.hdr10PlusDynamic.get(), &plain.hdr10plus, nullptr, nullptr);
++  else if (buf.hdrVividDynamic && buf.hdrVividDynamic->present &&
++           buf.srcColTransfer == AVCOL_TRC_SMPTE2084)
++    plain.hdrvivid = *buf.hdrVividDynamic;
++  return window->RenderPlainMapping(layer, plain, m_sourceRect, m_destRect, buf.doviSerial,
++                                    buf.doviMetadata);
++}
++#endif
++
+ bool CRendererDRMPRIMEGLES::Supports(ERENDERFEATURE feature) const
+ {
+   switch (feature)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+index 78ad147..7802df9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+@@ -12,9 +12,19 @@
+ #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
+ 
+ #include <array>
++#include <atomic>
+ #include <memory>
+ #include <optional>
+ 
++#ifdef HAVE_DVBRIDGE
++#include "cores/VideoPlayer/DVDCodecs/Video/DVMetadataBuffer.h"
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++
++#include <libavutil/hdr_dynamic_metadata.h>
++#include <libavutil/mastering_display_metadata.h>
++#include <libavutil/pixfmt.h>
++#endif
++
+ namespace KODI
+ {
+ namespace UTILS
+@@ -76,10 +86,47 @@ private:
+   void DrawBlackBars();
+   void Render(unsigned int flags, int index);
+ 
+-  bool m_configured = false;
++#ifdef HAVE_DVBRIDGE
++  //! Hades: an HDR10 or HLG picture mapped to SDR (or to the peak of the display, where it is
++  //! adapted to it) by the bridge, as CRendererVAAPIGLES::RenderPlainMapping() maps a VAAPI
++  //! surface: its two planes imported per plane, its colour and its metadata. -1 where it could
++  //! not be drawn (Kodi's own way then).
++  int RenderPlainMapping(int index);
++  //! Hades: whether the bridge maps the pictures of this video (DVBRIDGE::WantsPlainMapping())
++  //! and this renderer can give it their planes (CanPlainMap())
++  bool WantsPlainMapping(const VideoPicture& picture) const;
++  //! Hades: ... or adapts them to the display (DVBRIDGE::WantsHdr10Adapt())
++  bool WantsHdr10Adapt(const VideoPicture& picture) const;
++  bool CanPlainMap(const VideoPicture& picture) const;
++  bool LibplaceboKneeWanted() const;
++#endif
++
++  //! Hades: the fields that Configure() sets up on the render thread and ConfigChanged() asks
++  //! from the player thread (CBaseRenderer::ConfigChanged()), an atomic each, so that a read never
++  //! sees a torn or undefined value. CRenderManager serialises the two as well (m_statelock, and
++  //! the state event that Configure() waits for).
++  std::atomic<bool> m_configured{false};
++  //! Hades: the format this renderer was configured for (m_format of the base class, which
++  //! ConfigChanged() compares against from the player thread)
++  std::atomic<AVPixelFormat> m_configuredFormat{AV_PIX_FMT_NONE};
+   bool m_passthroughHDR{false};
+   bool m_hdrFboActive{false};
+ 
++#ifdef HAVE_DVBRIDGE
++  //! Hades: the pictures are mapped by the bridge (RenderPlainMapping()); Kodi's own way where it
++  //! is off or a picture could not be mapped. An atomic: ConfigChanged() asks from the player
++  //! thread.
++  std::atomic<bool> m_plainMap{false};
++  //! Hades: m_plainMap is that (an HDR10 picture adapted to the display); read with it by
++  //! ConfigChanged() from the player thread
++  std::atomic<bool> m_plainAdapt{false};
++  unsigned int m_plainFailures = 0; //!< pictures in a row that the bridge could not map
++  unsigned int m_plainFailedSerial = 0; //!< the last one counted (one drawn again counts once)
++  //! Hades: the knee of the curve when the renderer was configured (read by ConfigChanged())
++  std::atomic<bool> m_dvLibplaceboKnee{false};
++  uint32_t m_sourceFourcc = 0; //!< the DRM fourcc of the pictures (the layout the bridge imports)
++#endif
++
+   // Limited-range path: per-plane EGL import + standard YUV2RGB shader.
+   // Set at Configure time when the user has limited-range output enabled
+   // AND the buffer's source fourcc can be imported by CDRMPRIMETextureYUV
+@@ -92,6 +139,23 @@ private:
+     CVideoBuffer* videoBuffer = nullptr;
+     //! Hades: the HDR10+ InfoFrame of the picture (VideoPicture::hdr10PlusVsif)
+     std::optional<std::array<uint8_t, 27>> hdr10PlusVsif;
++#ifdef HAVE_DVBRIDGE
++    //! Hades: what the bridge takes of the picture, as the buffer of CLinuxRendererGLES keeps it
++    double doviPts = DVD_NOPTS_VALUE;
++    double doviDuration = 0.0; //!< of a frame of the stream, in the units of doviPts
++    unsigned int doviVideo = 0;
++    unsigned int doviSerial = 0; //!< one counter for every renderer (DVBRIDGE::NextPictureSerial())
++    AVChromaLocation doviChroma = AVCHROMA_LOC_UNSPECIFIED;
++    int srcColTransfer = AVCOL_TRC_UNSPECIFIED;
++    bool srcFullRange = false;
++    bool hasDisplayMetadata = false;
++    AVMasteringDisplayMetadata displayMetadata{};
++    bool hasLightMetadata = false;
++    AVContentLightMetadata lightMetadata{};
++    std::shared_ptr<const AVDynamicHDRPlus> hdr10PlusDynamic;
++    std::shared_ptr<const dvbridge_plain_hdrvivid> hdrVividDynamic;
++    CDVMetadataBuffer doviMetadata;
++#endif
+     std::unique_ptr<KODI::UTILS::EGL::CEGLFence> fence;
+   } m_buffers[NUM_BUFFERS];
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 08fdb3b..8313882 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1002,7 +1002,11 @@ bool CLinuxRendererGLES::WantsDVConversion(const VideoPicture& picture) const
+ 
+ bool CLinuxRendererGLES::LibplaceboKneeWanted() const
+ {
+-  return m_videoSettings.m_ToneMapMethod == VS_TONEMAPMETHOD_BT2390_LIBPLACEBO;
++  // Hades: while frame-by-frame dynamic tone mapping is on, its curve decides the knee question,
++  // not the method of the video (DVBRIDGE::ToneMapMethodOf()); with it off, the video's own method
++  // is the authority again
++  return static_cast<ETONEMAPMETHOD>(DVBRIDGE::ToneMapMethodOf(m_videoSettings.m_ToneMapMethod)) ==
++         VS_TONEMAPMETHOD_BT2390_LIBPLACEBO;
+ }
+ 
+ bool CLinuxRendererGLES::WantsPlainMapping(const VideoPicture& picture) const
+@@ -1891,11 +1895,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+   // Hades: counted for the whole process, not for this renderer: the window system tells by it
+   // whether the picture that a frame draws is the one that is on the screen, which an earlier
+   // renderer may have drawn (CWinSystemGbmGLESContext::RenderDVBridge())
+-  static std::atomic<unsigned int> serials{0};
+-  unsigned int serial = ++serials;
+-  if (serial == 0)
+-    serial = ++serials;
+-  buf.doviSerial = serial;
++  buf.doviSerial = DVBRIDGE::NextPictureSerial();
+   // (DVD_TIME_BASE units, which are those of doviSourcePts: microseconds)
+   buf.doviDuration = picture.iDuration > 0 ? picture.iDuration : 0.0;
+   buf.doviMeasured = picture.doviMeasured;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 629b0ea..f0146fb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -28,6 +28,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
++#include "settings/SubtitlesSettings.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
+@@ -209,6 +210,13 @@ void CRenderer::Reset()
+   m_bitmapSubtitleStream = 0;
+   m_subtitlePosition = 0;
+   m_subtitlePosResInfo = -1;
++  // Inject the remembered offset at playback (re)start: Reset() runs after
++  // Configure() and is the last write before the next render.
++  const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++  const bool rememberEnabled = subSettings->IsRememberOffsetEnabled();
++  m_subtitleDynamicOffset.store(rememberEnabled ? subSettings->GetRememberedOffset() : 0.0f,
++                                std::memory_order_relaxed);
++  m_wasRememberOffsetEnabled = rememberEnabled;
+ }
+ 
+ void CRenderer::Release(int idx)
+@@ -455,6 +463,27 @@ void CRenderer::GetRenderState(COverlay* o, SRenderState& state) const
+   }
+ 
+   state.x += SubtitleDepth(*o);
++
++  // Classify non-ASS subtitles (image/SPU) by final screen y position.
++  // ASS subtitles are classified in ConvertLibass from rOpts.position.
++  const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++  const bool localMovement = subSettings->IsLocalMovementEnabled();
++  const float posPct = subSettings->GetPositionPercentage();
++
++  if (o->m_align != COverlay::ALIGN_SCREEN)
++  {
++    const float dynamicThreshold = m_rv.y1 + m_rv.Height() * (posPct / 100.0f);
++    o->m_isDynamic = (state.y >= dynamicThreshold);
++  }
++
++  // Apply the dynamic offset (% of view height). With local movement only
++  // subtitles classified as dynamic are moved, otherwise all move together.
++  //
++  // Hades: not to the interactive graphics of a disc menu (nor to what BD-J draws): those are
++  // drawn where the disc puts them, over the buttons they belong to, and the offset of the
++  // subtitles is no offset of theirs (SubtitleDepth() tells them apart the same way)
++  if (!o->m_isDiscMenu && (!localMovement || o->m_isDynamic))
++    state.y += m_rv.Height() * m_subtitleDynamicOffset.load(std::memory_order_relaxed) / 100.0f;
+ }
+ 
+ float CRenderer::SubtitleDepth(const COverlay& o) const
+@@ -785,6 +814,7 @@ bool CRenderer::BarsApply() const
+   // screen: not the user's own Manual place, nor the top), not for 3D (each eye has its place and
+   // depth), not while a menu of a disc is shown
+   return m_barsOn && !m_barsMenu &&
++         m_subtitleDynamicOffset.load(std::memory_order_relaxed) == 0.0f &&
+          (m_subtitleAlign == SUBTITLES::Align::BOTTOM_INSIDE ||
+           m_subtitleAlign == SUBTITLES::Align::BOTTOM_OUTSIDE) &&
+          (m_stereomode.empty() || m_stereomode == "mono") && m_rv.Height() > 0.0f;
+@@ -931,6 +961,52 @@ void CRenderer::SetStereoMode(const std::string &stereomode)
+   m_stereomode = stereomode;
+ }
+ 
++void CRenderer::SetDynamicSubtitleOffset(const float value)
++{
++  // Hades: an offset that is no number (a setting that was never made one) is no offset, not a
++  // picture drawn where no subtitle is read; one outside the range is taken to its end, as
++  // AdjustDynamicSubtitleOffset() takes it
++  if (!std::isfinite(value))
++    return;
++
++  const float next = std::clamp(value, -100.0f, 100.0f);
++  float held = m_subtitleDynamicOffset.load(std::memory_order_relaxed);
++  while (held != next)
++  {
++    // Hades: a picture is drawn again where the offset changed, also where the video is paused
++    // (the offset of a paused picture is set from the OSD)
++    if (m_subtitleDynamicOffset.compare_exchange_weak(held, next, std::memory_order_relaxed))
++    {
++      m_forceMarkDirty.store(true, std::memory_order_release);
++      return;
++    }
++  }
++}
++
++float CRenderer::AdjustDynamicSubtitleOffset(float delta)
++{
++  if (!std::isfinite(delta))
++    return m_subtitleDynamicOffset.load(std::memory_order_relaxed);
++
++  float held = m_subtitleDynamicOffset.load(std::memory_order_relaxed);
++  for (;;)
++  {
++    // Hades: the sum is taken to the ends of the range, and one that is no number (the offset of
++    // the end added to one) leaves the offset as it stands
++    const float wanted = held + delta;
++    const float next = std::isfinite(wanted) ? std::clamp(wanted, -100.0f, 100.0f) : held;
++    if (next == held)
++      return next;
++
++    // Hades: two keys pressed together (the OSD, a remote) each add their step to one value
++    if (m_subtitleDynamicOffset.compare_exchange_weak(held, next, std::memory_order_relaxed))
++    {
++      m_forceMarkDirty.store(true, std::memory_order_release);
++      return next;
++    }
++  }
++}
++
+ void CRenderer::SetSubtitleVerticalPosition(const int value, bool save)
+ {
+   std::unique_lock lock(m_section);
+@@ -1063,7 +1139,7 @@ void CRenderer::PrepareOverlays(int idx)
+   SubtitleResolution resolution;
+   UpdateSubtitlePosition(resolution);
+ 
+-  bool doMarkDirty = false;
++  bool doMarkDirty = m_forceMarkDirty.exchange(false, std::memory_order_acq_rel);
+   bool newSubtitle = false;
+   m_visible.Begin();
+   m_textDrawn.reset();
+@@ -1102,6 +1178,9 @@ void CRenderer::PrepareOverlays(int idx)
+     const SUBTITLES::STYLE::renderOpts rOpts{GetRenderOptions(ovAss, *m_overlayStyle, resolution)};
+     e.renderedFrameWidth = rOpts.frameWidth;
+     e.renderedFrameHeight = rOpts.frameHeight;
++    // Cache the line position for the dynamic/static classification done in
++    // ConvertLibass (rOpts is not in scope there).
++    e.renderedPosition = rOpts.position;
+ 
+     // Pull the libass output for this PTS. Cached on the SElement until
+     // ConvertLibass consumes it later in this frame's GUI walk.
+@@ -1110,14 +1189,26 @@ void CRenderer::PrepareOverlays(int idx)
+         ovAss.GetLibassHandler()->RenderImage(e.pts, rOpts, m_overlayStyle, &currentChange);
+     if (e.renderedImages)
+       m_visible.Text();
+-    // Hades: where the text is drawn (TextDrawn()): libass's frame is the screen (GetRenderOptions())
++    // Hades: where the text is drawn (TextDrawn()): libass's frame is the screen (GetRenderOptions()),
++    // including the live dynamic subtitle offset when applied to this subtitle
++    float textDy = 0.0f;
++    const float dynOffset = m_subtitleDynamicOffset.load(std::memory_order_relaxed);
++    if (dynOffset != 0.0f)
++    {
++      const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++      const bool localMovement = subSettings->IsLocalMovementEnabled();
++      const float localBelowPct = 100.0f - subSettings->GetPositionPercentage();
++      if (!localMovement || e.renderedPosition <= localBelowPct)
++        textDy = m_rv.Height() * dynOffset / 100.0f;
++    }
+     for (const ASS_Image* img = e.renderedImages; img; img = img->next)
+     {
+       if (img->w <= 0 || img->h <= 0)
+         continue;
+-      const CRect r(m_rv.x1 + static_cast<float>(img->dst_x), m_rv.y1 + static_cast<float>(img->dst_y),
++      const CRect r(m_rv.x1 + static_cast<float>(img->dst_x),
++                    m_rv.y1 + static_cast<float>(img->dst_y) + textDy,
+                     m_rv.x1 + static_cast<float>(img->dst_x + img->w),
+-                    m_rv.y1 + static_cast<float>(img->dst_y + img->h));
++                    m_rv.y1 + static_cast<float>(img->dst_y + img->h) + textDy);
+       if (m_textDrawn)
+         m_textDrawn->Union(r);
+       else
+@@ -1177,6 +1268,18 @@ std::shared_ptr<COverlay> CRenderer::ConvertLibass(SElement& e)
+   std::shared_ptr<COverlay> overlay =
+       COverlay::Create(e.renderedImages, e.renderedFrameWidth, e.renderedFrameHeight);
+ 
++  // Classify ASS/libass subtitles by line position (0 = bottom, 100 = top).
++  //
++  // Hades: a line is local where it is drawn below the share of the screen from the top that
++  // subtitles.positionpercentage names, the test GetRenderState() makes on the placed rectangle
++  // of an image subtitle (a threshold of 20 % from the bottom was written here, which is what
++  // that setting has by default). One COverlay of a frame carries every line libass drew for it,
++  // placed where the line the renderer placed it: a subtitle whose lines straddle the threshold
++  // moves as one frame, the limit of libass's output per frame
++  const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++  const float localBelowPct = 100.0f - subSettings->GetPositionPercentage();
++  overlay->m_isDynamic = (e.renderedPosition <= localBelowPct);
++
+   m_textureCache[m_textureid] = overlay;
+   o.m_textureid = m_textureid;
+   m_textureid++;
+@@ -1256,6 +1359,19 @@ void CRenderer::Notify(const Observable& obs, const ObservableMessage msg)
+     case ObservableMessageSettingsChanged:
+     {
+       m_isSettingsChanged = true;
++      // Zero the live offset only on the remember-offset off-transition;
++      // unrelated subtitle setting changes must not disturb an in-session offset.
++      const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++      const bool rememberEnabled = subSettings->IsRememberOffsetEnabled();
++      if (m_wasRememberOffsetEnabled.exchange(rememberEnabled, std::memory_order_relaxed) &&
++          !rememberEnabled)
++      {
++        // Hades: the offset of the session goes with the setting (CSubtitlesSettings clears the
++        // remembered one before it announces), and the frame is drawn again where it stood: a
++        // paused picture is not drawn again for the change of a setting alone
++        if (m_subtitleDynamicOffset.exchange(0.0f, std::memory_order_relaxed) != 0.0f)
++          m_forceMarkDirty.store(true, std::memory_order_release);
++      }
+       break;
+     }
+     case ObservableMessagePositionChanged:
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index 0f003d9..fcde972 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -16,6 +16,7 @@
+ #include "cores/VideoPlayer/DVDSubtitles/SubtitlesStyle.h"
+ #include "settings/SubtitlesSettings.h"
+ #include "threads/CriticalSection.h"
++#include "utils/Geometry.h"
+ #include "utils/Observer.h"
+ 
+ #include <atomic>
+@@ -110,6 +111,8 @@ namespace OVERLAY {
+     unsigned int m_subtitleStream{0};
+     SContentInset m_contentInset;
+ 
++    bool m_isDynamic{false}; // true if subtitle can be moved up/down (dynamic), false if fixed (static)
++
+   protected:
+     /*!
+      * \brief Given the resolution ratio determines if it is a 4/3 resolution
+@@ -260,6 +263,19 @@ namespace OVERLAY {
+      */
+     void SetSubtitleVerticalPosition(const int value, bool save);
+ 
++    /*!
++     * \brief Set the dynamic subtitle offset,
++     * in percentage of screen height (-100 ~ 100, negative = up, positive = down)
++     * \param value The offset percentage
++     */
++    void SetDynamicSubtitleOffset(const float value);
++
++    /*!
++     * \brief Adjust the dynamic subtitle offset by \p delta (clamped to [-100, 100]).
++     *        Returns the clamped offset after adjustment.
++     */
++    float AdjustDynamicSubtitleOffset(float delta);
++
+   protected:
+     /*!
+      * \brief Reset the subtitle position to default value
+@@ -282,6 +298,10 @@ namespace OVERLAY {
+       ASS_Image* renderedImages{nullptr};
+       float renderedFrameWidth{0.0f};
+       float renderedFrameHeight{0.0f};
++      // libass line position for this frame (0 = bottom, 100 = top), cached
++      // alongside the rendered images; read by ConvertLibass to classify the
++      // overlay as dynamic or static (rOpts is not in scope there).
++      float renderedPosition{0.0f};
+     };
+ 
+     /*! \brief One overlay resolved to the screen geometry it will be drawn with */
+@@ -447,6 +467,11 @@ namespace OVERLAY {
+     int m_bitmapBrightnessPerc{100};
+     int m_bitmapSaturationPerc{100};
+ 
++    mutable std::atomic<float> m_subtitleDynamicOffset{0.0f}; // dynamic offset, % of view height
++    // Previous remember-offset toggle state, used to detect the off-transition in Notify(); an
++    // atomic: the setting is announced on the thread that changed it, and Notify() reads it there
++    std::atomic<bool> m_wasRememberOffsetEnabled{false};
++    std::atomic<bool> m_forceMarkDirty{false};
+     std::shared_ptr<struct KODI::SUBTITLES::STYLE::style> m_overlayStyle;
+     std::atomic<bool> m_isSettingsChanged{false};
+     // Set by OnViewChange; the subtitle baseline must then be recomputed
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 6e061e5..621b22f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -1602,6 +1602,16 @@ void CRenderManager::SetSubtitleVerticalPosition(int value, bool save)
+   m_overlays.SetSubtitleVerticalPosition(value, save);
+ }
+ 
++void CRenderManager::SetDynamicSubtitleOffset(const float value)
++{
++  m_overlays.SetDynamicSubtitleOffset(value);
++}
++
++float CRenderManager::AdjustDynamicSubtitleOffset(float delta)
++{
++  return m_overlays.AdjustDynamicSubtitleOffset(delta);
++}
++
+ ACTIVEAREA::Decision CRenderManager::ActiveAreaOf(const VideoPicture& picture)
+ {
+ #ifdef HAVE_DVBRIDGE
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index b30950d..27cd6f6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -152,6 +152,10 @@ public:
+    */
+   void SetSubtitleVerticalPosition(const int value, bool save);
+ 
++  void SetDynamicSubtitleOffset(const float value);
++
++  float AdjustDynamicSubtitleOffset(float delta);
++
+   // Functions called from GUI
+   bool Supports(ERENDERFEATURE feature) const;
+   bool Supports(ESCALINGMETHOD method) const;
+diff --git a/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp b/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
+index d1cc9a5..7df1106 100644
+--- a/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
++++ b/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
+@@ -63,7 +63,8 @@ const char* CGuiCompositeShaderGLES::CurveName(float gamma)
+   return "a pure power";
+ }
+ 
+-CGuiCompositeShaderGLES::CGuiCompositeShaderGLES(const std::string& prefix)
++CGuiCompositeShaderGLES::CGuiCompositeShaderGLES(const std::string& prefix, bool limited)
++  : m_limited(limited)
+ {
+   VertexShader()->LoadSource("gles_gui_composite.vert", prefix);
+   PixelShader()->LoadSource("gles_gui_composite.frag", prefix);
+@@ -75,6 +76,8 @@ CGuiCompositeShaderGLES::~CGuiCompositeShaderGLES()
+     glDeleteTextures(1, &m_lutDegammaTexId);
+   if (m_lutTFTexId)
+     glDeleteTextures(1, &m_lutTFTexId);
++  if (m_lutGrayTexId)
++    glDeleteTextures(1, &m_lutGrayTexId);
+ }
+ 
+ void CGuiCompositeShaderGLES::OnCompiledAndLinked()
+@@ -84,6 +87,8 @@ void CGuiCompositeShaderGLES::OnCompiledAndLinked()
+   m_hSamp = glGetUniformLocation(ProgramHandle(), "u_samp");
+   m_hLutDegamma = glGetUniformLocation(ProgramHandle(), "u_lutDegamma");
+   m_hLutTF = glGetUniformLocation(ProgramHandle(), "u_lutTF");
++  m_hLutGray = glGetUniformLocation(ProgramHandle(), "u_lutGray");
++  m_hGrayFast = glGetUniformLocation(ProgramHandle(), "u_grayFast");
+   m_hProj = glGetUniformLocation(ProgramHandle(), "u_proj");
+   m_hOotfGamma = glGetUniformLocation(ProgramHandle(), "u_ootfGamma");
+   // Hades: (-1 where the shader converts with the LUTs: no highp)
+@@ -95,6 +100,8 @@ void CGuiCompositeShaderGLES::OnCompiledAndLinked()
+   glUniform1i(m_hSamp, 0);
+   glUniform1i(m_hLutDegamma, 1);
+   glUniform1i(m_hLutTF, 2);
++  if (m_hLutGray >= 0)
++    glUniform1i(m_hLutGray, 3);
+   glUseProgram(0);
+ }
+ 
+@@ -113,16 +120,23 @@ bool CGuiCompositeShaderGLES::OnEnabled()
+   if (m_hGuiGamma >= 0)
+     glUniform1f(m_hGuiGamma, m_gamma);
+ 
++  // Hades: grey by one lookup: the table where it was made, and the shader told so; where it was
++  // not, the degamma LUT of the unit all the same, for a driver that would sample what the shader
++  // is told not to
++  if (m_hGrayFast >= 0)
++    glUniform1i(m_hGrayFast, m_lutGrayTexId ? 1 : 0);
+   glActiveTexture(GL_TEXTURE1);
+   glBindTexture(GL_TEXTURE_2D, m_lutDegammaTexId);
+   glActiveTexture(GL_TEXTURE2);
+   glBindTexture(GL_TEXTURE_2D, m_lutTFTexId);
++  glActiveTexture(GL_TEXTURE3);
++  glBindTexture(GL_TEXTURE_2D, m_lutGrayTexId ? m_lutGrayTexId : m_lutDegammaTexId);
+   glActiveTexture(GL_TEXTURE0);
+ 
+   return true;
+ }
+ 
+-GLuint CGuiCompositeShaderGLES::CreateLUTTexture(const std::vector<float>& data)
++GLuint CGuiCompositeShaderGLES::CreateLUTTexture(const std::vector<float>& data, bool nearest)
+ {
+   while (glGetError() != GL_NO_ERROR)
+   {
+@@ -139,29 +153,44 @@ GLuint CGuiCompositeShaderGLES::CreateLUTTexture(const std::vector<float>& data)
+   // format with well-defined behavior. Half-float precision is sufficient for
+   // a 1024-entry LUT.
+   bool uploaded = false;
+-  glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, data.size(), 1, 0, GL_RED, GL_FLOAT, data.data());
+-  if (glGetError() == GL_NO_ERROR)
++  // Hades: a table read exact a code (nearest) takes its values in 32-bit floats where the GPU
++  // has them, that no rounding of the storage stands between the entry and the pixel
++  if (nearest)
+   {
+-    uploaded = true;
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, data.size(), 1, 0, GL_RED, GL_FLOAT, data.data());
++    if (glGetError() == GL_NO_ERROR)
++      uploaded = true;
++    else
++      while (glGetError() != GL_NO_ERROR)
++      {
++      }
+   }
+-  else
++  if (!uploaded)
+   {
+-    while (glGetError() != GL_NO_ERROR)
+-    {
+-    }
+-    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, data.size(), 1, 0, GL_LUMINANCE, GL_FLOAT,
+-                 data.data());
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, data.size(), 1, 0, GL_RED, GL_FLOAT, data.data());
+     if (glGetError() == GL_NO_ERROR)
++    {
+       uploaded = true;
++    }
+     else
+-      CLog::Log(LOGERROR,
+-                "CGuiCompositeShaderGLES::CreateLUTTexture - failed to create {} entry "
+-                "LUT texture (GL_R16F and GL_LUMINANCE+GL_FLOAT both failed)",
+-                data.size());
++    {
++      while (glGetError() != GL_NO_ERROR)
++      {
++      }
++      glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, data.size(), 1, 0, GL_LUMINANCE, GL_FLOAT,
++                   data.data());
++      if (glGetError() == GL_NO_ERROR)
++        uploaded = true;
++      else
++        CLog::Log(LOGERROR,
++                  "CGuiCompositeShaderGLES::CreateLUTTexture - failed to create {} entry "
++                  "LUT texture (GL_R16F and GL_LUMINANCE+GL_FLOAT both failed)",
++                  data.size());
++    }
+   }
+ 
+-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, nearest ? GL_NEAREST : GL_LINEAR);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, nearest ? GL_NEAREST : GL_LINEAR);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   glBindTexture(GL_TEXTURE_2D, 0);
+@@ -202,6 +231,25 @@ std::vector<float> CGuiCompositeShaderGLES::GeneratePQLUT(float sdrPeak)
+   return lut;
+ }
+ 
++std::vector<float> CGuiCompositeShaderGLES::GenerateGrayPQLUT(float pqPeak, float gamma, bool limited)
++{
++  // Hades: the signal of grey, code for code, as the exact arithmetic of the shader makes it: the
++  // GUI tone curve, the matrix of BT.709 -> BT.2020 (which leaves grey grey: its rows add to 1),
++  // the PQ of the GUI white the LUTs have baked in, and the limited range of the target where the
++  // prefix gives it one. An entry a code, read without interpolation: the shader skips its powers
++  // for the pixel
++  std::vector<float> lut(LUT_SIZE);
++  for (int i = 0; i < LUT_SIZE; i++)
++  {
++    const float x = static_cast<float>(i) / (LUT_SIZE - 1);
++    float y = ForwardPQ(GuiToLinear(x, gamma) * pqPeak);
++    if (limited)
++      y = y * ((235.0f - 16.0f) / 255.0f) + (16.0f / 255.0f);
++    lut[i] = y;
++  }
++  return lut;
++}
++
+ bool CGuiCompositeShaderGLES::CreateLUTs(int colorTransfer, int referenceWhite, float gamma)
+ {
+   // GUI white relative to the BT.2408 reference white (203 nits); 1.0 gives Kodi's LUTs bit for bit
+@@ -217,6 +265,7 @@ bool CGuiCompositeShaderGLES::CreateLUTs(int colorTransfer, int referenceWhite,
+   // that a failed rebuild during compositing keeps a working GUI.
+   GLuint degamma = 0;
+   GLuint tf = 0;
++  GLuint gray = 0;
+   float ootfGamma = 0.0f;
+   float pqPeak = 203.0f * white / 10000.0f;
+   float hlgWhite = 1.0f;
+@@ -256,6 +305,12 @@ bool CGuiCompositeShaderGLES::CreateLUTs(int colorTransfer, int referenceWhite,
+       glDeleteTextures(1, &degamma);
+       return false;
+     }
++    // Hades: grey by one lookup; its failure costs the fast path alone, not the composite: the
++    // shader converts grey by its arithmetic as well
++    gray = CreateLUTTexture(GenerateGrayPQLUT(pqPeak, gamma, m_limited), true);
++    if (!gray)
++      CLog::Log(LOGWARNING, "CGuiCompositeShaderGLES::CreateLUTs - failed to create the grey LUT: "
++                            "the GUI is converted by the arithmetic of the shader alone");
+     CLog::Log(LOGDEBUG,
+               "CGuiCompositeShaderGLES::CreateLUTs - created PQ LUT ({} entries), GUI white "
+               "{:.0f} nits, tone curve {}",
+@@ -291,8 +346,11 @@ bool CGuiCompositeShaderGLES::CreateLUTs(int colorTransfer, int referenceWhite,
+     glDeleteTextures(1, &m_lutDegammaTexId);
+   if (m_lutTFTexId)
+     glDeleteTextures(1, &m_lutTFTexId);
++  if (m_lutGrayTexId)
++    glDeleteTextures(1, &m_lutGrayTexId);
+   m_lutDegammaTexId = degamma;
+   m_lutTFTexId = tf;
++  m_lutGrayTexId = gray;
+   m_ootfGamma = ootfGamma;
+   m_pqPeak = pqPeak;
+   m_hlgWhite = hlgWhite;
+diff --git a/xbmc/rendering/gles/GuiCompositeShaderGLES.h b/xbmc/rendering/gles/GuiCompositeShaderGLES.h
+index 88d1fb3..0532257 100644
+--- a/xbmc/rendering/gles/GuiCompositeShaderGLES.h
++++ b/xbmc/rendering/gles/GuiCompositeShaderGLES.h
+@@ -16,7 +16,9 @@
+ class CGuiCompositeShaderGLES : public Shaders::CGLSLShaderProgram
+ {
+ public:
+-  explicit CGuiCompositeShaderGLES(const std::string& prefix);
++  //! Hades: limited: the composite writes limited-range codes (KODI_LIMITED_RANGE of the prefix),
++  //! for the grey LUT to bake (GenerateGrayPQLUT())
++  explicit CGuiCompositeShaderGLES(const std::string& prefix, bool limited = false);
+   ~CGuiCompositeShaderGLES() override;
+ 
+   void SetProjection(const GLfloat* proj) { m_proj = proj; }
+@@ -63,15 +65,24 @@ private:
+   // One entry per RGBA8 input value; increase to match GUI bit depth.
+   static constexpr int LUT_SIZE = 256;
+ 
+-  GLuint CreateLUTTexture(const std::vector<float>& data);
++  //! Hades: nearest: the entries are read exact, one a code of the GUI, without interpolation
++  GLuint CreateLUTTexture(const std::vector<float>& data, bool nearest = false);
+   static std::vector<float> GenerateDegammaLUT(float scale, float gamma);
+   static std::vector<float> GeneratePQLUT(float sdrPeak);
++  //! Hades: the signal of grey, code for code, as the exact arithmetic of the shader makes it
++  static std::vector<float> GenerateGrayPQLUT(float pqPeak, float gamma, bool limited);
+ 
+   const GLfloat* m_proj{nullptr};
+   int m_referenceWhite{100};
++  //! Hades: what the prefix defines of the range of the composite (KODI_LIMITED_RANGE), taken at
++  //! construction, for the grey LUT to bake
++  bool m_limited{false};
+ 
+   GLuint m_lutDegammaTexId{0};
+   GLuint m_lutTFTexId{0};
++  //! Hades: grey by one lookup in the composite (GenerateGrayPQLUT()); 0 where it was not made,
++  //! and the shader runs its arithmetic for grey as well
++  GLuint m_lutGrayTexId{0};
+   float m_ootfGamma{0.0f};
+   //! Hades: what the LUTs have baked in, for the exact conversion of the shader where it has highp
+   //! (gles_gui_composite.frag, KODI_GUI_EXACT): the GUI white in PQ units (PQ), and against the
+@@ -90,6 +101,8 @@ private:
+   GLint m_hSamp{-1};
+   GLint m_hLutDegamma{-1};
+   GLint m_hLutTF{-1};
++  GLint m_hLutGray{-1};
++  GLint m_hGrayFast{-1};
+   GLint m_hProj{-1};
+   GLint m_hOotfGamma{-1};
+   GLint m_hPqPeak{-1};
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index b6c2ea0..9962c58 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -267,6 +267,8 @@ void CAdvancedSettings::Initialize()
+   m_videoDVDrawnTiles = true;
+   m_videoDVGuiCache = true;
+   m_videoDVReuse = true;
++  m_videoDVPicture16 = true;
++  m_videoDVGuiPackFold = true;
+   m_videoDVGpuProfile = true;
+   m_videoDVGpuForceHigh = false;
+   m_videoDVGuiCacheCheck = false;
+@@ -812,6 +814,8 @@ void CAdvancedSettings::ParseSettingsFile(const std::string &file)
+     XMLUtils::GetBoolean(pElement, "dvdrawntiles", m_videoDVDrawnTiles);
+     XMLUtils::GetBoolean(pElement, "dvguicache", m_videoDVGuiCache);
+     XMLUtils::GetBoolean(pElement, "dvreuse", m_videoDVReuse);
++    XMLUtils::GetBoolean(pElement, "dvpicture16", m_videoDVPicture16);
++    XMLUtils::GetBoolean(pElement, "dvguipackfold", m_videoDVGuiPackFold);
+     XMLUtils::GetBoolean(pElement, "dvgpuprofile", m_videoDVGpuProfile);
+     XMLUtils::GetBoolean(pElement, "dvgpuforcehigh", m_videoDVGpuForceHigh);
+     XMLUtils::GetBoolean(pElement, "dvguicachecheck", m_videoDVGuiCacheCheck);
+diff --git a/xbmc/settings/AdvancedSettings.h b/xbmc/settings/AdvancedSettings.h
+index 386aed3..b820c4a 100644
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -179,6 +179,13 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
+     //! again takes what that frame made of it, instead of composing and converting it again
+     //! (video/dvreuse; the same bytes). Off for a measurement of what that saves
+     bool m_videoDVReuse;
++    //! Hades: the picture that Kodi draws the GUI over is held in 16-bit codes, half the bytes of
++    //! its 32-bit floats (the same codes), where the source transport does not take it
++    //! (video/dvpicture16; off for a measurement of what it saves)
++    bool m_videoDVPicture16;
++    //! Hades: the pack of the converted transport composites the GUI itself, and the pass of the
++    //! composite into the picture is not run (video/dvguipackfold; off for a measurement)
++    bool m_videoDVGuiPackFold;
+     //! Hades: amdgpu's COMPUTE power profile while the Dolby Vision bridge draws, where the driver
+     //! has power profiles (video/dvgpuprofile; the same bytes, at a higher clock). Off for a
+     //! measurement of what it gives
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 717d864..6177bbd 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -386,6 +386,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesdvavibt2020",
+     "videoscreen.hadesdvkeeprepeats",
+     "videoscreen.hadesdvgamutfine",
++    "videoscreen.hadesdvguipackfold",
+     // System > HDR
+     "videoscreen.hadeshdrassdr",
+     "videoscreen.hadesdvsdrtarget",
+@@ -443,6 +444,10 @@ constexpr std::string_view HADES_RESET[] = {
+     // added by other changes of 1.3: skipped where this build does not have them
+     "audiooutput.hadesplacestart",
+     "subtitles.hadesspeechsync",
++    "subtitles.localmovement",
++    "subtitles.positionpercentage",
++    "subtitles.rememberoffset",
++    "subtitles.subtitleoffset",
+     // System > Picture quality & dynamic tone mapping
+     "videoscreen.hadesqualitypreset",
+     "videoscreen.hadesdtmfast",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 75b7b03..4bc86ba 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -229,6 +229,10 @@ public:
+   static constexpr auto SETTING_SUBTITLES_MOVIE = "subtitles.movie";
+   //! Hades: subtitles from a file matched to the speech of the video
+   static constexpr auto SETTING_SUBTITLES_HADESSPEECHSYNC = "subtitles.hadesspeechsync";
++  static constexpr auto SETTING_SUBTITLES_LOCALMOVEMENT = "subtitles.localmovement";
++  static constexpr auto SETTING_SUBTITLES_POSITIONPERCENTAGE = "subtitles.positionpercentage";
++  static constexpr auto SETTING_SUBTITLES_REMEMBEROFFSET = "subtitles.rememberoffset";
++  static constexpr auto SETTING_SUBTITLES_SUBTITLEOFFSET = "subtitles.subtitleoffset";
+   static constexpr auto SETTING_DVDS_AUTOACTION = "dvds.autoaction";
+   static constexpr auto SETTING_DVDS_PLAYERREGION = "dvds.playerregion";
+   static constexpr auto SETTING_DVDS_AUTOMENU = "dvds.automenu";
+@@ -638,6 +642,7 @@ public:
+   //! Hades: the black adjustment of standard (TV-led) Dolby Vision output (dvbridge_metadata.h, black_step)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVBLACKSTEP = "videoscreen.hadesdvblackstep";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVAVIBT2020 = "videoscreen.hadesdvavibt2020";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVGUIPACKFOLD = "videoscreen.hadesdvguipackfold";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVGAMUTFINE = "videoscreen.hadesdvgamutfine";
+   //! ... and whether a picture on the screen is kept there instead of being drawn again
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVKEEPREPEATS = "videoscreen.hadesdvkeeprepeats";
+diff --git a/xbmc/settings/SubtitlesSettings.cpp b/xbmc/settings/SubtitlesSettings.cpp
+index 3646292..4ddcb81 100644
+--- a/xbmc/settings/SubtitlesSettings.cpp
++++ b/xbmc/settings/SubtitlesSettings.cpp
+@@ -43,7 +43,9 @@ CSubtitlesSettings::CSubtitlesSettings(const std::shared_ptr<CSettings>& setting
+        CSettings::SETTING_SUBTITLES_LANGUAGES,      CSettings::SETTING_SUBTITLES_STORAGEMODE,
+        CSettings::SETTING_SUBTITLES_CUSTOMPATH,     CSettings::SETTING_SUBTITLES_PAUSEONSEARCH,
+        CSettings::SETTING_SUBTITLES_DOWNLOADFIRST,  CSettings::SETTING_SUBTITLES_TV,
+-       CSettings::SETTING_SUBTITLES_MOVIE,          CSettings::SETTING_SUBTITLES_LINE_SPACING});
++       CSettings::SETTING_SUBTITLES_MOVIE,          CSettings::SETTING_SUBTITLES_LINE_SPACING,
++       CSettings::SETTING_SUBTITLES_LOCALMOVEMENT,  CSettings::SETTING_SUBTITLES_POSITIONPERCENTAGE,
++       CSettings::SETTING_SUBTITLES_REMEMBEROFFSET, CSettings::SETTING_SUBTITLES_SUBTITLEOFFSET});
+ }
+ 
+ CSubtitlesSettings::~CSubtitlesSettings()
+@@ -56,6 +58,15 @@ void CSubtitlesSettings::OnSettingChanged(const std::shared_ptr<const CSetting>&
+   if (!setting)
+     return;
+ 
++  // Hades: the remember-offset toggle that is turned off clears the remembered offset before the
++  // observers are told below, so that they read the offset that is kept (0) and not the one an
++  // earlier session left in guisettings.xml, which would come back with the toggle
++  if (setting->GetId() == CSettings::SETTING_SUBTITLES_REMEMBEROFFSET &&
++      !m_settings->GetBool(CSettings::SETTING_SUBTITLES_REMEMBEROFFSET))
++  {
++    m_settings->SetNumber(CSettings::SETTING_SUBTITLES_SUBTITLEOFFSET, 0.0);
++  }
++
+   SetChanged();
+   NotifyObservers(ObservableMessageSettingsChanged);
+   if (setting->GetId() == CSettings::SETTING_SUBTITLES_ALIGN)
+@@ -198,6 +209,31 @@ int CSubtitlesSettings::GetBitmapSaturationPerc() const
+   return m_settings->GetInt(CSettings::SETTING_SUBTITLES_HADESBITMAPSATURATION);
+ }
+ 
++bool CSubtitlesSettings::IsLocalMovementEnabled() const
++{
++  return m_settings->GetBool(CSettings::SETTING_SUBTITLES_LOCALMOVEMENT);
++}
++
++float CSubtitlesSettings::GetPositionPercentage() const
++{
++  return static_cast<float>(m_settings->GetInt(CSettings::SETTING_SUBTITLES_POSITIONPERCENTAGE));
++}
++
++bool CSubtitlesSettings::IsRememberOffsetEnabled() const
++{
++  return m_settings->GetBool(CSettings::SETTING_SUBTITLES_REMEMBEROFFSET);
++}
++
++float CSubtitlesSettings::GetRememberedOffset() const
++{
++  return static_cast<float>(m_settings->GetNumber(CSettings::SETTING_SUBTITLES_SUBTITLEOFFSET));
++}
++
++void CSubtitlesSettings::SetRememberedOffset(float value) const
++{
++  m_settings->SetNumber(CSettings::SETTING_SUBTITLES_SUBTITLEOFFSET, static_cast<double>(value));
++}
++
+ void CSubtitlesSettings::SettingOptionsSubtitleFontsFiller(const SettingConstPtr& setting,
+                                                            std::vector<StringSettingOption>& list,
+                                                            std::string& current)
+diff --git a/xbmc/settings/SubtitlesSettings.h b/xbmc/settings/SubtitlesSettings.h
+index 0553bc5..c677cbe 100644
+--- a/xbmc/settings/SubtitlesSettings.h
++++ b/xbmc/settings/SubtitlesSettings.h
+@@ -218,6 +218,36 @@ public:
+       \return The share of their saturation that is drawn, in %, 100 meaning as authored */
+   int GetBitmapSaturationPerc() const;
+ 
++  /*!
++   * \brief Check if local subtitle movement is enabled
++   * \return True if local movement is enabled, otherwise false
++   */
++  bool IsLocalMovementEnabled() const;
++
++  /*!
++   * \brief Get the subtitle position percentage from top of screen
++   * \return The percentage from top (10-90)
++   */
++  float GetPositionPercentage() const;
++
++  /*!
++   * \brief Check if remembering the dynamic subtitle offset is enabled
++   * \return True if remember-offset is enabled, otherwise false
++   */
++  bool IsRememberOffsetEnabled() const;
++
++  /*!
++   * \brief Get the remembered dynamic subtitle offset (% of screen height)
++   * \return The remembered offset, in [-100, 100]
++   */
++  float GetRememberedOffset() const;
++
++  /*!
++   * \brief Persist the dynamic subtitle offset for later restore
++   * \param value The offset in % of screen height, in [-100, 100]
++   */
++  void SetRememberedOffset(float value) const;
++
+   static void SettingOptionsSubtitleFontsFiller(const std::shared_ptr<const CSetting>& setting,
+                                                 std::vector<StringSettingOption>& list,
+                                                 std::string& current);
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 196e27c..1e234ae 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -930,6 +930,12 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // heading, labels, help, values (Estuary: the core id less 8000)
+   if ((labelId >= 64040 && labelId <= 64073) || (labelId >= 64077 && labelId <= 64078))
+     return CGUIUtils::GetHadesString(labelId, labelId - 8000);
++  // Hades: in-place GUI compositing by the transport packer (System > Display): label, help
++  if (labelId >= 64074 && labelId <= 64075)
++    return CGUIUtils::GetHadesString(labelId, labelId - 8000);
++  // Hades: dynamic subtitle offset and remembered offset (Player > Subtitles): labels, help
++  if (labelId >= 64100 && labelId <= 64107)
++    return CGUIUtils::GetHadesString(labelId, labelId - 8000);
+   return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(labelId);
+ }
+ 
+diff --git a/xbmc/video/PlayerController.cpp b/xbmc/video/PlayerController.cpp
+index 2fecf9a..fbf40d8 100644
+--- a/xbmc/video/PlayerController.cpp
++++ b/xbmc/video/PlayerController.cpp
+@@ -42,14 +42,6 @@
+ #include <algorithm>
+ 
+ using namespace KODI;
+-using namespace UTILS;
+-
+-CPlayerController::CPlayerController()
+-{
+-  MOVING_SPEED::EventCfg eventCfg{100.0f, 300.0f, 200};
+-  m_movingSpeed.AddEventConfig(ACTION_SUBTITLE_VSHIFT_UP, eventCfg);
+-  m_movingSpeed.AddEventConfig(ACTION_SUBTITLE_VSHIFT_DOWN, eventCfg);
+-}
+ 
+ CPlayerController::~CPlayerController() = default;
+ 
+@@ -395,74 +387,23 @@ bool CPlayerController::OnAction(const CAction &action)
+ 
+       case ACTION_SUBTITLE_VSHIFT_UP:
+       {
+-        const auto settings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
+-        SUBTITLES::Align subAlign{settings->GetAlignment()};
+-        if (subAlign != SUBTITLES::Align::BOTTOM_OUTSIDE && subAlign != SUBTITLES::Align::MANUAL)
+-          return true;
+-
+-        RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
+-        CVideoSettings vs = appPlayer->GetVideoSettings();
+-
+-        int maxPos = resInfo.Overscan.bottom;
+-        if (subAlign == SUBTITLES::Align::BOTTOM_OUTSIDE)
+-        {
+-          maxPos =
+-              resInfo.Overscan.bottom + static_cast<int>(static_cast<float>(resInfo.iHeight) / 100 *
+-                                                         settings->GetVerticalMarginPerc());
+-        }
+-
+-        // Hades: "step" moves one fixed step, not the distance of a press (SubtitleShiftStep.h)
+         const KODI::VIDEO::SUBTITLE_SHIFT::Options options =
+             KODI::VIDEO::SUBTITLE_SHIFT::Parse(action.GetText());
+-        vs.m_subtitleVerticalPosition -=
+-            options.step
+-                ? KODI::VIDEO::SUBTITLE_SHIFT::StepPixels(resInfo.iHeight)
+-                : static_cast<int>(m_movingSpeed.GetUpdatedDistance(ACTION_SUBTITLE_VSHIFT_UP));
+-        if (vs.m_subtitleVerticalPosition < resInfo.Overscan.top)
+-          vs.m_subtitleVerticalPosition = resInfo.Overscan.top;
+-        appPlayer->SetSubtitleVerticalPosition(vs.m_subtitleVerticalPosition, options.save);
+-
+-        ShowSlider(action.GetID(), 277, static_cast<float>(vs.m_subtitleVerticalPosition),
+-                   static_cast<float>(resInfo.Overscan.top), 1.0f, static_cast<float>(maxPos));
++        const float delta = options.step ? -3.0f : -0.5f;
++        const float next = appPlayer->AdjustDynamicSubtitleOffset(delta);
++        PersistRememberedOffsetIfEnabled(next);
++        ShowSlider(action.GetID(), 277, next, -100.0f, 0.5f, 100.0f);
+         return true;
+       }
+ 
+       case ACTION_SUBTITLE_VSHIFT_DOWN:
+       {
+-        const auto settings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
+-        SUBTITLES::Align subAlign{settings->GetAlignment()};
+-        if (subAlign != SUBTITLES::Align::BOTTOM_OUTSIDE && subAlign != SUBTITLES::Align::MANUAL)
+-          return true;
+-
+-        RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
+-        CVideoSettings vs = appPlayer->GetVideoSettings();
+-
+-        int maxPos = resInfo.Overscan.bottom;
+-        if (subAlign == SUBTITLES::Align::BOTTOM_OUTSIDE)
+-        {
+-          // In this case the position not includes the vertical margin,
+-          // so to be able to move the text to the bottom of the screen
+-          // we must extend the maximum position with the vertical margin.
+-          // Note that the text may go also slightly off-screen, this is
+-          // caused by Libass see "displacement compensation" on OverlayRenderer
+-          maxPos =
+-              resInfo.Overscan.bottom + static_cast<int>(static_cast<float>(resInfo.iHeight) / 100 *
+-                                                         settings->GetVerticalMarginPerc());
+-        }
+-
+-        // Hades: "step" moves one fixed step, not the distance of a press (SubtitleShiftStep.h)
+         const KODI::VIDEO::SUBTITLE_SHIFT::Options options =
+             KODI::VIDEO::SUBTITLE_SHIFT::Parse(action.GetText());
+-        vs.m_subtitleVerticalPosition +=
+-            options.step
+-                ? KODI::VIDEO::SUBTITLE_SHIFT::StepPixels(resInfo.iHeight)
+-                : static_cast<int>(m_movingSpeed.GetUpdatedDistance(ACTION_SUBTITLE_VSHIFT_DOWN));
+-        if (vs.m_subtitleVerticalPosition > maxPos)
+-          vs.m_subtitleVerticalPosition = maxPos;
+-        appPlayer->SetSubtitleVerticalPosition(vs.m_subtitleVerticalPosition, options.save);
+-
+-        ShowSlider(action.GetID(), 277, static_cast<float>(vs.m_subtitleVerticalPosition),
+-                   static_cast<float>(resInfo.Overscan.top), 1.0f, static_cast<float>(maxPos));
++        const float delta = options.step ? 3.0f : 0.5f;
++        const float next = appPlayer->AdjustDynamicSubtitleOffset(delta);
++        PersistRememberedOffsetIfEnabled(next);
++        ShowSlider(action.GetID(), 277, next, -100.0f, 0.5f, 100.0f);
+         return true;
+       }
+ 
+@@ -697,6 +638,13 @@ void CPlayerController::ShowSlider(int action, int label, float value, float min
+     CGUIDialogSlider::Display(label, value, min, delta, max, this);
+ }
+ 
++void CPlayerController::PersistRememberedOffsetIfEnabled(float offset)
++{
++  const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++  if (subSettings->IsRememberOffsetEnabled())
++    subSettings->SetRememberedOffset(offset);
++}
++
+ void CPlayerController::OnSliderChange(void *data, CGUISliderControl *slider)
+ {
+   if (!slider)
+@@ -712,7 +660,7 @@ void CPlayerController::OnSliderChange(void *data, CGUISliderControl *slider)
+   else if (m_sliderAction == ACTION_SUBTITLE_VSHIFT_UP ||
+            m_sliderAction == ACTION_SUBTITLE_VSHIFT_DOWN)
+   {
+-    std::string strValue = StringUtils::Format("{:.0f}px", slider->GetFloatValue());
++    std::string strValue = StringUtils::Format("{:+.1f} %", slider->GetFloatValue());
+     slider->SetTextValue(strValue);
+   }
+   else if (m_sliderAction == ACTION_VOLAMP_UP ||
+diff --git a/xbmc/video/PlayerController.h b/xbmc/video/PlayerController.h
+index 731b52c..f104293 100644
+--- a/xbmc/video/PlayerController.h
++++ b/xbmc/video/PlayerController.h
+@@ -10,7 +10,6 @@
+ 
+ #include "guilib/ISliderCallback.h"
+ #include "input/actions/interfaces/IActionListener.h"
+-#include "utils/MovingSpeed.h"
+ 
+ /*! \brief Player controller class to handle user actions.
+ 
+@@ -35,7 +34,7 @@ public:
+   void OnSliderChange(void *data, CGUISliderControl *slider) override;
+ 
+ protected:
+-  CPlayerController();
++  CPlayerController() = default;
+   CPlayerController(const CPlayerController&) = delete;
+   CPlayerController& operator=(CPlayerController const&) = delete;
+   ~CPlayerController() override;
+@@ -57,6 +56,11 @@ private:
+    */
+   bool NextAudioStream();
+ 
++  /*!
++   * \brief Persist \p offset as the remembered subtitle offset, but only if the
++   *        remember-offset toggle is enabled. No-op otherwise.
++   */
++  void PersistRememberedOffsetIfEnabled(float offset);
++
+   int m_sliderAction = 0; ///< \brief set to the action id for a slider being displayed \sa ShowSlider
+-  KODI::UTILS::MOVING_SPEED::CMovingSpeed m_movingSpeed;
+ };
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 8b08293..13df847 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -680,29 +680,34 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+               m_modeAnnounce.Pending() != CHeldModeAnnouncement::Step::BEFORE_NEXT;
+       aheadAsked = true;
+       cover = ahead ? CDVBridgeGLES::Cover::BARS : CDVBridgeGLES::Cover::MEASURE;
+-      // Hades: a frame ahead takes the edges whose bars the box of what is drawn reaches into: the
+-      // GUI's from the mask of its texture, read back without waiting, and the PQ subtitles' from
+-      // where they were drawn; until the mask of this GUI is back, the box measured last, held only
+-      // until then (DVBRIDGE_DV_COVER_GUESS). It was every edge with bars, held 2 s: a subtitle or the
+-      // volume inside the picture took the bars into the area (issue #40), and a display that lifts
+-      // the shadows inside the area lifted the bars. (Low-Latency sends no metadata.)
+-      if (ahead && !m_dvBridge->LowLatency())
++      // Hades: a frame ahead (or GUI folded into the pack, whose blend nothing can measure)
++      // takes the edges whose bars the box of what is drawn reaches into: the GUI's from the
++      // mask of its texture, read back without waiting, and the PQ subtitles' from where they
++      // were drawn; until the mask of this GUI is back, the box measured last, held only until
++      // then (DVBRIDGE_DV_COVER_GUESS). (Low-Latency sends no metadata.)
++      if ((ahead || m_dvFoldGuiTexture != 0) && !m_dvBridge->LowLatency())
+       {
+         std::array<int, 4> box{};
+         m_dvBridge->SetCoverBox(box.data(), DVCoverBox(box));
+         cover = CDVBridgeGLES::Cover::BOX;
+       }
+     }
++    // Hades: the GUI of the fold, taken before the frame forgets it: Pack() below hands it to the
++    // pack, which blends it over the picture itself
++    const unsigned foldGuiTexture = m_dvFoldGuiTexture;
++    const float foldGuiPeak = m_dvFoldGuiPeak;
+     m_dvDrawnOver = false;
+     m_dvGuiOver = false;
+     m_dvOverlaysOver = false;
+     m_dvOverlaysEmpty = false;
++    m_dvFoldGuiTexture = 0; // (Hades: the fold of the GUI into the pack, handed above or not)
+     // Hades: (the level of the conversion under the GUI of this frame, once it is packed)
+     if (m_dvFrame)
+       m_dvGuiDrawn = 0;
+     // EGL's window framebuffer has a bottom-left GL origin, while transport
+     // metadata is indexed from the top-left of the HDMI raster.
+-    if (m_dvFrame && m_dvBridge && m_dvBridge->Pack(0, m_nWidth, m_nHeight, true, cover))
++    if (m_dvFrame && m_dvBridge && m_dvBridge->Pack(0, m_nWidth, m_nHeight, true, cover,
++                                                     foldGuiTexture, foldGuiPeak))
+     {
+       // Hades: the level its pixels drawn over were converted at (CDVGuiLevel): its time and its
+       // presentation count for that level
+@@ -2909,7 +2914,7 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+         defines += "#define KODI_LIMITED_RANGE 1\n";
+         m_compositeLimited = true;
+       }
+-      m_compositeShader = std::make_unique<CGuiCompositeShaderGLES>(defines);
++      m_compositeShader = std::make_unique<CGuiCompositeShaderGLES>(defines, m_compositeLimited);
+       ++m_compositeRevision;
+       if (!m_compositeShader->CompileAndLink())
+       {
+@@ -3439,6 +3444,36 @@ void CWinSystemGbmGLESContext::CompositeGui()
+       }
+       return;
+     }
++    // Hades (the fold): the pack of the converted transport composites the GUI itself, from this
++    // texture with the same exact conversion the composite below converts it by: nothing is drawn
++    // into the picture, and the pass of the composite - every byte of it bandwidth, measured - is
++    // not run. The pack fetches the GUI over the whole raster (the composite fetched the
++    // rectangles of the tile mask alone) and blends it over the picture it already reads.
++    if (m_dvBridge->GuiPackFold())
++    {
++      // Hades: the switch of the picture quality (videoscreen.hadesdvguipackfold), read a frame
++      // at a time - both ways draw the same picture, so a change takes effect at once, not from
++      // the next video. advancedsettings.xml keeps its say for a measurement (dvguipackfold).
++      const auto component = CServiceBroker::GetSettingsComponent();
++      const auto settings = component ? component->GetSettings() : nullptr;
++      const bool fold =
++          (!settings ||
++           !settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVGUIPACKFOLD) ||
++           settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVGUIPACKFOLD)) &&
++          // Hades: the pack fetches that texture for every pixel of the picture, with exact
++          // full-range PQ conversion; a frame without that falls back to the composite pass
++          m_guiFbo.Texture() != 0 && m_compositeShader && m_compositeShader->IsExact() &&
++          m_compositeShader->IsPQ() && !m_compositeLimited;
++      if (fold && (!component || component->GetAdvancedSettings()->m_videoDVGuiPackFold))
++      {
++        m_dvDrawnOver = true;
++        m_dvGuiOver = true;
++        m_dvFoldGuiTexture = m_guiFbo.Texture();
++        m_dvFoldGuiPeak = m_compositeShader ? m_compositeShader->GetPQPeak() : 0.0203f;
++        DVCoverMaskUpdate(true);
++        return;
++      }
++    }
+     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebuffer);
+     glGetIntegerv(GL_VIEWPORT, previousViewport);
+     // The GUI covers the whole picture, black bars included, whatever scissor rectangle is set.
+@@ -3477,7 +3512,15 @@ void CWinSystemGbmGLESContext::CompositeGui()
+   }
+ #endif
+   if (coverage)
+-    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++  {
++    // Hades: the picture of 16-bit codes has its alpha tell the same story in [0, 1] (nothing
++    // drawn: 1.0, covered: 1 - a of what covers it): the colour blended as always, the alpha only
++    // taken down by what covers it (the floats of before, which hold 2.0, take a + dst (1 - a))
++    if (m_dvBridge && m_dvBridge->Picture16())
++      glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
++    else
++      glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++  }
+   else if (m_DRM->GetVideoPlane() && m_DRM->GetGuiPlane())
+     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
+   else
+@@ -4719,6 +4762,15 @@ bool DVBRIDGE::WantsHdr10Adapt(const VideoPicture* picture)
+   return window && picture && window->Hdr10AdaptWanted(*picture);
+ }
+ 
++unsigned int DVBRIDGE::NextPictureSerial()
++{
++  static std::atomic<unsigned int> serials{0};
++  unsigned int serial = ++serials;
++  if (serial == 0)
++    serial = ++serials;
++  return serial;
++}
++
+ bool DVBRIDGE::HdrAsSdrOfStream(bool dolbyVision, bool pq, bool hlg)
+ {
+   const auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
+@@ -8328,6 +8380,7 @@ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& laye
+   m_dvStepFrame = {};
+   m_dvGpuTimerFrame = -1;
+   m_dvDrawnOver = false;
++  m_dvGuiOver = false;
+   if (!BeginDVBridge(true, m_compositeTransfer))
+   {
+     m_dvShown = {};
+@@ -9375,6 +9428,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+   m_dvStepFrame = {};
+   m_dvGpuTimerFrame = -1;
+   m_dvDrawnOver = false; // (Hades: nothing drawn over this frame's picture yet)
++  m_dvGuiOver = false;
+   if (!BeginDVBridge())
+   {
+     m_dvShown = {};
+@@ -9640,7 +9694,8 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+                              m_compositeShader ? m_compositeRevision : 0, guiInPlace,
+                              m_compositeShader ? m_compositeShader->GetGamma() : 0.0f);
+   else
+-    m_dvBridge->SetDrawnOver(0, 0, 0);
++    m_dvBridge->SetDrawnOver(0, 0, 0, 0, 0.0f,
++                             m_compositeShader ? m_compositeShader->GetGamma() : 0.0f);
+   DVGpuTimerMark(true);
+   // Hades: the 3D LUT of the display (DisplayLut.h): Low-Latency, which the bridge maps to the display, takes the
+   // display's LUT for HDR; native Dolby Vision that the TV maps takes none (the bridge never applies one to it)
+@@ -10523,8 +10578,6 @@ void CWinSystemGbmGLESContext::DVTilesUpdate(bool wanted)
+       m_tilesGen == m_guiGen && (m_tilesKind == TILES_PACKER || m_tilesKind == TILES_GUI_DV);
+   if (wanted && !m_tilesPending && !have && m_dvBridge->RequestDrawnTiles(m_guiGen))
+     m_tilesPending = true;
+-  // (a frame without a pass 7 mask to ask for, the converted transport: the mask of the GUI texture
+-  // is made for it, HdrTilesUpdate())
+   m_packerTried = wanted && (m_tilesPending || have);
+ }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index ed046c9..567f666 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1987,6 +1987,11 @@ private:
+   //! from the top); true where it is supposed: the mask of this GUI is not back yet (the box measured
+   //! last in this output, or the whole raster before any)
+   bool DVCoverBox(std::array<int, 4>& box);
++  //! Hades: the fold of the GUI into the pack (advancedsettings.xml: dvguipackfold): the GUI
++  //! texture of this frame handed to Pack() and its white in PQ units, where nothing was
++  //! composited into the picture for the pack to blend it itself
++  unsigned m_dvFoldGuiTexture = 0;
++  float m_dvFoldGuiPeak = 0.0f;
+   void DVGpuTimerTag(bool measured,
+                      bool path,
+                      bool asked,
+-- 
+2.43.0
+

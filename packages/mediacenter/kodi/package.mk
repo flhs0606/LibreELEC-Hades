@@ -8,7 +8,7 @@ PKG_SHA256="19cf9f8bdf90df375b8fb17f601517cd0637fcc6341b019dcb55aa951c964deb"
 PKG_LICENSE="GPL-3.0-or-later"
 PKG_SITE="http://www.kodi.tv"
 PKG_URL="https://github.com/xbmc/xbmc/archive/${PKG_VERSION}.tar.gz"
-PKG_DEPENDS_TARGET="toolchain plymouth-lite hades-picture libplacebo JsonSchemaBuilder:host TexturePacker:host Python3 zlib systemd lzo pcre2 swig:host libass curl exiv2 fontconfig fribidi tinyxml tinyxml2 libjpeg-turbo freetype libcdio taglib libxml2 libxslt nlohmann-json sqlite ffmpeg crossguid libdvdnav libfmt libfstrcmp flatbuffers:host flatbuffers libudfread spdlog libxkbcommon libfvad"
+PKG_DEPENDS_TARGET="toolchain plymouth-lite hades-picture libplacebo JsonSchemaBuilder:host TexturePacker:host Python3 zlib systemd lzo pcre2 swig:host libass curl exiv2 fontconfig fribidi tinyxml tinyxml2 libjpeg-turbo freetype libcdio taglib libxml2 libxslt nlohmann-json sqlite ffmpeg crossguid libdvdnav libfmt libfstrcmp flatbuffers:host flatbuffers libudfread spdlog libxkbcommon libfvad onnxruntime pgs-ocr-model"
 PKG_DEPENDS_HOST="toolchain"
 # Hades: the test patterns of System > Picture calibration (settings: videoscreen.hadespatterns)
 PKG_DEPENDS_TARGET+=" hades-patterns"
@@ -143,7 +143,7 @@ configure_package() {
   # from kodi-9001 again, as x86 did after the patches of the Intel fork in the first versions.
   # x86-2 is full at kodi-9992 (1.3.1); the series goes on in x86-3 from kodi-9001, applied after it.
   if [ "${TARGET_ARCH}" = "x86_64" ]; then
-    PKG_PATCH_DIRS+=" x86-2 x86-3"
+    PKG_PATCH_DIRS+=" x86-2 x86-3 x86-fork"
   fi
 
   if [ "${KODI_OPTICAL_SUPPORT}" = yes ]; then
@@ -293,6 +293,7 @@ configure_package() {
                          -DENABLE_BLUETOOTH=OFF \
                          -DENABLE_LCMS2=OFF \
                          -DENABLE_FVAD=ON \
+                         -DENABLE_ONNXRUNTIME=ON \
                          -DADDONS_CONFIGURE_AT_STARTUP=OFF \
                          -DPCRE2_USE_STATIC_LIBS=ON \
                          ${PKG_KODI_USE_LTO} \

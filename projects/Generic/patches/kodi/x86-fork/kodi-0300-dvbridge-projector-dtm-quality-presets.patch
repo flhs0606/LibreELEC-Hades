@@ -1,0 +1,2892 @@
+From 3491d0c2c1495c6912b1ee6966f28b39e59a4770 Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 8 Dec 2026 15:20:10 +0800
+Subject: [PATCH] dvbridge: projector dynamic tone mapping with quality
+ presets, fast mode, and step-down 3
+
+---
+ .../resources/strings.po                      | 216 +++++++
+ system/settings/settings.xml                  | 280 +++++++++
+ tools/dvbridge/dvbridge_measure.c             |  49 +-
+ tools/dvbridge/dvbridge_measure.h             |   4 +
+ tools/dvbridge/dvbridge_placebo.c             |   2 +
+ tools/dvbridge/dvbridge_placebo.h             |   9 +-
+ tools/dvbridge/dvbridge_render.c              |  93 ++-
+ tools/dvbridge/dvbridge_render.h              |   7 +-
+ tools/dvbridge/dvbridge_source.c              | 145 ++++-
+ tools/dvbridge/dvbridge_source.h              |   5 +
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |   6 +-
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |  26 +
+ .../VideoRenderers/DVBridgeGLES.cpp           |  72 ++-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  24 +-
+ .../HwDecRender/RendererVAAPIGLES.cpp         |  12 +-
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  13 +-
+ xbmc/settings/AdvancedSettings.cpp            |   2 +-
+ xbmc/settings/AdvancedSettings.h              |   5 +-
+ xbmc/settings/DisplaySettings.cpp             |  16 +
+ xbmc/settings/Settings.cpp                    | 205 +++++++
+ xbmc/settings/Settings.h                      |  24 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |   4 +
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  26 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 531 ++++++++++++++++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  40 +-
+ 25 files changed, 1685 insertions(+), 131 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 4290fff..6f8c2e3 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29550,3 +29550,219 @@ msgstr ""
+ msgctxt "#64022"
+ msgid "For a display that takes Dolby Vision. An HDR Vivid video is sent as Dolby Vision, with metadata made from its own HDR Vivid MaxRGB metadata, scene by scene: the minimum, average, and maximum brightness of each scene. The picture is the same HDR10 picture. Tone curves are left to Dolby Vision display management. Dolby Vision and HDR10+ videos are not affected. Applies from the next video."
+ msgstr ""
++
++#. Hades: group label of the frame-by-frame dynamic tone mapping settings
++#: System/settings/settings.xml
++msgctxt "#64040"
++msgid "Dynamic tone mapping"
++msgstr ""
++
++#. Hades: group label of the quality preset
++#: System/settings/settings.xml
++msgctxt "#64041"
++msgid "Picture quality"
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmsdr"
++#: System/settings/settings.xml
++msgctxt "#64042"
++msgid "Map every frame to SDR"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmsdr"
++#: System/settings/settings.xml
++msgctxt "#64043"
++msgid "The picture of every HDR video is measured frame by frame and mapped to the white, the gamma and the gamut chosen below, whatever the TV or projector takes. HDR videos then play with the lights of the room in mind instead of the mastering display's: on an SDR display, with HDR turned off, and on an HDR display by choice. While this is on, it takes the place of Dolby Vision output, HDR10 output and Kodi's own tone mapping."
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmsdrwhite"
++#: System/settings/settings.xml
++msgctxt "#64044"
++msgid "Target white"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmsdrwhite"
++#: System/settings/settings.xml
++msgctxt "#64045"
++msgid "The white that the mapped picture is made for, in cd/m². 500 suits a bright room; a dark one takes 100 to 200. Takes effect from the next video."
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmsdrgamma"
++#: System/settings/settings.xml
++msgctxt "#64046"
++msgid "Target gamma"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmsdrgamma"
++#: System/settings/settings.xml
++msgctxt "#64047"
++msgid "The gamma of the mapped picture, 1.8 to 2.4. 2.4 is the BT.1886 of a dark room, which is what the mapping is made for; a bright room takes 2.2, or 1.8 where daylight falls on the screen. Takes effect from the next video."
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmsdrgamut"
++#: System/settings/settings.xml
++msgctxt "#64048"
++msgid "Target colour gamut"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmsdrgamut"
++#: System/settings/settings.xml
++msgctxt "#64049"
++msgid "The gamut that the mapped picture is made for: BT.709 leaves the colours of an SDR picture as they are; BT.2020 and DCI-P3 (D65) make a wider gamut of them, which the display is then to be locked to, as the output does not say which gamut its SDR picture has. Takes effect from the next video."
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmsdrcurve"
++#: System/settings/settings.xml
++msgctxt "#64050"
++msgid "Tone curve"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmsdrcurve"
++#: System/settings/settings.xml
++msgctxt "#64051"
++msgid "The curve that maps the picture: BT.2390 as Dolby Vision maps it, BT.2390 with libplacebo's knee, or the spline of the ITU's reference display. Takes effect from the next video."
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmsdrrecovery"
++#: System/settings/settings.xml
++msgctxt "#64052"
++msgid "Contrast recovery"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmsdrrecovery"
++#: System/settings/settings.xml
++msgctxt "#64053"
++msgid "How much of the contrast that the frame-by-frame mapping takes from a dark scene is given back to it, in percent. 0 leaves the frame as the curve maps it, which is what the mapping is made for; 20 keeps most of the life of a night scene. Takes effect from the next video."
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmhdr"
++#: System/settings/settings.xml
++msgctxt "#64054"
++msgid "Map every frame to HDR"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmhdr"
++#: System/settings/settings.xml
++msgctxt "#64055"
++msgid "The picture of every HDR video is measured frame by frame and mapped to the peak and the gamut chosen below: an HDR10 output whose picture follows what the video shows, frame by frame, where its own metadata say less. While this is on, it takes the place of Dolby Vision output, HDR10 output and Kodi's own tone mapping."
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmhdrpeak"
++#: System/settings/settings.xml
++msgctxt "#64056"
++msgid "Target display peak"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmhdrpeak"
++#: System/settings/settings.xml
++msgctxt "#64057"
++msgid "The peak that the mapped picture is made for, in cd/m², where the display's own peak is not taken: 800 suits a bright room. Takes effect from the next video."
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmhdrgamut"
++#: System/settings/settings.xml
++msgctxt "#64058"
++msgid "Target colour gamut"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmhdrgamut"
++#: System/settings/settings.xml
++msgctxt "#64059"
++msgid "The gamut that the mapped picture is made for: that of the display, or a wider one where its screen shows it. Takes effect from the next video."
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmhdrcurve"
++#: System/settings/settings.xml
++msgctxt "#64060"
++msgid "Tone curve"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmhdrcurve"
++#: System/settings/settings.xml
++msgctxt "#64061"
++msgid "The curve that maps the picture: BT.2390 as Dolby Vision maps it, BT.2390 with libplacebo's knee, or the spline of the ITU's reference display. Takes effect from the next video."
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmhdrrecovery"
++#: System/settings/settings.xml
++msgctxt "#64062"
++msgid "Contrast recovery"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmhdrrecovery"
++#: System/settings/settings.xml
++msgctxt "#64063"
++msgid "How much of the contrast that the frame-by-frame mapping takes from a dark scene is given back to it, in percent. 0 leaves the frame as the curve maps it, which is what the mapping is made for; 20 keeps most of the life of a night scene. Takes effect from the next video."
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesqualitypreset"
++#: System/settings/settings.xml
++msgctxt "#64064"
++msgid "Picture quality mode"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesqualitypreset"
++#: System/settings/settings.xml
++msgctxt "#64065"
++msgid "How much of the graphics card's power is spent on the picture: Standard keeps a small card in step with the film, High spends more of a faster one, and Ultra takes a card of its own. Standard is what Hades plays without this setting."
++msgstr ""
++
++#. Hades: quality preset option 0 of "videoscreen.hadesqualitypreset"
++#: System/settings/settings.xml
++msgctxt "#64066"
++msgid "Standard"
++msgstr ""
++
++#. Hades: quality preset option 1 of "videoscreen.hadesqualitypreset"
++#: System/settings/settings.xml
++msgctxt "#64067"
++msgid "High"
++msgstr ""
++
++#. Hades: quality preset option 2 of "videoscreen.hadesqualitypreset"
++#: System/settings/settings.xml
++msgctxt "#64068"
++msgid "Ultra"
++msgstr ""
++
++#. Hades: setting label "videoscreen.hadesdtmfastmode"
++#: System/settings/settings.xml
++msgctxt "#64069"
++msgid "Fast mode"
++msgstr ""
++
++#. Hades: setting help "videoscreen.hadesdtmfastmode"
++#: System/settings/settings.xml
++msgctxt "#64070"
++msgid "Optimises frame-by-frame dynamic tone mapping for lower-powered GPUs while keeping the full Dolby Vision enhancement layer (FEL) and ETSI GS CCM 001 composition: uses matrix gamut mapping instead of the 3D gamut table, 16-bit half-float rendering buffers, bilinear chroma upscaling on both Dolby Vision and HDR10/HDR10+/HLG, fidelity step-down level 3 on Dolby Vision reconstruction, and subsampled every-other-frame GPU L1 measurement. Does nothing while frame-by-frame dynamic tone mapping is off; takes effect from the next video."
++msgstr ""
++
++#. Hades: fast mode option 0 of "videoscreen.hadesdtmfastmode"
++#: System/settings/settings.xml
++msgctxt "#64071"
++msgid "Off"
++msgstr ""
++
++#. Hades: fast mode option 1 of "videoscreen.hadesdtmfastmode"
++#: System/settings/settings.xml
++msgctxt "#64072"
++msgid "Fast, no enhancement layer"
++msgstr ""
++
++#. Hades: fast mode option 2 of "videoscreen.hadesdtmfastmode"
++#: System/settings/settings.xml
++msgctxt "#64073"
++msgid "Fast, full enhancement layer"
++msgstr ""
++
++#. Hades: label of the category "picturequality" (System)
++#: system/settings/settings.xml
++msgctxt "#64077"
++msgid "Picture quality & dynamic tone mapping"
++msgstr ""
++
++#. Hades: help of the category "picturequality" (System)
++#: system/settings/settings.xml
++msgctxt "#64078"
++msgid "Quality preset, fast mode, and frame-by-frame dynamic tone mapping to SDR or HDR."
++msgstr ""
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 354a6d0..22b5a5e 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -3835,6 +3835,286 @@
+         </setting>
+       </group>
+     </category>
++    <category id="picturequality" label="64077" help="64078">
++      <group id="1" label="64041">
++        <setting id="videoscreen.hadesqualitypreset" type="integer" label="64064" help="64065">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>1</level>
++          <default>0</default>
++          <constraints>
++            <options>
++              <option label="64066">0</option>
++              <option label="64067">1</option>
++              <option label="64068">2</option>
++            </options>
++          </constraints>
++          <control type="spinner" format="string" />
++        </setting>
++        <setting id="videoscreen.hadesdtmfast" type="boolean" label="64069" help="64070">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>1</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
++        <setting id="videoscreen.hadesdtmfastmode" type="integer" label="64069" help="64070">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <visible>false</visible>
++          <level>1</level>
++          <default>0</default>
++          <constraints>
++            <options>
++              <option label="64071">0</option>
++              <option label="64072">1</option>
++              <option label="64073">2</option>
++            </options>
++          </constraints>
++          <control type="spinner" format="string" />
++        </setting>
++        <setting id="videoscreen.hadesdtmcurvetaken" type="boolean">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <visible>false</visible>
++          <level>1</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
++      </group>
++      <!-- Hades: frame-by-frame dynamic tone mapping: one of the two branches at most. The
++           pictures of every HDR video are measured on the GPU and mapped to the target chosen
++           here, whatever the display takes; while one is on, it takes the place of native Dolby
++           Vision output, HDR10 output and Kodi's own tone mapping -->
++      <group id="2" label="64040">
++        <setting id="videoscreen.hadesdtmsdr" type="boolean" label="64042" help="64043">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdtmhdr" operator="is">false</dependency>
++          </dependencies>
++          <level>1</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
++        <setting id="videoscreen.hadesdtmsdrwhite" type="integer" parent="videoscreen.hadesdtmsdr" label="64044" help="64045">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdtmsdr" operator="is">true</dependency>
++          </dependencies>
++          <level>2</level>
++          <default>500</default>
++          <constraints>
++            <minimum>100</minimum>
++            <step>10</step>
++            <maximum>1500</maximum>
++          </constraints>
++          <control type="spinner" format="string">
++            <formatlabel>59838</formatlabel>
++          </control>
++        </setting>
++        <setting id="videoscreen.hadesdtmsdrgamma" type="number" parent="videoscreen.hadesdtmsdr" label="64046" help="64047">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdtmsdr" operator="is">true</dependency>
++          </dependencies>
++          <level>2</level>
++          <default>2.4</default>
++          <constraints>
++            <minimum>1.8</minimum>
++            <step>0.1</step>
++            <maximum>2.4</maximum>
++          </constraints>
++          <control type="spinner" format="number" />
++        </setting>
++        <setting id="videoscreen.hadesdtmsdrgamut" type="integer" parent="videoscreen.hadesdtmsdr" label="64048" help="64049">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdtmsdr" operator="is">true</dependency>
++          </dependencies>
++          <level>2</level>
++          <default>2</default>
++          <constraints>
++            <options>
++              <option label="59842">1</option>
++              <option label="59841">0</option>
++              <option label="59843">2</option>
++            </options>
++          </constraints>
++          <control type="spinner" format="string" />
++        </setting>
++        <setting id="videoscreen.hadesdtmsdrcurve" type="integer" parent="videoscreen.hadesdtmsdr" label="64050" help="64051">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdtmsdr" operator="is">true</dependency>
++          </dependencies>
++          <level>2</level>
++          <default>0</default>
++          <constraints>
++            <options>
++              <option label="59847">1</option>
++              <option label="59846">0</option>
++              <option label="61460">2</option>
++            </options>
++          </constraints>
++          <control type="spinner" format="string" />
++        </setting>
++        <setting id="videoscreen.hadesdtmsdrrecovery" type="integer" parent="videoscreen.hadesdtmsdr" label="64052" help="64053">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdtmsdr" operator="is">true</dependency>
++          </dependencies>
++          <level>2</level>
++          <default>0</default>
++          <constraints>
++            <minimum>0</minimum>
++            <step>5</step>
++            <maximum>50</maximum>
++          </constraints>
++          <control type="spinner" format="integer" />
++        </setting>
++        <setting id="videoscreen.hadesdtmhdr" type="boolean" label="64054" help="64055">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdtmsdr" operator="is">false</dependency>
++          </dependencies>
++          <level>1</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
++        <setting id="videoscreen.hadesdtmhdrpeak" type="integer" parent="videoscreen.hadesdtmhdr" label="64056" help="64057">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdtmhdr" operator="is">true</dependency>
++          </dependencies>
++          <level>2</level>
++          <default>800</default>
++          <constraints>
++            <minimum>200</minimum>
++            <step>50</step>
++            <maximum>4000</maximum>
++          </constraints>
++          <control type="spinner" format="string">
++            <formatlabel>59838</formatlabel>
++          </control>
++        </setting>
++        <setting id="videoscreen.hadesdtmhdrgamut" type="integer" parent="videoscreen.hadesdtmhdr" label="64058" help="64059">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdtmhdr" operator="is">true</dependency>
++          </dependencies>
++          <level>2</level>
++          <default>1</default>
++          <constraints>
++            <options>
++              <option label="59842">1</option>
++              <option label="59841">0</option>
++            </options>
++          </constraints>
++          <control type="spinner" format="string" />
++        </setting>
++        <setting id="videoscreen.hadesdtmhdrcurve" type="integer" parent="videoscreen.hadesdtmhdr" label="64060" help="64061">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdtmhdr" operator="is">true</dependency>
++          </dependencies>
++          <level>2</level>
++          <default>0</default>
++          <constraints>
++            <options>
++              <option label="59847">1</option>
++              <option label="59846">0</option>
++              <option label="61460">2</option>
++            </options>
++          </constraints>
++          <control type="spinner" format="string" />
++        </setting>
++        <setting id="videoscreen.hadesdtmhdrrecovery" type="integer" parent="videoscreen.hadesdtmhdr" label="64062" help="64063">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadesdtmhdr" operator="is">true</dependency>
++          </dependencies>
++          <level>2</level>
++          <default>0</default>
++          <constraints>
++            <minimum>0</minimum>
++            <step>5</step>
++            <maximum>50</maximum>
++          </constraints>
++          <control type="spinner" format="integer" />
++        </setting>
++      </group>
++    </category>
+     <category id="dolbyvision" label="63700" help="63701">
+       <group id="1" label="61104">
+       <setting id="videoscreen.hadesdvnative" type="boolean" label="59830" help="59831">
+diff --git a/tools/dvbridge/dvbridge_measure.c b/tools/dvbridge/dvbridge_measure.c
+index af1ffa2..69f7981 100644
+--- a/tools/dvbridge/dvbridge_measure.c
++++ b/tools/dvbridge/dvbridge_measure.c
+@@ -68,6 +68,12 @@ static const char VERTEX[] = "#version 300 es\n"
+     "         + rgb(code(texelFetch(luma, ivec2(2 * c + 1, 2 * r + 1), 0).r), ch);\n"                         \
+     "  m *= 0.25;\n"                                                                                          \
+     "  return vec2(max(m.r, max(m.g, m.b)), min(m.r, min(m.g, m.b)));\n"                                      \
++    "}\n"                                                                                                     \
++    "vec2 block_fast(int c, int r) {\n"                                                                       \
++    "  vec2 ch = texelFetch(chroma, ivec2(c, r), 0).rg;\n"                                                    \
++    "  ch = vec2(code(ch.x), code(ch.y));\n"                                                                  \
++    "  vec3 m = rgb(code(texelFetch(luma, ivec2(2 * c, 2 * r), 0).r), ch);\n"                                 \
++    "  return vec2(max(m.r, max(m.g, m.b)), min(m.r, min(m.g, m.b)));\n"                                      \
+     "}\n"
+ 
+ #define HEAD                                                                                                   \
+@@ -79,6 +85,7 @@ static const char VERTEX[] = "#version 300 es\n"
+     "uniform sampler2D chroma;\n"                                                                             \
+     "uniform ivec4 geo; /* blocks_w, blocks_h, the window's first and end block columns */\n"                 \
+     "uniform int hlg; /* the picture is HLG, measured as ST 2084 (HLG sent as Dolby Vision) */\n"             \
++    "uniform int stride; /* 1: exact 2x2 block scan; >1: fast subsampled 1-tap scan */\n"                     \
+     "out vec4 o;\n"
+ 
+ /* rows: fragment (band b, block row r) */
+@@ -87,10 +94,27 @@ static const char ROWS[] = HEAD BLOCK
+     "  int b = int(gl_FragCoord.x), r = int(gl_FragCoord.y);\n"
+     "  int c0 = b * geo.x / 16, c1 = (b + 1) * geo.x / 16;\n"
+     "  float mx = 0.0, s = 0.0, mn = 2.0, all = 0.0;\n"
+-    "  for (int c = c0; c < c1; ++c) {\n"
+-    "    vec2 v = block(c, r);\n"
+-    "    all = max(all, v.x);\n"
+-    "    if (c >= geo.z && c < geo.w) { mx = max(mx, v.x); s += v.x; mn = min(mn, v.y); }\n"
++    "  if (stride <= 1) {\n"
++    "    for (int c = c0; c < c1; ++c) {\n"
++    "      vec2 v = block(c, r);\n"
++    "      all = max(all, v.x);\n"
++    "      if (c >= geo.z && c < geo.w) { mx = max(mx, v.x); s += v.x; mn = min(mn, v.y); }\n"
++    "    }\n"
++    "  } else {\n"
++    "    int n = 0;\n"
++    "    for (int c = c0; c < c1; c += stride) {\n"
++    "      vec2 v = block_fast(c, r);\n"
++    "      all = max(all, v.x);\n"
++    "      if (c >= geo.z && c < geo.w) { mx = max(mx, v.x); s += v.x; mn = min(mn, v.y); ++n; }\n"
++    "    }\n"
++    "    int w0 = max(c0, geo.z), w1 = min(c1, geo.w);\n"
++    "    int wlen = max(w1 - w0, 0);\n"
++    "    if (wlen > 0 && n == 0) {\n"
++    "      vec2 v = block_fast(w0, r);\n"
++    "      all = max(all, v.x);\n"
++    "      mx = v.x; s = v.x; mn = v.y; n = 1;\n"
++    "    }\n"
++    "    if (n > 0) s *= float(wlen) / float(n);\n"
+     "  }\n"
+     "  o = vec4(mx, s, mn, all);\n"
+     "}\n";
+@@ -100,7 +124,11 @@ static const char COLUMNS[] = HEAD BLOCK
+     "float band(int c, int k) {\n"
+     "  int r0 = k * geo.y / 8, r1 = (k + 1) * geo.y / 8;\n"
+     "  float all = 0.0;\n"
+-    "  for (int r = r0; r < r1; ++r) all = max(all, block(c, r).x);\n"
++    "  if (stride <= 1) {\n"
++    "    for (int r = r0; r < r1; ++r) all = max(all, block(c, r).x);\n"
++    "  } else {\n"
++    "    for (int r = r0; r < r1; r += stride) all = max(all, block_fast(c, r).x);\n"
++    "  }\n"
+     "  return all;\n"
+     "}\n"
+     "void main() {\n"
+@@ -120,7 +148,8 @@ struct slot {
+ 
+ struct dvbridge_measure {
+     GLuint programs[2], vertex_array;
+-    GLint geo[2], luma[2], chroma[2], hlg[2];
++    GLint geo[2], luma[2], chroma[2], hlg[2], stride[2];
++    bool fast;
+     struct slot slots[SLOTS];
+     unsigned next_order;
+     float *columns; /* (the column values in the order dvbridge_measured_raw has them) */
+@@ -189,6 +218,7 @@ struct dvbridge_measure *dvbridge_measure_create(void)
+             m->luma[i] = glGetUniformLocation(m->programs[i], "luma");
+             m->chroma[i] = glGetUniformLocation(m->programs[i], "chroma");
+             m->hlg[i] = glGetUniformLocation(m->programs[i], "hlg");
++            m->stride[i] = glGetUniformLocation(m->programs[i], "stride");
+         }
+     glGenVertexArrays(1, &m->vertex_array);
+     dvbridge_gl_state_restore(&state);
+@@ -212,6 +242,12 @@ void dvbridge_measure_destroy(struct dvbridge_measure *m)
+     free(m);
+ }
+ 
++void dvbridge_measure_set_fast(struct dvbridge_measure *m, bool fast)
++{
++    if (m)
++        m->fast = fast;
++}
++
+ void dvbridge_measure_reset(struct dvbridge_measure *m)
+ {
+     if (!m)
+@@ -303,6 +339,7 @@ bool dvbridge_measure_submit_ex(struct dvbridge_measure *m, unsigned luma, unsig
+             glUniform1i(m->chroma[i], 1);
+             glUniform4i(m->geo[i], bw, bh, window[0], window[1]);
+             glUniform1i(m->hlg[i], hlg ? 1 : 0);
++            glUniform1i(m->stride[i], m->fast ? 4 : 1);
+             glBindFramebuffer(GL_FRAMEBUFFER, s->framebuffers[i]);
+             glViewport(0, 0, size[i][0], size[i][1]);
+             glDrawArrays(GL_TRIANGLES, 0, 3);
+diff --git a/tools/dvbridge/dvbridge_measure.h b/tools/dvbridge/dvbridge_measure.h
+index 3b7f166..d265e68 100644
+--- a/tools/dvbridge/dvbridge_measure.h
++++ b/tools/dvbridge/dvbridge_measure.h
+@@ -48,6 +48,10 @@ bool dvbridge_measure_submit_ex(struct dvbridge_measure *m, unsigned luma, unsig
+ unsigned dvbridge_measure_collect(struct dvbridge_measure *m,
+                                   void (*done)(const struct dvbridge_measured_raw *raw, uint64_t tag, void *context),
+                                   void *context);
++/* Hades: fast subsampled measurement (stride 4, 1-tap per 2x2 block) for DTM fast mode:
++ * reduces per-frame GPU texture fetches by ~16x while keeping dvbridge_measured_reduce() unbiased.
++ * Off by default (exact 2x2 ST 2094-10 scan). */
++void dvbridge_measure_set_fast(struct dvbridge_measure *m, bool fast);
+ /* What is in flight is dropped (a seek, a new stream) */
+ void dvbridge_measure_reset(struct dvbridge_measure *m);
+ 
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 7e90858..6caa077 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -372,6 +372,8 @@ bool dvbridge_hdr10_mapping_valid(const struct dvbridge_hdr10_mapping *m)
+     if (m->target != DVBRIDGE_HDR10_TARGET_HDR10 &&
+         (m->target != DVBRIDGE_HDR10_TARGET_SDR || dvbridge_sdr_primaries(m) == PL_COLOR_PRIM_UNKNOWN))
+         return false;
++    if (!(m->contrast_recovery >= 0.0f && m->contrast_recovery <= 1.0f))
++        return false;
+     if (m->source_known) {
+         for (int i = 0; i < 8; ++i)
+             if (!(m->source_xy[i] > 0.0f && m->source_xy[i] < 1.0f))
+diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
+index cc9e1e9..76cdf76 100644
+--- a/tools/dvbridge/dvbridge_placebo.h
++++ b/tools/dvbridge/dvbridge_placebo.h
+@@ -138,7 +138,8 @@ enum dvbridge_sdr_target {
+ /* Hades: the white of a custom SDR target, cd/m2, and its gammas: the pure powers that libplacebo has as the
+  * EOTF of an SDR signal (PL_COLOR_TRC_GAMMA18 to _GAMMA28), 2.4 being BT.1886's of the reference */
+ #define DVBRIDGE_SDR_WHITE_MIN 20.0f
+-#define DVBRIDGE_SDR_WHITE_MAX 500.0f
++/* Hades: custom SDR target white ceiling extended to 1500 nits for high-brightness TVs */
++#define DVBRIDGE_SDR_WHITE_MAX 1500.0f
+ #define DVBRIDGE_SDR_GAMMA_MIN 1.8f
+ #define DVBRIDGE_SDR_GAMMA_MAX 2.8f
+ struct dvbridge_hdr10_mapping {
+@@ -184,6 +185,10 @@ struct dvbridge_hdr10_mapping {
+      * value of the picture. DVBRIDGE_TRIMS_OFF_UNSAID where nothing sets it: nothing looked for,
+      * nothing said, as before, bit for bit. */
+     int trims_off;
++
++    /* Projector DTM extensions */
++    bool dynamic_target;             /* enable dynamic virtual peak scaling */
++    float contrast_recovery;         /* 0.0f (off) to 1.0f (strong) */
+ };
+ /* Hades: why the trim pass of a mapping is not drawn (dvbridge_hdr10_mapping::trims_off) */
+ enum {
+@@ -211,6 +216,8 @@ static inline bool dvbridge_hdr10_mapping_same(const struct dvbridge_hdr10_mappi
+     if (a->peak != b->peak || a->gamut != b->gamut || a->curve != b->curve ||
+         a->target != b->target || a->source_known != b->source_known || a->black != b->black ||
+         a->gamma22 != b->gamma22 || a->gamma != b->gamma || a->trims != b->trims ||
++        a->dynamic_target != b->dynamic_target ||
++        a->contrast_recovery != b->contrast_recovery ||
+         a->trims_off != b->trims_off)
+         return false;
+     for (int i = 0; i < 8; ++i)
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index f4f3e3d..86c4c4a 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -226,6 +226,9 @@ struct dvbridge_renderer {
+     bool legacy_composer;
+     /* Hades: the MMR of the chroma with a table per axis (dvbridge_render_use_mmr_table()) */
+     bool mmr_table;
++    /* Hades: DTM fast mode (dvbridge_render_set_fast_mode()): 16-bit half-float FBO precision
++     * and bilinear chroma upscaling on plain HDR10/HDR10+/HLG pictures */
++    bool fast_mode;
+     /* Hades: the transfer of the base layer (dvbridge_render_set_base_transfer(), DVBRIDGE_BASE_*); the
+      * last render of a picture whose base layer is not in PQ was not composed (base_refused: its
+      * transfer, else DVBRIDGE_BASE_PQ) */
+@@ -1799,7 +1802,11 @@ static bool render_source(struct dvbridge_renderer *r, const struct pl_frame *so
+                                    geometry.x, geometry.y, margins, &luma);
+         r->pack_w = geometry.width;
+         r->pack_h = geometry.height;
+-    } else
++    } else if (composed_luma && chroma && r->step >= 3 && !r->ipt)
++        ok = dvbridge_source_rows_linear(r->source_packer, &r->source_params, chroma,
++                                         geometry.source_width, geometry.source_height, geometry.x,
++                                         geometry.y, margins, r->all_rows);
++    else
+         ok = composed_luma && chroma &&
+              dvbridge_source_rows(r->source_packer, &r->source_params, chroma,
+                                   geometry.source_width, geometry.source_height, geometry.x,
+@@ -2059,8 +2066,12 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+         hlg_to_pq(&image, &target);
+     // Own exact PQ-zero borders below (base_params(): PL_CLEAR_SKIP). Do not translate an sRGB clear
+     // color through the output transfer function or clear a full-raster frame twice.
++    /* Hades: when native DV frames with GUI/subtitles switch to converted transport because the
++     * GPU cannot keep up (gui_converted), also step down composed chroma upscaling to bilinear
++     * (level 3) instead of 2-pass Lanczos so 4K60 styled subtitles stay within the 16.7 ms budget. */
+     bool ccm_composed = false;
+-    struct pl_render_params params = base_params(r, &ccm_composed, r->step);
++    const int step = r->gui_converted && r->step < 3 ? 3 : r->step;
++    struct pl_render_params params = base_params(r, &ccm_composed, step);
+     params.min_fbo_precision = 32;
+     unsigned margins[4];
+     if (!dvbridge_active_area(r->pending, margins)) {
+@@ -2597,8 +2608,9 @@ bool dvbridge_render_hdr10_mapping(struct dvbridge_renderer *r,
+         r->hdr10_mapping = *mapping;
+     else
+         r->hdr10_mapping = (struct dvbridge_hdr10_mapping){0};
+-    /* Hades: its gamut mapping table, made ahead while nothing waits for it */
+-    if (r->hdr10_mapping.enabled)
++    /* Hades: its gamut mapping table, made ahead while nothing waits for it (skipped in DTM
++     * fast mode, which uses matrix gamut mapping without a 3D LUT) */
++    if (r->hdr10_mapping.enabled && !r->fast_mode)
+         gamut_ahead_start(r, &r->hdr10_mapping);
+     return valid;
+ }
+@@ -2703,6 +2715,12 @@ static void map_to_display(struct dvbridge_renderer *r, const struct dvbridge_hd
+                            const struct dvbridge_level1 *level1)
+ {
+     dvbridge_display_mapping(m, gamut_table_size(r), source, target, params, level1);
++    if (r->fast_mode) {
++        /* Hades: DTM fast mode folds gamut mapping into the linear matrix (saturation) instead of
++         * sampling the 24 MiB 3D perceptual LUT, avoiding L3 cache thrashing on entry iGPUs. */
++        params->gamut_mapping = &pl_gamut_map_saturation;
++        return;
++    }
+     /* Hades: the gamut mapping table made ahead, where it is the one this mapping needs (the same
+      * table, byte for byte: libplacebo makes it otherwise, as before) */
+     params->gamut_table_source = &r->gamut_source;
+@@ -3636,7 +3654,8 @@ static bool plain_color(struct dvbridge_color *out, const struct dvbridge_plain
+ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *source,
+                          const void *metadata, size_t bytes, double pts, double el_pts,
+                          struct dvbridge_view view, int width, int height,
+-                         const struct dvbridge_plain *plain)
++                         const struct dvbridge_plain *plain,
++                         const struct dvbridge_level1 *measured_l1)
+ {
+     /* Hades: (why nothing is drawn, for the log: dvbridge_render_refused(), dvbridge_render_not_drawn()) */
+     r->refused = NULL;
+@@ -3712,9 +3731,13 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+      * the memory, and it is not as good: stored in one by a software renderer, the picture came
+      * out up to half a code of 1023 below this one (the values were cut off, not rounded).
+      * Hades: or the codes of a 10-bit target in full range (dvbridge_render_hdr10_store()) */
+-    pl_fmt fmt = codes ? hdr10_codes_format(r->gpu)
+-                                : pl_find_fmt(r->gpu, PL_FMT_FLOAT, 4, 32, 32,
+-                                              PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
++    pl_fmt fmt = codes ? hdr10_codes_format(r->gpu) : NULL;
++    if (!fmt && r->fast_mode && !tunnel)
++        fmt = pl_find_fmt(r->gpu, PL_FMT_FLOAT, 4, 16, 16,
++                          PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
++    if (!fmt && !codes)
++        fmt = pl_find_fmt(r->gpu, PL_FMT_FLOAT, 4, 32, 32,
++                          PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
+     if (!fmt) {
+         r->not_drawn = "the GPU has no format to draw the picture into (32-bit float, or the 10-bit codes)";
+         return false;
+@@ -3774,9 +3797,11 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         sdr_map.inverse_tone_mapping = false;
+         sdr_map.gamut_expansion = false;
+     }
+-    /* (the levels step down the reconstruction: a plain picture has none) */
++    /* (the levels step down the reconstruction; in DTM fast mode, plain HDR10/HDR10+/HLG also
++     * steps down chroma upscaling to hardware bilinear, and FBO precision drops to 16-bit float) */
+     bool ccm_composed = false;
+-    struct pl_render_params params = base_params(r, &ccm_composed, plain ? 0 : r->step);
++    const int step = plain ? (r->fast_mode ? 1 : 0) : r->step;
++    struct pl_render_params params = base_params(r, &ccm_composed, step);
+     params.min_fbo_precision = 32;
+     /* Hades: at the last step-down level, a picture shown smaller than it is (an eye of a 3D video, a 3840x2160
+      * picture on a smaller output) is decoded and scaled down through textures of half floats instead of floats:
+@@ -3787,9 +3812,11 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+      * layer, mapped to SDR, into 960x1080 and 1920x1080, the largest difference does not change (30 to 170 codes
+      * of 1023, the bilinear chroma of level 3), 1 to 12 % more of the pixels differ from level 0, nearly all by
+      * one code, and the PSNR against level 0 goes from 68.0-69.6 to 66.7-68.9 dB. Never at another level, nor
+-     * into the tunnel, nor for a picture drawn at its size or larger. */
+-    if (!plain && !tunnel && r->step >= DVBRIDGE_STEP_LEVELS - 1 &&
+-        (view.dst_width < view.src_x1 - view.src_x0 || view.dst_height < view.src_y1 - view.src_y0))
++     * into the tunnel, nor for a picture drawn at its size or larger (unless DTM fast mode is active). */
++    if (!tunnel && (r->fast_mode ||
++                    (!plain && r->step >= DVBRIDGE_STEP_LEVELS - 1 &&
++                     (view.dst_width < view.src_x1 - view.src_x0 ||
++                      view.dst_height < view.src_y1 - view.src_y0))))
+         params.min_fbo_precision = 16;
+     /* (a plain picture is no Dolby Vision one: libplacebo looks at this only for one) */
+     if (plain)
+@@ -3837,8 +3864,10 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     struct vivid_pass vivid_pass = {0};
+     if (r->hdr10_mapping.enabled) {
+         struct dvbridge_level1 level1;
++        const struct dvbridge_level1 *l1 =
++            measured_l1 ? measured_l1 : level1_noted(r, metadata, bytes, &level1);
+         map_to_display(r, &r->hdr10_mapping, &image.color, &target.color, &mapping,
+-                       level1_noted(r, metadata, bytes, &level1));
++                       l1);
+         /* Hades: a plain PQ picture with HDR10+ metadata: guided by them (dvbridge_hdr10plus_map.h) */
+         if (plain && !plain->hlg)
+             map_hdr10plus(r, &r->hdr10_mapping, &image.color, &mapping, &plain->hdr10plus, false);
+@@ -4059,23 +4088,23 @@ bool dvbridge_render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *s
+     r->lut_tried = false;
+     r->lut_applied = false;
+     r->hdr10_ready = render_hdr10(r, source, metadata, bytes, pts, el_pts, view, width, height,
+-                                  NULL);
++                                  NULL, NULL);
+     /* Hades: without the 3D LUT where a render with it failed */
+     if (lut_retry(r, r->hdr10_ready)) {
+         r->hdr10_ready = render_hdr10(r, source, metadata, bytes, pts, el_pts, view, width, height,
+-                                      NULL);
++                                      NULL, NULL);
+         lut_kept(r, r->hdr10_ready);
+     }
+     /* Hades: with the standard gamut table where the finer one could not be made */
+     if (gamut_table_retry(r, fine, r->hdr10_ready)) {
+         r->hdr10_ready = render_hdr10(r, source, metadata, bytes, pts, el_pts, view, width, height,
+-                                      NULL);
++                                      NULL, NULL);
+         gamut_table_kept(r, r->hdr10_ready);
+     }
+     /* Hades: without the trim pass where it could not be drawn */
+     if (trim_retry(r, r->hdr10_ready)) {
+         r->hdr10_ready = render_hdr10(r, source, metadata, bytes, pts, el_pts, view, width, height,
+-                                      NULL);
++                                      NULL, NULL);
+         trim_kept(r, r->hdr10_ready);
+     }
+     restore_gl_state(&state);
+@@ -4091,7 +4120,8 @@ bool dvbridge_render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *s
+ 
+ bool dvbridge_render_plain(struct dvbridge_renderer *r, const struct pl_frame *source,
+                           const struct dvbridge_plain *plain, struct dvbridge_view view,
+-                          int width, int height)
++                          int width, int height,
++                          const struct dvbridge_level1 *measured_l1)
+ {
+     if (!r || !plain)
+         return false;
+@@ -4105,24 +4135,24 @@ bool dvbridge_render_plain(struct dvbridge_renderer *r, const struct pl_frame *s
+     r->lut_tried = false;
+     r->lut_applied = false;
+     r->plain_vivid_tried = false;
+-    r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++    r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain, measured_l1);
+     /* Fallback without HDR Vivid Ch 9/10 shader if the GPU failed to compile/run it */
+     if (plain_vivid_retry(r, r->hdr10_ready)) {
+-        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain, measured_l1);
+         plain_vivid_kept(r, r->hdr10_ready);
+     }
+     /* Hades: without the 3D LUT where a render with it failed (first: a failure of the upscaler's shaders is then
+      * found by the render without the LUT, which fails too, and the LUT is kept) */
+     if (lut_retry(r, r->hdr10_ready)) {
+-        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain, measured_l1);
+         lut_kept(r, r->hdr10_ready);
+     }
+     /* Hades: without the upscaler's shaders where a render with them failed */
+     if (upscale_retry(r, r->hdr10_ready))
+-        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain, measured_l1);
+     /* Hades: with the standard gamut table where the finer one could not be made */
+     if (gamut_table_retry(r, fine, r->hdr10_ready)) {
+-        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++        r->hdr10_ready = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain, measured_l1);
+         gamut_table_kept(r, r->hdr10_ready);
+     }
+     restore_gl_state(&state);
+@@ -4286,13 +4316,12 @@ unsigned int dvbridge_render_step_levels(const struct dvbridge_renderer *r, bool
+      * (no conversion of its pixels): the last of the levels, and no loss of fidelity. Measured in
+      * delta E ITP over I, P and T of every pixel of profile 7 pictures, the composer's YCbCr is as
+      * close to the picture as IPT or closer, however a display fills in a pair's right pixel */
+-    const bool ipt = r && r->source && r->ipt_wanted && dvbridge_source_can_ipt(r->source_packer) &&
+-                     r->source_params.affine;
+     if (residual)
+-        return r && r->source ? (ipt ? 0xfu : 0x7u) : 0xfu;
+-    /* Hades: the source transport scales up no composed plane (its last picture went out so) */
++        return 0xfu;
++    /* Hades: level 3 switches source transport 4:2:2 chroma upscaling to 2-tap bilinear for
++     * both IPT and non-IPT source transport */
+     if (r && r->source)
+-        return ipt ? 0x9u : 0x1u;
++        return 0x9u;
+     return r && !r->legacy_composer ? 0x9u : 0x3u;
+ }
+ 
+@@ -4307,6 +4336,12 @@ void dvbridge_render_use_ccm_composer(struct dvbridge_renderer *r, bool use)
+         r->legacy_composer = !use;
+ }
+ 
++void dvbridge_render_set_fast_mode(struct dvbridge_renderer *r, bool fast)
++{
++    if (r)
++        r->fast_mode = fast;
++}
++
+ void dvbridge_render_set_base_transfer(struct dvbridge_renderer *r, int transfer)
+ {
+     if (r)
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index de96b61..5518a54 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -255,7 +255,8 @@ bool dvbridge_render_lut_applied(const struct dvbridge_renderer *renderer);
+ bool dvbridge_render_lut_failed(const struct dvbridge_renderer *renderer);
+ bool dvbridge_render_plain(struct dvbridge_renderer *renderer, const struct pl_frame *source,
+                           const struct dvbridge_plain *plain, struct dvbridge_view view,
+-                          int width, int height);
++                          int width, int height,
++                          const struct dvbridge_level1 *measured_l1);
+ /* The texture of the last dvbridge_render_hdr10() when it succeeded, or NULL. It goes to the
+  * output with dvbridge_gl_copy(). */
+ pl_tex dvbridge_render_hdr10_texture(const struct dvbridge_renderer *renderer);
+@@ -334,6 +335,10 @@ enum dvbridge_gamut_table_size {
+     DVBRIDGE_GAMUT_TABLE_FINE = 1,
+ };
+ void dvbridge_render_set_gamut_table(struct dvbridge_renderer *renderer, int table);
++/* Hades: fast mode for DTM conversion/plain rendering (render_hdr10()): uses 16-bit half-float
++ * FBO precision (halving GPU render bandwidth) and bilinear chroma upscaling on plain
++ * HDR10/HDR10+/HLG pictures as well as stepped-down Dolby Vision. Off by default. */
++void dvbridge_render_set_fast_mode(struct dvbridge_renderer *renderer, bool fast);
+ struct dvbridge_gamut_table {
+     int asked;              /* DVBRIDGE_GAMUT_TABLE_* */
+     int used;               /* the one the mapping took */
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index b8b4d08..312cdc0 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -70,6 +70,27 @@ static void place(int parity, double shift, int weights[DVBRIDGE_SOURCE_TAPS], i
+     *first += (int)base;
+ }
+ 
++/* Hades: 2-tap bilinear chroma filter for fidelity step-down level 3 */
++static void place_linear(int parity, double shift, int weights[DVBRIDGE_SOURCE_TAPS], int *first,
++                         int *taps)
++{
++    const double t = (parity - 0.5 - shift) / 2.0;
++    const double base = floor(t + 1e-9);
++    const double f = t - base;
++    memset(weights, 0, DVBRIDGE_SOURCE_TAPS * sizeof(*weights));
++    *first = (int)base;
++    if (f < 1e-9) {
++        *taps = 1;
++        weights[0] = 1 << DVBRIDGE_SOURCE_WEIGHT_BITS;
++        return;
++    }
++    const int scale = 1 << DVBRIDGE_SOURCE_WEIGHT_BITS;
++    const int w1 = (int)llround(f * scale);
++    weights[0] = scale - w1;
++    weights[1] = w1;
++    *taps = 2;
++}
++
+ bool dvbridge_source_axis(int *table, int n, double start, double step, int stride, double centre,
+                           int sub, int a)
+ {
+@@ -358,6 +379,46 @@ static const char ROWS[] =
+     "    color = uvec4(c0, c1);\n"
+     "}\n";
+ 
++/* 2l. Hades: specialized 2-tap bilinear fragment form of pass 2 for fidelity step-down level 3
++ * (span <= 3, taps <= 2, unrolled without v[13] register pressure or compute barriers). */
++static const char ROWS_LINEAR[] =
++    "#version 300 es\n"
++    "precision highp float;\n"
++    "precision highp int;\n"
++    "uniform highp sampler2D chroma_plane;\n"
++    "uniform float chroma_read;\n"
++    "uniform int chroma_shift;\n"
++    "uniform int lo, span;\n"
++    "uniform int taps0, first0, taps1, first1, last_row, code_max;\n"
++    "uniform int weights0[12], weights1[12];\n"
++    "uniform ivec4 needed;\n"
++    "out uvec4 color;\n"
++    "void main()\n"
++    "{\n"
++    "    ivec2 q = ivec2(gl_FragCoord.xy);\n"
++    "    bool column = q.x >= needed.x && q.x < needed.y;\n"
++    "    bool even = column && 2 * q.y >= needed.z && 2 * q.y < needed.w;\n"
++    "    bool odd = column && 2 * q.y + 1 >= needed.z && 2 * q.y + 1 < needed.w;\n"
++    "    if (!even && !odd) {\n"
++    "        color = uvec4(0u);\n"
++    "        return;\n"
++    "    }\n"
++    "    ivec2 v0 = ivec2(floor(texelFetch(chroma_plane, ivec2(q.x, clamp(q.y + lo, 0, last_row)), 0).rg * chroma_read + 0.5));\n"
++    "    ivec2 v1 = span > 1 ? ivec2(floor(texelFetch(chroma_plane, ivec2(q.x, clamp(q.y + lo + 1, 0, last_row)), 0).rg * chroma_read + 0.5)) : v0;\n"
++    "    ivec2 v2 = span > 2 ? ivec2(floor(texelFetch(chroma_plane, ivec2(q.x, clamp(q.y + lo + 2, 0, last_row)), 0).rg * chroma_read + 0.5)) : v1;\n"
++    "    int o0 = first0 - lo, o1 = first1 - lo;\n"
++    "    ivec2 s0a = o0 == 0 ? v0 : (o0 == 1 ? v1 : v2);\n"
++    "    ivec2 s0b = o0 == 0 ? v1 : v2;\n"
++    "    ivec2 s1a = o1 == 0 ? v0 : (o1 == 1 ? v1 : v2);\n"
++    "    ivec2 s1b = o1 == 0 ? v1 : v2;\n"
++    "    int rnd = 1 << (chroma_shift - 1);\n"
++    "    ivec2 a0 = (weights0[0] * s0a + (taps0 > 1 ? weights0[1] * s0b : ivec2(0)) + rnd) >> chroma_shift;\n"
++    "    ivec2 a1 = (weights1[0] * s1a + (taps1 > 1 ? weights1[1] * s1b : ivec2(0)) + rnd) >> chroma_shift;\n"
++    "    uvec2 c0 = even ? uvec2(clamp(a0, ivec2(0), ivec2(code_max))) : uvec2(0u);\n"
++    "    uvec2 c1 = odd ? uvec2(clamp(a1, ivec2(0), ivec2(code_max))) : uvec2(0u);\n"
++    "    color = uvec4(c0, c1);\n"
++    "}\n";
++
+ /* 2c. Hades: pass 2 as a compute shader (dvbridge_source_compute_rows()), with the technique of the
+  * pack of YBLOD's Vulkan engine (yblod-engine-vk 2e7f9bbc85, "the CB1 contract pack from a shared
+  * chroma tile"): a workgroup of 32 x 4 invocations makes 32 columns by 8 fragment rows of pass 2,
+@@ -2024,7 +2085,8 @@ struct dvbridge_source_packer {
+     struct {
+         GLint chroma, chroma_read, chroma_shift, lo, span, taps0, first0, taps1, first1, last_row,
+             code_max, weights0, weights1, needed;
+-    } v;
++    } v, vl;
++    GLuint rows_linear;
+     /* Hades: a picture that is scaled (dvbridge_source_scale()): passes 1s, 2s and 3s and their
+      * uniforms (all three or none: without them a scaled picture goes converted, as before); the
+      * tables of the luma columns, the luma rows, the chroma columns and the chroma rows, and what they
+@@ -2305,6 +2367,7 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+     p->picture = link_with(TILED_VERTEX, PICTURE);
+     p->resite = link(RESITE);
+     p->rows = link(ROWS);
++    p->rows_linear = link(ROWS_LINEAR);
+     p->cover = link(COVER);
+     p->cover_drawn = p->cover ? glGetUniformLocation(p->cover, "drawn") : -1;
+     p->cover_active = p->cover ? glGetUniformLocation(p->cover, "active_rect") : -1;
+@@ -2344,6 +2407,10 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+         dvbridge_source_packer_destroy(p);
+         return NULL;
+     }
++    if (p->rows_linear && !locate(p->rows_linear, &p->vl.chroma, rows, COUNT(rows))) {
++        glDeleteProgram(p->rows_linear);
++        p->rows_linear = 0;
++    }
+     /* Hades: pass 8 and the form of pass 4 that takes its codes, after the rest, which they do not
+      * change: both or neither, so that a GPU that cannot make one of them has the packer it had
+      * before them (said once here; Kodi's log says it of a stream that would take them, through
+@@ -2597,6 +2664,7 @@ void dvbridge_source_packer_destroy(struct dvbridge_source_packer *p)
+     glDeleteProgram(p->picture);
+     glDeleteProgram(p->resite);
+     glDeleteProgram(p->rows);
++    glDeleteProgram(p->rows_linear);
+     glDeleteProgram(p->rows_compute);
+     glDeleteProgram(p->cover);
+     glDeleteProgram(p->cover_blocks);
+@@ -2712,12 +2780,26 @@ static bool end(const struct dvbridge_gl_state *state, bool ok)
+     return ok && glGetError() == GL_NO_ERROR;
+ }
+ 
+-bool dvbridge_source_rows(struct dvbridge_source_packer *p,
+-                          const struct dvbridge_source_params *params, unsigned chroma, int width,
+-                          int height, int x, int y, const unsigned margins[4], bool all)
++static bool rows_impl(struct dvbridge_source_packer *p, const struct dvbridge_source_params *params,
++                      unsigned chroma, int width, int height, int x, int y,
++                      const unsigned margins[4], bool all, bool linear)
+ {
+     if (!picture_fits(p, params, width, height, x, y, margins) || !chroma)
+         return false;
++    int htaps = params->htaps, hfirst = params->hfirst;
++    int hweights[DVBRIDGE_SOURCE_TAPS];
++    int vtaps[2] = {params->vtaps[0], params->vtaps[1]};
++    int vfirst[2] = {params->vfirst[0], params->vfirst[1]};
++    int vweights[2][DVBRIDGE_SOURCE_TAPS];
++    if (linear) {
++        if (htaps)
++            place_linear(0, params->shift_x, hweights, &hfirst, &htaps);
++        place_linear(0, params->shift_y, vweights[0], &vfirst[0], &vtaps[0]);
++        place_linear(1, params->shift_y, vweights[1], &vfirst[1], &vtaps[1]);
++    } else {
++        memcpy(hweights, params->hweights, sizeof(hweights));
++        memcpy(vweights, params->vweights, sizeof(vweights));
++    }
+     p->rows_made = false;
+     p->rows_ipt = false;
+     struct dvbridge_gl_state state;
+@@ -2733,54 +2815,58 @@ bool dvbridge_source_rows(struct dvbridge_source_packer *p,
+                            all ? 0 : (y0 > y ? y0 : y) - y,
+                            all ? height : (y1 < y + height ? y1 : y + height) - y};
+     unsigned chroma_in = chroma;
+-    if (params->htaps) {
++    if (htaps) {
+         if (!target(&p->resited, GL_RG32F, cw, ch))
+             return end(&state, false);
+         glUseProgram(p->resite);
+         bind(p, 0, chroma);
+         glUniform1i(p->h.chroma, 0);
+         glUniform1f(p->h.code_scale, (float)(1 << params->bits));
+-        glUniform1i(p->h.taps, params->htaps);
+-        glUniform1i(p->h.first, params->hfirst);
++        glUniform1i(p->h.taps, htaps);
++        glUniform1i(p->h.first, hfirst);
+         glUniform1i(p->h.last_col, cw - 1);
+-        glUniform1iv(p->h.weights, DVBRIDGE_SOURCE_TAPS, params->hweights);
++        glUniform1iv(p->h.weights, DVBRIDGE_SOURCE_TAPS, hweights);
+         glDrawArrays(GL_TRIANGLES, 0, 3);
+         chroma_in = p->resited.texture;
+     }
+     /* the rows of 4:2:0 that the filters of the two parities read, relative to row i: one fetch
+      * each in pass 2 */
+-    const int lo0 = params->vfirst[0], hi0 = params->vfirst[0] + params->vtaps[0];
+-    const int lo1 = params->vfirst[1], hi1 = params->vfirst[1] + params->vtaps[1];
++    const int lo0 = vfirst[0], hi0 = vfirst[0] + vtaps[0];
++    const int lo1 = vfirst[1], hi1 = vfirst[1] + vtaps[1];
+     const int lo = lo0 < lo1 ? lo0 : lo1, span = (hi0 > hi1 ? hi0 : hi1) - lo;
+     if (span < 1 || span > ROWS_SPAN)
+         return end(&state, false);
+     if (!target(&p->chroma, GL_RGBA16UI, cw, half))
+         return end(&state, false);
+     /* Hades: by the compute form (2c) where it is asked for and was made; where it fails (a GL error),
+-     * the rows are made again by pass 2 at once, and 2c is not tried again on this GPU */
+-    bool compute = p->compute_rows && p->rows_compute && !p->compute_failed;
++     * the rows are made again by pass 2 at once, and 2c is not tried again on this GPU. At step-down
++     * level 3 (linear), use the lightweight 2-tap raster fragment pass without SLM/barrier overhead. */
++    bool compute = !linear && p->compute_rows && p->rows_compute && !p->compute_failed;
++    const bool fast_linear =
++        linear && p->rows_linear && span <= 3 && vtaps[0] <= 2 && vtaps[1] <= 2;
+     for (;;) {
+-        glUseProgram(compute ? p->rows_compute : p->rows);
++        glUseProgram(compute ? p->rows_compute : (fast_linear ? p->rows_linear : p->rows));
+         bind(p, 0, chroma_in);
+         /* (the uniforms of pass 2, in their order: of either program) */
+-        const GLint *const u = compute ? &p->vc.chroma : &p->v.chroma;
++        const GLint *const u = compute ? &p->vc.chroma
++                                       : (fast_linear ? &p->vl.chroma : &p->v.chroma);
+         enum { CHROMA, CHROMA_READ, CHROMA_SHIFT, LO, SPAN, TAPS0, FIRST0, TAPS1, FIRST1, LAST_ROW,
+                CODE_MAX, WEIGHTS0, WEIGHTS1, NEEDED };
+         glUniform1i(u[CHROMA], 0);
+-        glUniform1f(u[CHROMA_READ], params->htaps ? 1.0f : (float)(1 << params->bits));
++        glUniform1f(u[CHROMA_READ], htaps ? 1.0f : (float)(1 << params->bits));
+         glUniform1i(u[CHROMA_SHIFT], DVBRIDGE_SOURCE_WEIGHT_BITS +
+-                                         (params->htaps ? DVBRIDGE_SOURCE_FRAC_BITS : 0));
++                                         (htaps ? DVBRIDGE_SOURCE_FRAC_BITS : 0));
+         glUniform1i(u[LAST_ROW], ch - 1);
+         glUniform1i(u[CODE_MAX], params->code_max);
+         glUniform4i(u[NEEDED], needed[0], needed[1], needed[2], needed[3]);
+         glUniform1i(u[LO], lo);
+         glUniform1i(u[SPAN], span);
+-        glUniform1i(u[TAPS0], params->vtaps[0]);
+-        glUniform1i(u[FIRST0], params->vfirst[0]);
+-        glUniform1i(u[TAPS1], params->vtaps[1]);
+-        glUniform1i(u[FIRST1], params->vfirst[1]);
+-        glUniform1iv(u[WEIGHTS0], DVBRIDGE_SOURCE_TAPS, params->vweights[0]);
+-        glUniform1iv(u[WEIGHTS1], DVBRIDGE_SOURCE_TAPS, params->vweights[1]);
++        glUniform1i(u[TAPS0], vtaps[0]);
++        glUniform1i(u[FIRST0], vfirst[0]);
++        glUniform1i(u[TAPS1], vtaps[1]);
++        glUniform1i(u[FIRST1], vfirst[1]);
++        glUniform1iv(u[WEIGHTS0], DVBRIDGE_SOURCE_TAPS, vweights[0]);
++        glUniform1iv(u[WEIGHTS1], DVBRIDGE_SOURCE_TAPS, vweights[1]);
+         if (!compute) {
+             glDrawArrays(GL_TRIANGLES, 0, 3);
+             break;
+@@ -2815,6 +2901,21 @@ bool dvbridge_source_rows(struct dvbridge_source_packer *p,
+     return ok;
+ }
+ 
++bool dvbridge_source_rows(struct dvbridge_source_packer *p,
++                          const struct dvbridge_source_params *params, unsigned chroma, int width,
++                          int height, int x, int y, const unsigned margins[4], bool all)
++{
++    return rows_impl(p, params, chroma, width, height, x, y, margins, all, false);
++}
++
++bool dvbridge_source_rows_linear(struct dvbridge_source_packer *p,
++                                 const struct dvbridge_source_params *params, unsigned chroma,
++                                 int width, int height, int x, int y, const unsigned margins[4],
++                                 bool all)
++{
++    return rows_impl(p, params, chroma, width, height, x, y, margins, all, true);
++}
++
+ /* Hades: the largest sum of the magnitudes of the weights of a table (the bound of its sums) */
+ static double table_gain(const int *table, int n)
+ {
+diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
+index 639ba51..c053314 100644
+--- a/tools/dvbridge/dvbridge_source.h
++++ b/tools/dvbridge/dvbridge_source.h
+@@ -174,6 +174,11 @@ void dvbridge_source_packer_destroy(struct dvbridge_source_packer *packer);
+ bool dvbridge_source_rows(struct dvbridge_source_packer *packer,
+                           const struct dvbridge_source_params *params, unsigned chroma, int width,
+                           int height, int x, int y, const unsigned margins[4], bool all);
++/* Hades: bilinear 2-tap form of dvbridge_source_rows() for fidelity step-down level 3. */
++bool dvbridge_source_rows_linear(struct dvbridge_source_packer *packer,
++                                 const struct dvbridge_source_params *params, unsigned chroma,
++                                 int width, int height, int x, int y, const unsigned margins[4],
++                                 bool all);
+ /* Hades: the same for a picture that is scaled (see DVBRIDGE_SOURCE_LUMA_LANCZOS): the composed planes
+  * of a source_width x source_height picture, its part view (NULL: all of it) drawn at width x height
+  * at x, y. Makes the luma of that size in a texture of the packer (*scaled_luma: the luma that the
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 1448122..018b09f 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -1049,7 +1049,11 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+                                !(hints.flags & StreamFlags::FLAG_STILL_IMAGES),
+                            m_pCodecContext->extradata, m_pCodecContext->extradata_size);
+ #ifdef HAVE_DVBRIDGE
+-  if (NeedsDVEnhancement())
++  // (Hades: the way of the fast mode without the enhancement layer
++  // (videoscreen.hadesdtmfastmode 1) leaves the residual of a full enhancement layer
++  // undecoded: the stream plays as one whose enhancement layer cannot be decoded, its base
++  // layer with the RPU, its pictures at the resolution of the base layer)
++  if (NeedsDVEnhancement() && DVBRIDGE::DtmFastMode() != 1)
+   {
+     AVCodecParameters* parameters = avcodec_parameters_alloc();
+     if (!parameters)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 4c8a613..0ec59c6 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -1875,6 +1875,32 @@ constexpr const char* RendererFailureReason(bool field, const char* otherwise)
+                  "draws whole frames only"
+                : otherwise;
+ }
++//! Hades: frame-by-frame dynamic tone mapping is on, to SDR (videoscreen.hadesdtmsdr) or to HDR
++//! (videoscreen.hadesdtmhdr): its branch takes the output (DVConversionNewVideo()) and its curve
++//! takes the place of the video's tone mapping method (ToneMapMethodOf())
++bool DtmToSdr();
++bool DtmToHdr();
++//! ... and whether it is the branch that takes the output: where both are on in the settings, the
++//! one to SDR does (DVConversionNewVideo() says so once). Every place that asks which target the
++//! output has asks by this, not by DtmToHdr(), or a stream was sent to the conversion to HDR while
++//! the output was the SDR one (the level 1 of a curve that is not on, and the full enhancement
++//! layer kept for a picture that goes out as SDR)
++bool DtmHdrActive();
++//! ... whether either branch is on (DtmToSdr() or DtmToHdr())
++bool DtmTakesOutput();
++//! Hades: the fast mode of the mapping (videoscreen.hadesdtmfastmode): on while it takes the
++//! output; the engine, the bridge and the codec read what its ways share in the place of the
++//! settings the quality preset manages, and the measurement is taken of every other picture
++bool DtmFast();
++//! ... which of its two ways: 0 none, 1 without the enhancement layer (its residual left
++//! undecoded, the picture drawn at level 1), 2 with it kept (drawn at level 3)
++int DtmFastMode();
++/*!
++ * \brief Hades: the tone mapping method that decides by, while frame-by-frame dynamic tone mapping
++ *        is on: that of its curve (a spline curve unlocks the decision only: BT.2390, as the
++ *        mapping itself takes it), else the video's own (\a method)
++ */
++int ToneMapMethodOf(int method);
+ //! Hades: the renderer's question for a picture that is not reconstructed (PlainMappingEligible()),
+ //! by the tone mapping method of its video (ETONEMAPMETHOD) and the output as it is now
+ bool WantsPlainMapping(const VideoPicture* picture, int toneMapMethod);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 31e5e78..c8e49ce 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -26,6 +26,7 @@
+ #include "utils/HadesPlayerInfo.h"
+ #include "utils/SystemInfo.h"
+ #include "utils/log.h"
++#include "windowing/gbm/DVPassTimes.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -675,6 +676,10 @@ bool CDVBridgeGLES::Initialize(bool allowSoftware)
+                          "takes OpenGL ES 3.1)");
+   }
+   UseComposerSetting();
++  // (Hades: and the fidelity step-down level, as the bridge of the conversion does
++  // (InitializeConversion()): SetStepLevel() is read before a renderer exists, where it is read
++  // from the settings of native output, and this is where it reaches one)
++  UseStepSetting();
+   UseGamutSetting();
+   UseMmrTableSetting();
+   UseCm40DefaultSetting();
+@@ -2106,7 +2111,7 @@ bool CDVBridgeGLES::PrepareTunnel(const Layer& base,
+                                 base.chroma))
+     return Fail("tunnel-picture-import");
+   // (the raster of the output: the bridge refuses any other size)
+-  const bool drawn = dvbridge_render_plain(m_renderer, &bl.frame, &plain, view, 3840, 2160);
++  const bool drawn = dvbridge_render_plain(m_renderer, &bl.frame, &plain, view, 3840, 2160, nullptr);
+   LogNotes();
+   // Hades: the same picture drawn again, taken as its frame before made it (said once)
+   if (drawn && dvbridge_render_reused(m_renderer) && !m_reusedSaid)
+@@ -2300,6 +2305,19 @@ void CDVBridgeGLES::UseComposer(bool ccm)
+   UseComposerSetting();
+ }
+ 
++void CDVBridgeGLES::SetStepLevel(int level)
++{
++  m_stepLevel = level;
++  UseStepSetting();
++}
++
++void CDVBridgeGLES::UseStepSetting()
++{
++  if (!m_renderer || dvbridge_render_step(m_renderer) == m_stepLevel)
++    return;
++  dvbridge_render_set_step(m_renderer, m_stepLevel);
++}
++
+ void CDVBridgeGLES::UseGamutSetting()
+ {
+   if (m_renderer)
+@@ -2307,12 +2325,13 @@ void CDVBridgeGLES::UseGamutSetting()
+                                                             : DVBRIDGE_GAMUT_TABLE_STANDARD);
+ }
+ 
+-// Hades: the composer maps the chroma by MMR with a table for each of its three samples, where
+-// advancedsettings.xml asks for it (<video><dvmmrtable>true</dvmmrtable></video>,
+-// dvbridge_render_use_mmr_table()): the same pictures, bit for bit, to measure on a GPU whether it is
+-// faster. With dvpasstimes the composer's chroma pass is timed apart ("DV composer: chroma (CCM 001
++// Hades: the composer maps the chroma by MMR with a table for each of its three samples
++// (dvbridge_render_use_mmr_table()): the same pictures, bit for bit, and less work for the GPU
++// (a quarter less on the chroma pass of an FEL video, measured on an N100). On, the default; off
++// only where advancedsettings.xml says so (<video><dvmmrtable>false</dvmmrtable></video>). With
++// dvpasstimes the composer's chroma pass is timed apart ("DV composer: chroma (CCM 001
+ // 5.4, MMR table)"); with dvverify the frames are checked against the composer that computes every
+-// term (the reference of the check never takes the table). Off by default.
++// term (the reference of the check never takes the table).
+ void CDVBridgeGLES::UseMmrTableSetting()
+ {
+   const auto settings = CServiceBroker::GetSettingsComponent();
+@@ -2320,8 +2339,8 @@ void CDVBridgeGLES::UseMmrTableSetting()
+     return;
+   dvbridge_render_use_mmr_table(m_renderer, true);
+   CLog::Log(LOGINFO,
+-            "DVBridge: the composer maps the chroma by MMR with a table for each of its samples, as "
+-            "advancedsettings.xml asks (dvmmrtable): the same pictures{}",
++            "DVBridge: the composer maps the chroma by MMR with a table for each of its samples "
++            "(dvmmrtable): the same pictures{}",
+             dvbridge_render_mmr_table(m_renderer)
+                 ? "; with dvpasstimes its chroma pass is timed apart (\"MMR table\")"
+                 : ", but this libplacebo has no such table: every term is computed");
+@@ -2642,6 +2661,13 @@ void CDVBridgeGLES::UseGamutTable(bool fine)
+   UseGamutSetting();
+ }
+ 
++void CDVBridgeGLES::SetFastMode(bool fast)
++{
++  m_fastMode = fast;
++  if (m_renderer)
++    dvbridge_render_set_fast_mode(m_renderer, m_fastMode);
++}
++
+ void CDVBridgeGLES::LogGamutTable()
+ {
+   dvbridge_gamut_table table{};
+@@ -2751,8 +2777,11 @@ bool CDVBridgeGLES::InitializeConversion(bool allowSoftware)
+     dvbridge_render_set_lut(m_renderer, m_lut);
+   UseGamutAheadSetting();
+   UseComposerSetting();
++  UseStepSetting();
+   UseGamutSetting();
+   UseMmrTableSetting();
++  if (m_renderer)
++    dvbridge_render_set_fast_mode(m_renderer, m_fastMode);
+   m_copier = dvbridge_gl_copier_create();
+   CLog::Log(LOGDEBUG, "DVBridge: GL initialized for output as HDR10 renderer={} copier={}",
+             m_renderer != nullptr, m_copier != nullptr);
+@@ -2934,7 +2963,8 @@ bool CDVBridgeGLES::PreparePlain(const Layer& base,
+                                  dvbridge_view view,
+                                  int width,
+                                  int height,
+-                                 unsigned int serial)
++                                 unsigned int serial,
++                                 const dvbridge_level1* measured_l1)
+ {
+   // The same picture for the same place again: the texture holds it (as PrepareConversion())
+   const bool again = serial != 0 && serial == m_convertSerial && width == m_convertAskedWidth &&
+@@ -2969,7 +2999,7 @@ bool CDVBridgeGLES::PreparePlain(const Layer& base,
+   }
+   // Hades: named by its serial, as in PrepareConversion()
+   dvbridge_render_set_picture(m_renderer, serial);
+-  const bool drawn = dvbridge_render_plain(m_renderer, &bl.frame, &plain, view, width, height);
++  const bool drawn = dvbridge_render_plain(m_renderer, &bl.frame, &plain, view, width, height, measured_l1);
+   LogNotes();
+   dvbridge_gl_frame_release(&bl);
+   if (!drawn)
+@@ -3151,12 +3181,22 @@ void CDVBridgeGLES::SetConversionMapping(const dvbridge_hdr10_mapping& mapping)
+   m_convertSerial = 0;
+ }
+ 
+-bool CDVBridgeGLES::ConversionOutputSdr(const VideoPicture& picture, VideoPicture& output)
++bool CDVBridgeGLES::ConversionOutputSdr(const VideoPicture& picture,
++                                        VideoPicture& output,
++                                        const dvbridge_hdr10_mapping* mapping)
+ {
+   output.SetParams(picture);
+   output.color_transfer = AVCOL_TRC_BT709;
+-  output.color_primaries = AVCOL_PRI_BT709;
+-  output.color_space = AVCOL_SPC_BT709;
++  if (mapping && mapping->gamut == DVBRIDGE_HDR10_GAMUT_BT2020)
++  {
++    output.color_primaries = AVCOL_PRI_BT2020;
++    output.color_space = AVCOL_SPC_BT2020_NCL;
++  }
++  else
++  {
++    output.color_primaries = AVCOL_PRI_BT709;
++    output.color_space = AVCOL_SPC_BT709;
++  }
+   // (the depth of the stream: the output is made as deep as Kodi makes it for its base layer)
+   output.hasDisplayMetadata = false;
+   output.displayMetadata = {};
+@@ -3223,9 +3263,11 @@ bool CDVBridgeGLES::ConversionOutput(const VideoPicture& picture,
+                                      VideoPicture& output,
+                                      const dvbridge_hdr10_mapping* mapping)
+ {
+-  // Hades: a picture mapped to SDR is no HDR10 one
++  // Hades: a picture mapped to SDR is no HDR10 one. Every other picture asked about from here is
++  // sent as HDR10: with the mapping to the display where the settings have one, and as the stream
++  // mastered it (PQ in BT.2020, 10 bits, its own metadata) where they have none.
+   if (mapping && mapping->enabled && mapping->target == DVBRIDGE_HDR10_TARGET_SDR)
+-    return ConversionOutputSdr(picture, output);
++    return ConversionOutputSdr(picture, output, mapping);
+   output.SetParams(picture);
+   output.color_transfer = AVCOL_TRC_SMPTE2084;
+   output.color_primaries = AVCOL_PRI_BT2020;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 06c5203..d093756 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -158,8 +158,9 @@ public:
+   //! player information, which read the offsets as the serializer does (dvbridge_l5_area()). Any thread.
+   static bool L5OfPicture(unsigned int video);
+   //! Hades: the fidelity step-down level of the frames prepared from now on (see
+-  //! dvbridge_render_set_step()). 0, the faithful picture, until it is set; Reset() keeps it
+-  void SetStepLevel(int level) { dvbridge_render_set_step(m_renderer, level); }
++  //! dvbridge_render_set_step()). 0, the faithful picture, until it is set; Reset() keeps it;
++  //! a renderer made after it is set takes it too (UseStepSetting())
++  void SetStepLevel(int level);
+   int StepLevel() const { return dvbridge_render_step(m_renderer); }
+   //! Hades: the residual of an enhancement layer was drawn in the last picture prepared (see
+   //! dvbridge_render_residual_drawn())
+@@ -198,6 +199,9 @@ public:
+   //! it takes it too (UseGamutSetting()). The table that a mapping takes is logged when it changes
+   //! (LogGamutTable()): where the finer one cannot be made the standard one is used.
+   void UseGamutTable(bool fine);
++  //! Hades: DTM fast mode on conversion/plain rendering (dvbridge_render_set_fast_mode()):
++  //! 16-bit half-float FBO precision and bilinear chroma upscaling on plain HDR10/HDR10+/HLG
++  void SetFastMode(bool fast);
+   /*!
+    * \brief What the work of preparing a frame depends on, from its metadata, before it is prepared
+    * \param enhancement the frame comes with a picture of its enhancement layer
+@@ -558,7 +562,8 @@ public:
+                     dvbridge_view view,
+                     int width,
+                     int height,
+-                    unsigned int serial);
++                    unsigned int serial,
++                    const dvbridge_level1* measured_l1 = nullptr);
+   //! Hades: the upscaler of the pictures that PreparePlain() draws (dvbridge_upscale.h,
+   //! videoplayer.hadesupscaler*), after InitializeConversion(): its shaders loaded from Kodi's system
+   //! folder for this bridge's GPU, once, and kept until another one is asked for. 0 (OFF): none, and
+@@ -603,7 +608,9 @@ public:
+                       int height,
+                       bool limited,
+                       const dvbridge_gl_rect* area = nullptr);
+-  //! What was reconstructed with this bridge, for the log
++  //! What was reconstructed with this bridge, for the log; with the GPU time of each pass of
++  //! the reconstruction where advancedsettings.xml asks for it (<video><dvpasstimes>true
++  //! </dvpasstimes></video>), once, at its end
+   void LogConversion() const;
+   //! Hades: the framebuffer that CopyConversion() copies the pictures that follow to, and the range
+   //! it writes (dvbridge_render_hdr10_store()): before PrepareConversion() or PreparePlain(), after
+@@ -647,7 +654,9 @@ public:
+    *             the stream, as Kodi sets the output up for the picture it shows; no HDR metadata
+    * \return true: nothing of it is taken from the picture's Dolby Vision metadata
+    */
+-  static bool ConversionOutputSdr(const VideoPicture& picture, VideoPicture& output);
++  static bool ConversionOutputSdr(const VideoPicture& picture,
++                                  VideoPicture& output,
++                                  const dvbridge_hdr10_mapping* mapping = nullptr);
+   /*!
+    * \brief Hades: what an HDR10 output is told of an HDR10 or HDR10+ picture that is not
+    *        reconstructed, adapted to the display (mapping: its peak and gamut, DVBRIDGE_HDR10_TARGET_
+@@ -679,6 +688,9 @@ private:
+   void LogWhy(const char* what, const char* why);
+   //! The composer of the renderer, as UseComposer() asked (with a renderer that has just been made)
+   void UseComposerSetting();
++  //! The fidelity step-down level of the renderer, as SetStepLevel() asked (with a renderer
++  //! that has just been made)
++  void UseStepSetting();
+   //! The gamut mapping table of the renderer, as UseGamutTable() asked
+   void UseGamutSetting();
+   //! Hades: the MMR of the composer with a table per axis, where advancedsettings.xml asks for it
+@@ -727,6 +739,8 @@ private:
+   bool m_layerNotDecoded = false;
+   bool m_ccmComposer = true; //!< Hades: see UseComposer()
+   bool m_fineGamut = false; //!< Hades: see UseGamutTable()
++  bool m_fastMode = false; //!< Hades: see SetFastMode()
++  int m_stepLevel = 0; //!< Hades: see SetStepLevel()
+   bool m_gamutLogged = false; //!< Hades: see LogGamutTable()
+   bool m_gamutAhead = true; //!< Hades: see UseGamutAheadSetting()
+   unsigned int m_gamutMadeLogged = 0; //!< Hades: see LogGamutMade()
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index 1298365..d13c910 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -339,6 +339,9 @@ int CRendererVAAPIGLES::RenderPlainMapping(int idx)
+     return -1;
+   // (Hades: a picture of a 3D video, drawn a view at a time)
+   layer.stereo = StereoPacking();
++  layer.pts = (buffer.doviPts != DVD_NOPTS_VALUE) ? buffer.doviPts : 0.0;
++  layer.duration = buffer.doviDuration;
++  layer.video = buffer.doviVideo;
+   // Hades: ... and its HDR10+ metadata, which guide the mapping where it has them (not for HDR over
+   // the tunnel, which draws the picture as it is: RenderHdr10Tunnel())
+   dvbridge_plain plain = PlainColourOf(buffer);
+@@ -348,11 +351,12 @@ int CRendererVAAPIGLES::RenderPlainMapping(int idx)
+   // Hades: ... and its own scene, measured, where it is mapped by it (videoscreen.hadeshdr10scenes)
+   if (buffer.sceneMeasured && !plain.hdr10plus.present && !plain.hdrvivid.present)
+   {
+-    layer.pts = buffer.scenePts;
+-    layer.duration = buffer.doviDuration;
+-    window->SceneOf(layer, plain);
++    CDVBridgeGLES::Layer sceneLayer = layer;
++    sceneLayer.pts = buffer.scenePts;
++    window->SceneOf(sceneLayer, plain);
+   }
+-  return window->RenderPlainMapping(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial);
++  return window->RenderPlainMapping(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial,
++                                    buffer.doviMetadata);
+ }
+ 
+ bool CRendererVAAPIGLES::CanUpscale(const VideoPicture& picture) const
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 9b6904d..08fdb3b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1282,6 +1282,9 @@ int CLinuxRendererGLES::RenderPlainMapping(int idx)
+   layer.chroma = buffer.doviChroma;
+   // (Hades: a picture of a 3D video, drawn a view at a time)
+   layer.stereo = StereoPacking();
++  layer.pts = (buffer.doviPts != DVD_NOPTS_VALUE) ? buffer.doviPts : 0.0;
++  layer.duration = buffer.doviDuration;
++  layer.video = buffer.doviVideo;
+   // ... and its colour: its transfer, range and HDR10 metadata (0 where not known)
+   dvbridge_plain plain{};
+   plain.hlg = buffer.m_srcColTransfer == AVCOL_TRC_ARIB_STD_B67;
+@@ -1301,7 +1304,7 @@ int CLinuxRendererGLES::RenderPlainMapping(int idx)
+   PlainHdr10Plus(buffer.hdr10PlusDynamic, buffer.m_srcColTransfer, plain);
+   if (!plain.hdr10plus.present)
+     PlainHdrVivid(buffer.hdrVividDynamic, buffer.m_srcColTransfer, plain);
+-  return window->RenderPlainMapping(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial);
++  return window->RenderPlainMapping(layer, plain, m_sourceRect, m_destRect, buffer.doviSerial, buffer.doviMetadata);
+ }
+ 
+ void CLinuxRendererGLES::PlainHdr10Plus(const std::shared_ptr<const AVDynamicHDRPlus>& metadata,
+@@ -4298,7 +4301,15 @@ bool CLinuxRendererGLES::IsGuiLayer()
+ void CLinuxRendererGLES::CheckVideoParameters(int index)
+ {
+   const CPictureBuffer& buf = m_buffers[index];
++#ifdef HAVE_DVBRIDGE
++  // Hades: the curve of frame-by-frame dynamic tone mapping takes the place of the video's tone
++  // mapping method while one of its branches is on (read here, not written into the settings of
++  // the video: with it off, the choice of the video is the authority again)
++  const ETONEMAPMETHOD toneMapMethod = static_cast<ETONEMAPMETHOD>(
++      DVBRIDGE::ToneMapMethodOf(m_videoSettings.m_ToneMapMethod));
++#else
+   const ETONEMAPMETHOD& toneMapMethod = m_videoSettings.m_ToneMapMethod;
++#endif
+ 
+   // Hades: SDR in BT.2020 ends where the picture is no longer SDR of BT.2020 primaries, or where
+   // the composite of the GUI into BT.2020 is not on any more (fail closed: as Kodi draws it)
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index c3e7659..b6c2ea0 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -291,7 +291,7 @@ void CAdvancedSettings::Initialize()
+   m_videoDVPassTimes = false;
+   m_videoDVEndOfStream = false;
+   m_videoDVStartSignal = true;
+-  m_videoDVMmrTable = false;
++  m_videoDVMmrTable = true;
+   m_videoDVComputeRows = true;
+   m_videoDVCm40Default = false;
+   m_videoDVSceneRefreshAll = false;
+diff --git a/xbmc/settings/AdvancedSettings.h b/xbmc/settings/AdvancedSettings.h
+index 603bb6a..386aed3 100644
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -269,8 +269,9 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
+     //! the change wait for the first frame of the video, as before (a comparison)
+     bool m_videoDVStartSignal;
+     //! Hades: the composer of ETSI GS CCM 001 maps the chroma by MMR with a table for each of its three
+-    //! samples (video/dvmmrtable; dvbridge_render_use_mmr_table()): the same pictures, bit for bit, to
+-    //! measure on a GPU whether it is faster. Off, the default
++    //! samples (video/dvmmrtable; dvbridge_render_use_mmr_table()): the same pictures, bit for bit,
++    //! and less work for the GPU (a quarter less on the chroma pass of an FEL video, measured on an
++    //! N100). On, the default; off only where advancedsettings.xml says so
+     bool m_videoDVMmrTable;
+     //! Hades: the rows of 4:2:2 chroma of the source transport made by a compute shader that reads each
+     //! row of 4:2:0 once for a tile of 8 of them (video/dvcomputerows; dvbridge_render_use_compute_rows():
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index c907bed..717d864 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -443,6 +443,20 @@ constexpr std::string_view HADES_RESET[] = {
+     // added by other changes of 1.3: skipped where this build does not have them
+     "audiooutput.hadesplacestart",
+     "subtitles.hadesspeechsync",
++    // System > Picture quality & dynamic tone mapping
++    "videoscreen.hadesqualitypreset",
++    "videoscreen.hadesdtmfast",
++    "videoscreen.hadesdtmsdr",
++    "videoscreen.hadesdtmsdrwhite",
++    "videoscreen.hadesdtmsdrgamma",
++    "videoscreen.hadesdtmsdrgamut",
++    "videoscreen.hadesdtmsdrcurve",
++    "videoscreen.hadesdtmsdrrecovery",
++    "videoscreen.hadesdtmhdr",
++    "videoscreen.hadesdtmhdrpeak",
++    "videoscreen.hadesdtmhdrgamut",
++    "videoscreen.hadesdtmhdrcurve",
++    "videoscreen.hadesdtmhdrrecovery",
+ };
+ 
+ // The settings of Hades that the reset keeps, and why.
+@@ -466,6 +480,8 @@ constexpr std::string_view HADES_RESET_KEPT[] = {
+     "videoscreen.hadesdvpath",
+     "videoscreen.hadeslatency",
+     "videoscreen.hadesdvfromhdr10plus",
++    "videoscreen.hadesdtmfastmode",
++    "videoscreen.hadesdtmcurvetaken",
+     "audiooutput.hadesautodevice",
+     "audiooutput.hadesautopassthroughdevice",
+     "audiooutput.hadesdevicedisplay",
+diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
+index 5ddadf2..965837a 100644
+--- a/xbmc/settings/Settings.cpp
++++ b/xbmc/settings/Settings.cpp
+@@ -23,6 +23,7 @@
+ #include "network/WakeOnAccess.h"
+ #include "network/upnp/UPnPSettings.h"
+ 
++#include <charconv>
+ #include <mutex>
+ #include <vector>
+ #if defined(TARGET_DARWIN_TVOS)
+@@ -142,6 +143,134 @@ bool MigrateHadesSettings(CSettingsManager& manager)
+   return changed;
+ }
+ 
++// Hades: the value that guisettings.xml has for a setting that this build no longer defines (an
++// earlier build saved it): read once, when the settings are loaded, to take the choice over
++std::string OldSettingXmlValue(const TiXmlElement* root, const char* id)
++{
++  if (!root)
++    return "";
++  for (const auto* element = root->FirstChildElement("setting"); element;
++       element = element->NextSiblingElement("setting"))
++  {
++    const char* const saved = element->Attribute("id");
++    if (saved && StringUtils::EqualsNoCase(saved, id))
++    {
++      const char* const value = element->GetText();
++      return value ? value : "";
++    }
++  }
++  return "";
++}
++
++// Hades: what a user chose in an earlier build is taken over by the settings of frame-by-frame
++// dynamic tone mapping, once, when the settings are loaded: the projector's way of mapping to SDR
++// (videoscreen.hadesdvsdrtarget 2 or 3) turns the SDR branch on and carries its white and its
++// gamma; three settings that only an earlier build defined (its gamut, its curve and its contrast
++// recovery) are read from the file as it was saved; and the curve of the HDR10 adaptation is
++// carried to the curve of the HDR branch. A setting is only written while it is at its default:
++// what was chosen in this build stays, and what is taken over is taken over only once.
++bool MigrateDtmBranches(CSettingsManager& manager, const TiXmlElement* root)
++{
++  bool changed = false;
++  const auto sdr =
++      std::dynamic_pointer_cast<CSettingBool>(manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDR));
++  const auto target =
++      std::dynamic_pointer_cast<CSettingInt>(manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVSDRTARGET));
++  if (sdr && target && !sdr->GetValue() &&
++      (target->GetValue() == 2 || target->GetValue() == 3))
++  {
++    const int oldTarget = target->GetValue();
++    if (sdr->SetValue(true))
++      changed = true;
++    const auto oldWhite =
++        std::dynamic_pointer_cast<CSettingInt>(manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVSDRWHITE));
++    const auto white =
++        std::dynamic_pointer_cast<CSettingInt>(manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRWHITE));
++    if (oldWhite && white && white->GetValue() == white->GetDefault() &&
++        oldWhite->GetValue() != white->GetDefault() && white->SetValue(oldWhite->GetValue()))
++      changed = true;
++    const auto oldGamma =
++        std::dynamic_pointer_cast<CSettingNumber>(manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVSDRGAMMA));
++    const auto gamma =
++        std::dynamic_pointer_cast<CSettingNumber>(manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRGAMMA));
++    if (oldGamma && gamma && gamma->GetValue() == gamma->GetDefault() &&
++        oldGamma->GetValue() != gamma->GetDefault() && gamma->SetValue(oldGamma->GetValue()))
++      changed = true;
++    for (const auto& carry :
++         {std::pair<const char*, const char*>{"videoscreen.hadesdvsdrgamut",
++                                              CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRGAMUT},
++          {"videoscreen.hadesdvsdrcurve", CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRCURVE},
++          {"videoscreen.hadesdtmrecovery", CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRRECOVERY}})
++    {
++      const std::string value = OldSettingXmlValue(root, carry.first);
++      if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
++        continue;
++      // (Hades: read without an exception: a number that the file has that no int holds is left
++      // aside here, not thrown out of the load of the settings)
++      int carried = 0;
++      const char* const end = value.data() + value.size();
++      const auto parsed = std::from_chars(value.data(), end, carried);
++      if (parsed.ec != std::errc{} || parsed.ptr != end)
++        continue;
++      const auto to = std::dynamic_pointer_cast<CSettingInt>(manager.GetSetting(carry.second));
++      if (to && to->GetValue() == to->GetDefault() && carried != to->GetDefault() &&
++          to->SetValue(carried))
++        changed = true;
++    }
++    // (the choice of the earlier build is spent, whatever the branch is set to later: it is not
++    // taken over again at the next start)
++    if (target->GetValue() != 0 && target->SetValue(0))
++      changed = true;
++    CLog::Log(LOGINFO,
++              "CSettings: \"{}\" takes over \"{}\" ({}), which an earlier build saved",
++              CSettings::SETTING_VIDEOSCREEN_HADESDTMSDR, CSettings::SETTING_VIDEOSCREEN_HADESDVSDRTARGET,
++              oldTarget);
++  }
++  // (Hades: the curve of the HDR10 adaptation, carried to the curve of the mapping to HDR once.
++  // Both settings outlive this build, so the carry is spent with a setting of its own: guarded by
++  // the default of the curve alone, a curve chosen here — the default one among them — was carried
++  // over again at the next start)
++  const auto taken =
++      std::dynamic_pointer_cast<CSettingBool>(manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMCURVETAKEN));
++  const auto oldCurve =
++      std::dynamic_pointer_cast<CSettingInt>(manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE));
++  const auto curve =
++      std::dynamic_pointer_cast<CSettingInt>(manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRCURVE));
++  if (!taken || !taken->GetValue())
++  {
++    if (oldCurve && curve && curve->GetValue() == curve->GetDefault() &&
++        oldCurve->GetValue() != oldCurve->GetDefault() && curve->SetValue(oldCurve->GetValue()))
++      changed = true;
++    if (taken && taken->SetValue(true))
++      changed = true;
++  }
++  return changed;
++}
++
++// Hades: fast mode of frame-by-frame DTM is consolidated into a single keep-FEL toggle
++// (videoscreen.hadesdtmfast). Carry any non-zero videoscreen.hadesdtmfastmode saved by an earlier
++// build onto videoscreen.hadesdtmfast once and clear the old integer so it is migrated only once.
++bool MigrateDtmFast(CSettingsManager& manager)
++{
++  const auto fast = std::dynamic_pointer_cast<CSettingBool>(
++      manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMFAST));
++  const auto mode = std::dynamic_pointer_cast<CSettingInt>(
++      manager.GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMFASTMODE));
++  if (fast && mode && mode->GetValue() != 0)
++  {
++    const int oldMode = mode->GetValue();
++    if (!fast->GetValue())
++      fast->SetValue(true);
++    mode->SetValue(0);
++    CLog::Log(LOGINFO,
++              "CSettings: \"{}\" takes over \"{}\" ({}), which an earlier build saved",
++              CSettings::SETTING_VIDEOSCREEN_HADESDTMFAST,
++              CSettings::SETTING_VIDEOSCREEN_HADESDTMFASTMODE, oldMode);
++    return true;
++  }
++  return false;
++}
++
+ // ... and while Kodi runs, a boolean follows its new setting
+ class CHadesTakeOverSync : public ISettingCallback
+ {
+@@ -172,6 +301,67 @@ public:
+   }
+ };
+ CHadesTakeOverSync g_hadesTakeOverSync;
++// Hades: the quality preset (videoscreen.hadesqualitypreset) writes what it stands for through to
++// the three settings of the engine that hold it; a manual change of one of them is only said in
++// the log: the last one written wins
++class CQualityPresetSync : public ISettingCallback
++{
++public:
++  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override
++  {
++    if (!setting)
++      return;
++    const auto component = CServiceBroker::GetSettingsComponent();
++    const auto settings = component ? component->GetSettings() : nullptr;
++    if (!settings)
++      return;
++    if (setting->GetId() == CSettings::SETTING_VIDEOSCREEN_HADESQUALITYPRESET)
++    {
++      const auto preset = std::dynamic_pointer_cast<const CSettingInt>(setting);
++      if (preset)
++        WriteThrough(*settings, preset->GetValue());
++      return;
++    }
++    if (m_writing)
++      return;
++    for (const char* const id :
++         {CSettings::SETTING_VIDEOSCREEN_HADESDVCOMPOSER,
++          CSettings::SETTING_VIDEOSCREEN_HADESDVGAMUTFINE,
++          CSettings::SETTING_VIDEOSCREEN_HADESDVSTEPMODE})
++      if (setting->GetId() == id)
++      {
++        CLog::Log(LOGINFO, "quality preset: {} overridden by manual change of {}",
++                  settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESQUALITYPRESET), id);
++        break;
++      }
++  }
++
++private:
++  void WriteThrough(CSettings& settings, int preset)
++  {
++    // (all three presets keep the ETSI GS CCM 001 composer so source transport, the MMR lookup
++    // table, in-place GUI compositing and adaptive learning stay active. Standard matches
++    // upstream Hades 1.2.3 defaults: standard gamut table and automatic fidelity step-down; High
++    // enables the finer gamut table while keeping automatic step-down; Ultra adds locked fidelity
++    // so no picture is stepped down.)
++    const bool fineGamut = preset >= 1;
++    const int stepMode = preset == 2 ? 1 : 0;
++    m_writing = true;
++    settings.SetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVCOMPOSER, 0);
++    settings.SetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVGAMUTFINE, fineGamut);
++    settings.SetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVSTEPMODE, stepMode);
++    m_writing = false;
++    CLog::Log(LOGINFO, "quality preset: {} (gamut table {}, ETSI GS CCM 001 composition, fidelity {})",
++              preset == 2   ? "ultra"
++              : preset == 1 ? "high"
++                            : "standard",
++              fineGamut ? "fine" : "standard",
++              preset == 2 ? "locked" : "automatic");
++  }
++
++  bool m_writing = false;
++};
++CQualityPresetSync g_qualityPresetSync;
+ } // namespace
+ #endif
+ 
+@@ -333,6 +523,10 @@ bool CSettings::Load(const TiXmlElement* root, bool& updated)
+ #ifdef HADES_SETTING_TAKE_OVERS
+   if (MigrateHadesSettings(*GetSettingsManager()))
+     updated = true;
++  if (MigrateDtmBranches(*GetSettingsManager(), root))
++    updated = true;
++  if (MigrateDtmFast(*GetSettingsManager()))
++    updated = true;
+ #endif
+ 
+   return Load(static_cast<const TiXmlNode*>(root));
+@@ -794,6 +988,14 @@ void CSettings::InitializeISettingCallbacks()
+ #endif
+ #ifdef HADES_SETTING_TAKE_OVERS
+   GetSettingsManager()->RegisterCallback(&g_hadesTakeOverSync, CHadesTakeOverSync::Modes());
++#ifdef HAVE_DVBRIDGE
++  GetSettingsManager()->RegisterCallback(
++      &g_qualityPresetSync,
++      {CSettings::SETTING_VIDEOSCREEN_HADESQUALITYPRESET,
++       CSettings::SETTING_VIDEOSCREEN_HADESDVCOMPOSER,
++       CSettings::SETTING_VIDEOSCREEN_HADESDVGAMUTFINE,
++       CSettings::SETTING_VIDEOSCREEN_HADESDVSTEPMODE});
++#endif
+ #endif
+ }
+ 
+@@ -811,6 +1013,9 @@ void CSettings::UninitializeISettingCallbacks()
+ #endif
+ #ifdef HADES_SETTING_TAKE_OVERS
+   GetSettingsManager()->UnregisterCallback(&g_hadesTakeOverSync);
++#ifdef HAVE_DVBRIDGE
++  GetSettingsManager()->UnregisterCallback(&g_qualityPresetSync);
++#endif
+ #endif
+ }
+ 
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index d2f14df..75b7b03 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -517,6 +517,30 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVSDRTARGET = "videoscreen.hadesdvsdrtarget";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVSDRWHITE = "videoscreen.hadesdvsdrwhite";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVSDRGAMMA = "videoscreen.hadesdvsdrgamma";
++  //! Hades: frame-by-frame dynamic tone mapping to SDR (System > Display): the branch and the
++  //! target it maps to, with its curve and its contrast recovery
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMSDR = "videoscreen.hadesdtmsdr";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMSDRWHITE = "videoscreen.hadesdtmsdrwhite";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMSDRGAMMA = "videoscreen.hadesdtmsdrgamma";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMSDRGAMUT = "videoscreen.hadesdtmsdrgamut";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMSDRCURVE = "videoscreen.hadesdtmsdrcurve";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMSDRRECOVERY = "videoscreen.hadesdtmsdrrecovery";
++  //! Hades: frame-by-frame dynamic tone mapping to HDR: the branch, the peak it maps to, its gamut,
++  //! its curve and its contrast recovery
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMHDR = "videoscreen.hadesdtmhdr";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMHDRPEAK = "videoscreen.hadesdtmhdrpeak";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMHDRGAMUT = "videoscreen.hadesdtmhdrgamut";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMHDRCURVE = "videoscreen.hadesdtmhdrcurve";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMHDRRECOVERY = "videoscreen.hadesdtmhdrrecovery";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMFAST = "videoscreen.hadesdtmfast";
++  //! Hades: the fast mode of the mapping in two ways (videoscreen.hadesdtmfastmode): off,
++  //! without the enhancement layer, or with it kept and drawn at a coarser step-down
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMFASTMODE = "videoscreen.hadesdtmfastmode";
++  //! Hades: the curve of the HDR10 adaptation was carried to the curve of the mapping to HDR once
++  //! (MigrateDtmBranches()): spent, hidden, so that a curve chosen here is never carried over
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDTMCURVETAKEN = "videoscreen.hadesdtmcurvetaken";
++  //! Hades: the quality preset (Standard, High, Ultra): what it writes through is the engine's own
++  static constexpr auto SETTING_VIDEOSCREEN_HADESQUALITYPRESET = "videoscreen.hadesqualitypreset";
+   //! Hades: the peak that the content mapping v4.0 is decided against, set by hand (cd/m2)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVCM40MANUAL = "videoscreen.hadesdvcm40manual";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVCM40PEAK = "videoscreen.hadesdvcm40peak";
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index abc4b12..196e27c 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -926,6 +926,10 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+     return CGUIUtils::GetHadesString(labelId, labelId - 8000);
+   if (labelId >= 64012 && labelId <= 64017)
+     return CGUIUtils::GetHadesString(labelId, labelId - 8000);
++  // Hades: the quality preset and frame-by-frame dynamic tone mapping (System > Display):
++  // heading, labels, help, values (Estuary: the core id less 8000)
++  if ((labelId >= 64040 && labelId <= 64073) || (labelId >= 64077 && labelId <= 64078))
++    return CGUIUtils::GetHadesString(labelId, labelId - 8000);
+   return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(labelId);
+ }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 6ef1f13..ebb7d4f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -2329,6 +2329,12 @@ bool CWinSystemGbm::NativeDVOutputReachable() const
+ 
+ bool CWinSystemGbm::DVTurnedOff() const
+ {
++#ifdef HAVE_DVBRIDGE
++  // Hades: frame-by-frame dynamic tone mapping takes the output while one of its branches is on:
++  // native output is off, whatever its own setting says
++  if (DVBRIDGE::DtmTakesOutput())
++    return true;
++#endif
+   int off = m_dvTurnedOff;
+   if (off < 0)
+   {
+@@ -2507,6 +2513,11 @@ KODI::UTILS::DolbyVideoBlock CWinSystemGbm::DVDolbyVideoBlock() const
+ 
+ std::string CWinSystemGbm::NativeDVOutputReason() const
+ {
++#ifdef HAVE_DVBRIDGE
++  // Hades: not off by the user's setting: taken by frame-by-frame dynamic tone mapping
++  if (DVBRIDGE::DtmTakesOutput())
++    return "dynamic tone mapping";
++#endif
+   if (DVTurnedOff())
+     return "settings";
+   if (m_dvDisabled)
+@@ -2628,8 +2639,19 @@ bool CWinSystemGbm::DVNewVideo()
+     m_dvTurnedOff = -1;
+     const bool now = DVTurnedOff();
+     if (now != before)
+-      CLog::Log(LOGINFO, "DVBridge: native Dolby Vision output is {} in the settings",
+-                now ? "turned off" : "turned on");
++    {
++      // Hades: the line says whether the user's setting did it, or frame-by-frame dynamic tone
++      // mapping taking the output
++#ifdef HAVE_DVBRIDGE
++      if (DVBRIDGE::DtmTakesOutput())
++        CLog::Log(LOGINFO,
++                  "DVBridge: native Dolby Vision output is taken by frame-by-frame dynamic tone "
++                  "mapping");
++      else
++#endif
++        CLog::Log(LOGINFO, "DVBridge: native Dolby Vision output is {} in the settings",
++                  now ? "turned off" : "turned on");
++    }
+   }
+   // Hades: and Dolby Vision through the converter of the board (and what the kernel says of the
+   // converter behind the port, read again with this video: CDetectedProperty)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 7df6f7e..8b08293 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -878,6 +878,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+             TellHdmi14bStart();
+           m_dvStats = {};
+           m_dvStats.start = std::chrono::steady_clock::now();
++          m_dtmStats = {};
+           m_dvLastWindow = {};
+           m_dvDiscards.store(0, std::memory_order_relaxed);
+           m_dvBaseImportFailures.store(0, std::memory_order_relaxed);
+@@ -1298,6 +1299,32 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     // Hades: ... and the picture of Kodi's renderer that it carries, if any (CFlipChain)
+     m_kodiFlips.Committed(kodiDrawn);
+ #endif
++    // Hades: frame-by-frame dynamic tone mapping sends its pictures as an ordinary HDR10/SDR
++    // frame, so it never reaches the native-Dolby-Vision statistics above. Count its present
++    // frames here, at the one place every ordinary output frame passes, and log them in the same
++    // "last 10 s" format so kodi-diag eval reads the real presentation rate of this path. Only
++    // counted while a video is up and one of the DTM branches took the output, so GUI-only frames
++    // and the menus never enter the figure.
++    if (m_videoOutputUp && DVBRIDGE::DtmTakesOutput())
++    {
++      const auto now = std::chrono::steady_clock::now();
++      if (m_dtmStats.start == std::chrono::steady_clock::time_point{})
++        m_dtmStats.start = now;
++      if (rendered)
++      {
++        if (m_dtmStats.hasLastShown)
++          m_dtmStats.gapMaxMs = std::max(
++              m_dtmStats.gapMaxMs,
++              std::chrono::duration<double, std::milli>(now - m_dtmStats.lastShown).count());
++        m_dtmStats.lastShown = now;
++        m_dtmStats.hasLastShown = true;
++        m_dtmStats.shown++;
++      }
++      else
++        m_dtmStats.notShown++;
++      if (now - m_dtmStats.start >= std::chrono::seconds(10))
++        LogDtmStats();
++    }
+     // Hades: with Kodi's own buffers, the next frame is drawn into one that Kodi does not hold for
+     // the screen, now that it has given back what it gives back (COwnScanout)
+     BindOwnBack();
+@@ -4264,6 +4291,9 @@ bool AdvancedCCMComposer(const CAdvancedSettings& advanced)
+ // output reads it when it starts, CWinSystemGbmGLESContext::DVEngineRead())
+ bool ConversionComposerCCM()
+ {
++  // (Hades: DTM fast mode keeps the ETSI GS CCM 001 composer so full FEL reconstruction and the
++  // MMR lookup table stay active; speed comes from step-down level 3, 16-bit float FBOs, bilinear
++  // plain chroma, standard gamut table and subsampled GPU measurement.)
+   const auto component = CServiceBroker::GetSettingsComponent();
+   const auto settings = component ? component->GetSettings() : nullptr;
+   const auto advanced = component ? component->GetAdvancedSettings() : nullptr;
+@@ -4282,10 +4312,44 @@ bool ConversionComposerCCM()
+ // output reads it when it starts (CWinSystemGbmGLESContext::DVEngineRead())
+ bool ConversionFineGamut()
+ {
++  // (Hades: the fast mode of the mapping (videoscreen.hadesdtmfastmode) keeps the coarser gamut
++  // mapping table, whatever the preset says)
++  if (DVBRIDGE::DtmFast())
++    return false;
+   const auto component = CServiceBroker::GetSettingsComponent();
+   return BoolSetting(component ? component->GetSettings() : nullptr,
+                      CSettings::SETTING_VIDEOSCREEN_HADESDVGAMUTFINE, false);
+ }
++
++// Hades: the fidelity step-down level of a picture rebuilt for output as HDR10, as the settings
++// say now (a bridge for it takes it when it is made, CWinSystemGbmGLESContext::RenderDVConversion();
++// native output reads it when it starts, CWinSystemGbmGLESContext::DVEngineRead()): the level the
++// settings force; without one the faithful picture, for the automatic step-down has nothing to
++// feed on this path (no frame of the conversion is measured)
++int ConversionStepLevel()
++{
++  // (Hades: a way of the fast mode (videoscreen.hadesdtmfastmode) reads its own step-down, as
++  // the engine of a native output does (DVEngineRead()), and draws at its own level without
++  // one being forced: what the level changes of a picture that the reshaping composes, the
++  // upscalers of its planes, is what the conversion waits for)
++  const int fast = DVBRIDGE::DtmFastMode();
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  const auto advanced = component ? component->GetAdvancedSettings() : nullptr;
++  CDVEngineSettings::Read read;
++  read.step = settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVSTEPMODE)
++                   ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVSTEPMODE)
++                   : 0;
++  if (fast != 0)
++    read.step = static_cast<int>(CDVEngineSettings::Step::AUTOMATIC);
++  CDVEngineSettings::Advanced fromFile;
++  if (advanced)
++    fromFile.stepDown = advanced->m_videoDVStepDown;
++  const int forced = CDVEngineSettings::Resolve(read, fromFile).stepForced;
++  // (Hades: single keep-FEL fast mode forces step-down level 3 — 2-tap EL resampling and
++  // bilinear composed chroma — unless advancedsettings.xml forces a specific level.)
++  return forced >= 0 ? forced : (fast != 0 ? 3 : 0);
++}
+ } // namespace
+ 
+ DVBRIDGE::OutputChoice DVBRIDGE::ListedOutputChoice()
+@@ -4298,6 +4362,8 @@ DVBRIDGE::OutputChoice DVBRIDGE::ListedOutputChoice()
+ DVBRIDGE::ConversionTarget DVBRIDGE::ConversionTargetOf(const CDVDStreamInfo& stream,
+                                                         int toneMapMethod)
+ {
++  // Hades: the curve of frame-by-frame dynamic tone mapping decides while one of its branches is on
++  toneMapMethod = ToneMapMethodOf(toneMapMethod);
+   // As HDR10 only where the picture can be sent as HDR10; on an output that does not take it,
+   // mapped to SDR where the base layer is no picture by itself (Hades: or is HDR10, with the tone
+   // mapping method of a reference display), and otherwise the stream goes to the decoder it went
+@@ -4309,7 +4375,8 @@ DVBRIDGE::ConversionTarget DVBRIDGE::ConversionTargetOf(const CDVDStreamInfo& st
+   // (Hades: profile 8.1 and 10.1 too where Dolby Vision goes out as HDR10+, DVPlusPossible(); not while
+   // the conversion is mapped to the display, which rebuilds every stream anyway, nor with the
+   // choices of the video that rebuild every stream, DVBRIDGE::RebuiltChoice())
+-  const ConversionSetting setting = ConversionSettingNow();
++  const ConversionSetting setting =
++      DVBRIDGE::DtmHdrActive() ? ConversionSetting::EVERY : ConversionSettingNow();
+   // (Hades: SDR, the user's choice for the video, maps it to SDR also on an output that takes HDR10,
+   // where it can be reconstructed so: DVConversionToSdrChosen())
+   OutputChoice choice = GetOutputChoice();
+@@ -4569,6 +4636,8 @@ bool DVBRIDGE::HdrVividAsDolbyVision()
+ 
+ bool DVBRIDGE::WantsConversion(const VideoPicture* picture, int toneMapMethod)
+ {
++  // Hades: the curve of frame-by-frame dynamic tone mapping decides while one of its branches is on
++  toneMapMethod = ToneMapMethodOf(toneMapMethod);
+   // Not by whether this picture has its metadata: one without it is only not reconstructed, and
+   // the decoder moves a stream whose metadata stays missing to the ordinary output by changing
+   // its hdrType. (Hades: and only for what it was decoded for, HDR10 or SDR, while the output
+@@ -4618,6 +4687,8 @@ bool DVBRIDGE::ConversionHdr10WasRefused()
+ 
+ bool DVBRIDGE::WantsPlainMapping(const VideoPicture* picture, int toneMapMethod)
+ {
++  // Hades: the curve of frame-by-frame dynamic tone mapping decides while one of its branches is on
++  toneMapMethod = ToneMapMethodOf(toneMapMethod);
+   const auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
+   if (!window || !picture)
+     return false;
+@@ -4827,6 +4898,11 @@ bool CWinSystemGbmGLESContext::Hdr10AdaptWanted(const VideoPicture& picture)
+   // be adapted to
+   if (HdrAsSdr(picture))
+     return false;
++  // Hades: frame-by-frame dynamic tone mapping to HDR (videoscreen.hadesdtmhdr): every HDR picture
++  // is adapted, to the target chosen there (TakeHdr10AdaptMapping() takes it), not by what this
++  // video decided
++  if (DVBRIDGE::DtmToHdr())
++    return !m_plainDisabled && m_dvConvertDisplay;
+   // Hades: decided once a video: the first caller decides in local and publishes it, one that comes
+   // meanwhile uses its own (HDR10_ADAPT::CState; the second independent review of 1.0 RC6, R-A1)
+   bool peakSet = false, published = false;
+@@ -4919,6 +4995,28 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeHdr10AdaptMapping(const Vid
+       std::fill(std::begin(mapping.source_xy), std::end(mapping.source_xy), 0.0f);
+     }
+   }
++  // Hades: frame-by-frame dynamic tone mapping to HDR (videoscreen.hadesdtmhdr): the target of
++  // the adaptation is the user's (its peak, its gamut and its curve), with its contrast recovery
++  if (settings && DVBRIDGE::DtmHdrActive())
++  {
++    if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRPEAK))
++      mapping.peak =
++          static_cast<float>(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRPEAK));
++    if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRGAMUT))
++      switch (settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRGAMUT))
++      {
++        case 0: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT2020; break;
++        default: mapping.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65; break;
++      }
++    if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRCURVE))
++      mapping.curve = dvbridge_hdr10_curve_of_setting(
++          settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRCURVE));
++    mapping.dynamic_target = true;
++    mapping.contrast_recovery =
++        settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRRECOVERY)
++            ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRRECOVERY) / 100.0f
++            : 0.0f;
++  }
+   if (!dvbridge_hdr10_mapping_valid(&mapping))
+     mapping = dvbridge_hdr10_mapping{};
+   static const char* const gamuts[] = {"BT.2020", "DCI-P3 (D65)", "BT.709"};
+@@ -5048,6 +5146,64 @@ void DVBRIDGE::PlainMappingFailed(const char* reason)
+     window->DisablePlainMapping(reason);
+ }
+ 
++bool DVBRIDGE::DtmToSdr()
++{
++  const auto settings = SettingsNow();
++  return settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDR) &&
++         settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDR);
++}
++
++bool DVBRIDGE::DtmToHdr()
++{
++  const auto settings = SettingsNow();
++  return settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDR) &&
++         settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDR);
++}
++
++bool DVBRIDGE::DtmHdrActive()
++{
++  return DtmToHdr() && !DtmToSdr();
++}
++
++bool DVBRIDGE::DtmTakesOutput()
++{
++  return DtmToSdr() || DtmToHdr();
++}
++
++bool DVBRIDGE::DtmFast()
++{
++  // Hades: single keep-FEL fast mode toggle (videoscreen.hadesdtmfast), active only while one of
++  // the DTM branches takes the output: keeps FEL + ETSI GS CCM 001 + MMR table, and enables
++  // 16-bit half-float FBOs, bilinear chroma on both DV and plain HDR10/HDR10+/HLG, step-down
++  // level 3, standard gamut table, and subsampled every-other-frame GPU L1 measurement.
++  const auto settings = SettingsNow();
++  return DtmTakesOutput() && settings &&
++         settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMFAST) &&
++         settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDTMFAST);
++}
++
++int DVBRIDGE::DtmFastMode()
++{
++  // (always returns 2 = keep FEL when active, never 1, so FEL decoding is always preserved)
++  return DtmFast() ? 2 : 0;
++}
++
++int DVBRIDGE::ToneMapMethodOf(int method)
++{
++  // Hades: the curve of the branch that is on takes the place of the video's tone mapping method
++  // at every place that asks by it; without the branches, the choice of the video is the authority
++  // again
++  if (!DtmTakesOutput())
++    return method;
++  const bool sdr = DtmToSdr();
++  const auto settings = SettingsNow();
++  const char* const curve = sdr ? CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRCURVE
++                                : CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRCURVE;
++  return settings && settings->GetSetting(curve) && settings->GetInt(curve) == 2
++             ? VS_TONEMAPMETHOD_BT2390_LIBPLACEBO
++             : VS_TONEMAPMETHOD_BT2390;
++}
++
+ void CWinSystemGbmGLESContext::DVConversionNewVideo()
+ {
+   // Hades: (a new video: what the player information says of the menus is of this one)
+@@ -5066,6 +5222,17 @@ void CWinSystemGbmGLESContext::DVConversionNewVideo()
+   m_dvConvertWithheld = false;
+   m_dvConvertHdr10Refused = false;
+   m_plainDisabled = false;
++  // Hades: what was measured of the pictures of the video before — the level 1 of the mapping to
++  // SDR, of the plain mapping, of HDR10 sent as Dolby Vision — is of that video. The render thread
++  // lets it go with the first picture of this one (DVMeasureReady(); this runs on the thread of
++  // the player, which must not touch what the render thread is measuring): the first picture may
++  // carry the number of a picture of the video before, and the plain mapping of this one would be
++  // guided by what was measured then.
++  m_dvMeasureRestart = true;
++  m_dvMeasureTold = false;
++  // Hades: the presentation frames of the frame-by-frame dynamic tone mapping path belong to the
++  // video that is ending, not to this one (LogDtmStats()).
++  m_dtmStats = {};
+   // Hades: "Play HDR videos as SDR" (videoscreen.hadeshdrassdr) as it is now, for this video: only
+   // where Kodi's HDR output is on and the display takes HDR. Elsewhere every HDR video goes out as
+   // SDR anyway, and nothing changes there.
+@@ -5090,6 +5257,27 @@ void CWinSystemGbmGLESContext::DVConversionNewVideo()
+     LoadStereo3DHdr();
+     NoteStereoVideo("", "");
+   }
++  // Hades: frame-by-frame dynamic tone mapping takes the output (design-dtm-quality-presets-
++  // refactor.md, 5.2): to SDR, whatever the display takes, without HDR signalling (the HDR videos
++  // the display would have taken go out as the others, HdrAsSdr ALL); or to HDR10, whatever the
++  // settings say of HDR, with the peak of its target
++  if (DVBRIDGE::DtmToSdr() && DVBRIDGE::DtmToHdr())
++    CLog::Log(LOGWARNING,
++              "DVBridge: both branches of frame-by-frame dynamic tone mapping are on in the "
++              "settings (videoscreen.hadesdtmsdr, videoscreen.hadesdtmhdr): the one to SDR takes "
++              "the output");
++  if (DVBRIDGE::DtmToSdr())
++  {
++    m_dvConvertDisplay = false;
++    m_dvConvertSdr = m_renderableType == EGL_OPENGL_ES3_BIT;
++    m_hdrAsSdr = static_cast<int>(DVBRIDGE::HdrAsSdr::ALL);
++  }
++  else if (DVBRIDGE::DtmToHdr())
++  {
++    m_dvConvertDisplay = m_renderableType == EGL_OPENGL_ES3_BIT;
++    m_dvConvertSdr = false;
++    m_hdrAsSdr = static_cast<int>(DVBRIDGE::HdrAsSdr::NEVER);
++  }
+   // Hades: HDR10 adapted to the display is decided again for each video
+   m_hdr10Adapt.Reset();
+   // Hades: the upscaler of the new video is told by its renderer (TakeUpscaler()); what failed in the
+@@ -6163,7 +6351,15 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   ConversionPassTimes(false);
+   ConversionTimesDisjoint();
+   // mapped to the display as the output was told when the renderer was configured
+-  m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);
++  dvbridge_hdr10_mapping mapping = m_dvConvertMapping;
++  // Hades: the contrast recovery is taken from the picture's own histogram, which what is drawn
++  // over the picture does not change. It is zeroed where the GUI of a menu or of the OSD covers
++  // part of the picture, and not for subtitles: zeroed for every subtitle line, it came back with
++  // the next one, so the contrast breathed with the dialogue and the mapping (and the shader made
++  // for it) changed with each line.
++  if (HeavyGuiOverPicture())
++    mapping.contrast_recovery = 0.0f;
++  m_dvConvertBridge->SetConversionMapping(mapping);
+   // Hades: kept in the form that the copy into the window needs (dvbridge_render_hdr10_store())
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
+   // Hades: at the fidelity step-down level of its format, where the GPU cannot keep up (CDVConvertStep: the level 0,
+@@ -6262,16 +6458,27 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+ 
+ CDVBridgeGLES* CWinSystemGbmGLESContext::ConversionBridge(bool dolbyVision)
+ {
+-  if (!m_dvConvertBridge)
+-  {
++  const bool made = !m_dvConvertBridge;
++  if (made)
+     m_dvConvertBridge = std::make_unique<CDVBridgeGLES>();
+-    if (dolbyVision)
+-    {
+-      // Hades: composed as the settings say when the bridge is made (videoscreen.hadesdvcomposer)
+-      m_dvConvertBridge->UseComposer(ConversionComposerCCM());
+-      // (and its gamut mapping table: videoscreen.hadesdvgamutfine)
+-      m_dvConvertBridge->UseGamutTable(ConversionFineGamut());
+-    }
++  // Hades: the gamut mapping table (videoscreen.hadesdvgamutfine) and DTM fast mode (16-bit
++  // float FBO + bilinear plain chroma) apply to both Dolby Vision conversion and plain
++  // HDR10/HDR10+/HLG mapping.
++  m_dvConvertBridge->SetFastMode(DVBRIDGE::DtmFast());
++  m_dvConvertBridge->UseGamutTable(ConversionFineGamut());
++  if (dolbyVision)
++  {
++    // Hades: composed as the settings say (videoscreen.hadesdvcomposer) and the fidelity step-down
++    // level of its pictures (videoscreen.hadesdvstepmode). Asked for at every pass, not once when
++    // the bridge is made, because the bridge outlives a video and a plain mapping that made it.
++    m_dvConvertBridge->UseComposer(ConversionComposerCCM());
++    const int convertStep = ConversionStepLevel();
++    m_dvConvertBridge->SetStepLevel(convertStep);
++    if (made && convertStep > 0)
++      CLog::Log(LOGINFO, "DVBridge: the pictures rebuilt for output as HDR10 are drawn at "
++                         "fidelity step-down level {} (videoscreen.hadesdvstepmode, dvstepdown "
++                         "in advancedsettings.xml, or the fast mode of the mapping)",
++                convertStep);
+   }
+   return m_dvConvertBridge->InitializeConversion() ? m_dvConvertBridge.get() : nullptr;
+ }
+@@ -6290,14 +6497,15 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+                                                  const dvbridge_plain& plain,
+                                                  const CRect& source,
+                                                  const CRect& dest,
+-                                                 unsigned int serial)
++                                                 unsigned int serial,
++                                                 const CDVMetadataBuffer& metadata)
+ {
+   // Hades: a picture of a 3D video, a view at a time, as a reconstructed one (RenderDVConversion())
+   if (layer.stereo != 0 && m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
+     return RenderStereoParts(
+         layer, source, dest, serial,
+         [&](const CDVBridgeGLES::Layer& view, const CRect& from, const CRect& to)
+-        { return RenderPlainMapping(view, plain, from, to, serial); });
++        { return RenderPlainMapping(view, plain, from, to, serial, metadata); });
+   if (layer.stereo == 0 && m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
+     StereoPartsLetGo();
+   // As a reconstructed picture is drawn (RenderDVConversion()): the part of the source that Kodi
+@@ -6325,8 +6533,72 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+     return -1;
+   // Hades: the GPU time of its passes (ConversionPassTimes())
+   ConversionPassTimes(false);
+-  m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);
++  dvbridge_hdr10_mapping mapping = m_dvConvertMapping;
++  if (HeavyGuiOverPicture())
++    mapping.contrast_recovery = 0.0f;
++  m_dvConvertBridge->SetConversionMapping(mapping);
+   m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
++
++  dvbridge_level1 l1{};
++  const dvbridge_level1* pL1 = nullptr;
++
++  if (mapping.enabled && plain.hlg)
++  {
++    // (Hades: an HLG picture, mapped by the level 1 of its own signal: there is none measured)
++    DVMeasureTold("an HLG picture is not measured");
++  }
++  else if (mapping.enabled && !plain.hdrvivid.present)
++  {
++    if (metadata.Data() && metadata.Size() > 0 &&
++        dvbridge_level1_effective(metadata.Data(), metadata.Size(), &l1))
++    {
++      pL1 = &l1;
++    }
++    else if (DVMeasureReady() && layer.layout == DVBRIDGE_P010)
++    {
++      const double gap = layer.duration > 0 ? 24 * layer.duration : 0;
++      const bool videoChanged = layer.video && layer.video != m_dvMeasuredVideo;
++      const bool seekJump =
++          (layer.pts != DVD_NOPTS_VALUE && m_dvMeasuredPts != DVD_NOPTS_VALUE &&
++           (layer.pts < m_dvMeasuredPts || (gap > 0 && layer.pts > m_dvMeasuredPts + gap)));
++      if (videoChanged || seekJump)
++      {
++        m_dvMeasuredVideo = layer.video;
++        ++m_dvMeasureEpoch;
++        m_dvMeasureSubmitted.clear();
++        m_dvMeasureEveryOther = false;
++        dvbridge_measure_reset(m_dvMeasure.get());
++        dvbridge_measured_reset(m_dvMeasured.get(), !videoChanged);
++      }
++      m_dvMeasuredPts = layer.pts;
++
++      DVMeasurePicture(layer);
++
++      dvbridge_measure_collect(
++          m_dvMeasure.get(),
++          [](const dvbridge_measured_raw* raw, uint64_t tag, void* context)
++          {
++            auto* self = static_cast<CWinSystemGbmGLESContext*>(context);
++            dvbridge_measured_picture picture;
++            if (tag == self->m_dvMeasureEpoch &&
++                dvbridge_measured_reduce(self->m_dvMeasured.get(), raw, &picture))
++              dvbridge_measured_add(self->m_dvMeasured.get(), &picture);
++          },
++          this);
++
++      dvbridge_measured_l1 l1Data{};
++      dvbridge_measured_take(m_dvMeasured.get(), layer.pts, &l1Data);
++      if (l1Data.measured)
++      {
++        l1.min = l1Data.min_pq / 4095.0f;
++        l1.max = l1Data.max_pq / 4095.0f;
++        l1.avg = l1Data.avg_pq / 4095.0f;
++        l1.applied = true;
++        pL1 = &l1;
++      }
++    }
++  }
++
+   // Hades: adapted to the display (an HDR10 target): what it costs, in the line of every 10 s
+   const bool adapted = m_dvConvertMapping.enabled &&
+                        m_dvConvertMapping.target == DVBRIDGE_HDR10_TARGET_HDR10;
+@@ -6358,7 +6630,7 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   // Hades: the 3D LUT of the display for what the picture goes out as (DisplayLut.h)
+   m_dvConvertBridge->SetLut(LutFor(ConversionLutOutput(), ConversionSdrGamut()));
+   const bool mapped =
+-      m_dvConvertBridge->PreparePlain(layer, plain, view, m_nWidth, m_nHeight, serial);
++      m_dvConvertBridge->PreparePlain(layer, plain, view, m_nWidth, m_nHeight, serial, pL1);
+   LutDrawn(mapped, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+   // ... or the picture before it, mapped whole, where this one could not be (none: Kodi draws it)
+   // (Hades: never the one before for a view of a 3D picture: it may be of the other eye)
+@@ -7212,7 +7484,7 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+             : DVBRIDGE_SDR_TARGET_REFERENCE;
+     // (Hades: or a display of the white and the gamma set for a custom one; the reference's values give
+     // the reference's mapping, bit for bit)
+-    if (target == DVBRIDGE_SDR_TARGET_CUSTOM)
++    if (settings && target == DVBRIDGE_SDR_TARGET_CUSTOM)
+       mapping = dvbridge_sdr_mapping_custom(
+           settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVSDRWHITE)
+               ? static_cast<float>(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVSDRWHITE))
+@@ -7234,24 +7506,95 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+       mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT2020;
+     else if (sdrContainer == static_cast<int>(KODI::UTILS::SDRWIDE::Container::P3_D65))
+       mapping.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65;
+-  }
+-  else if (settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP) &&
+-      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP) != 0 &&
+-      settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10PEAK) &&
+-      settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10GAMUT) &&
+-      settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE))
++    // Hades: frame-by-frame dynamic tone mapping to SDR (videoscreen.hadesdtmsdr): the target is
++    // the user's own display, by its white and its gamma, with its gamut, its curve and its
++    // contrast recovery, in place of what a preset of the display says
++    if (settings && DVBRIDGE::DtmToSdr())
++    {
++      mapping = dvbridge_sdr_mapping_custom(
++          settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRWHITE)
++              ? static_cast<float>(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRWHITE))
++              : DVBRIDGE_SDR_WHITE,
++          settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRGAMMA)
++              ? static_cast<float>(settings->GetNumber(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRGAMMA))
++              : 2.4f,
++          known ? xy : nullptr);
++      if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRGAMUT))
++      {
++        const int gamut = settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRGAMUT);
++        switch (gamut)
++        {
++          case 0: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT2020; break;
++          case 2: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT709; break;
++          default: mapping.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65; break;
++        }
++        // Hades: an SDR output tells the display nothing of the gamut of the picture it carries
++        // (the DRM Colorspace property is not set for it), so a picture mapped to a wider gamut
++        // than BT.709 is read as BT.709 and shown in colours that are not the ones asked for.
++        // Said once: what is to change is the display, locked to that gamut by hand.
++        if (gamut != 2 && !m_sdrWideGamutTold.exchange(true))
++          CLog::Log(LOGWARNING,
++                    "DVBridge: the mapping to SDR is set to make {} pictures, and an SDR output "
++                    "does not tell the display which gamut its picture has: lock the display to "
++                    "that gamut itself, or the colours go out as BT.709 "
++                    "(videoscreen.hadesdtmsdrgamut)",
++                    gamut == 0 ? "BT.2020" : "DCI-P3 (D65)");
++      }
++      if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRCURVE))
++        mapping.curve = dvbridge_hdr10_curve_of_setting(
++            settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRCURVE));
++      mapping.dynamic_target = true;
++      mapping.contrast_recovery =
++          settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRRECOVERY)
++              ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRRECOVERY) / 100.0f
++              : 0.0f;
++    }
++  }
++  else if (DVBRIDGE::DtmHdrActive() ||
++           (settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP) &&
++                settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP) != 0 &&
++                settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10PEAK) &&
++                settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10GAMUT) &&
++                settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE)))
+   {
+     mapping.enabled = true;
+-    mapping.peak =
+-        static_cast<float>(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10PEAK));
+-    switch (settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10GAMUT))
++    // Hades: frame-by-frame dynamic tone mapping to HDR (videoscreen.hadesdtmhdr): the target is
++    // the user's (its peak, its gamut, its curve and its contrast recovery), not the display's own.
++    // (Every setting of it is asked for before it is read: a build that has none of them here is
++    // one of the settings as they were, not a crash.)
++    if (DVBRIDGE::DtmHdrActive() && settings)
++    {
++      if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRPEAK))
++        mapping.peak =
++            static_cast<float>(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRPEAK));
++      if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRGAMUT))
++        switch (settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRGAMUT))
++        {
++          case 0: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT2020; break;
++          default: mapping.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65; break;
++        }
++      if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRCURVE))
++        mapping.curve = dvbridge_hdr10_curve_of_setting(
++            settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRCURVE));
++      mapping.dynamic_target = true;
++      mapping.contrast_recovery =
++          settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRRECOVERY)
++              ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRRECOVERY) / 100.0f
++              : 0.0f;
++    }
++    else
+     {
+-      case 0: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT2020; break;
+-      case 2: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT709; break;
+-      default: mapping.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65; break;
++      mapping.peak =
++          static_cast<float>(settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10PEAK));
++      switch (settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10GAMUT))
++      {
++        case 0: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT2020; break;
++        case 2: mapping.gamut = DVBRIDGE_HDR10_GAMUT_BT709; break;
++        default: mapping.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65; break;
++      }
++      mapping.curve = dvbridge_hdr10_curve_of_setting(
++          settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE));
+     }
+-    mapping.curve = dvbridge_hdr10_curve_of_setting(
+-        settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE));
+     // Hades: the black of the display (videoscreen.hadesdvhdr10black; 0: the black of the source kept, as
+     // before), within what the mapping takes (dvbridge_hdr10_mapping::black)
+     mapping.black = Hdr10MappingBlack(settings);
+@@ -8177,6 +8520,14 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+   read.l3Neutral = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVL3NEUTRAL, false);
+   read.blackStep = integer(CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKSTEP);
+   read.aviBt2020 = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVAVIBT2020, false);
++  // (Hades: the fast mode of the mapping (videoscreen.hadesdtmfastmode) reads its own fidelity,
++  // composition and gamut mapping table in the place of the preset's, while the mapping
++  // takes the output: what keeps the smallest of cards in step with the film)
++  if (DVBRIDGE::DtmFast())
++  {
++    read.step = static_cast<int>(CDVEngineSettings::Step::AUTOMATIC);
++    read.fineGamut = false;
++  }
+   CDVEngineSettings::Advanced fromFile;
+   if (advanced)
+   {
+@@ -8369,6 +8720,8 @@ bool CWinSystemGbmGLESContext::DVMeasureReady()
+     ++m_dvMeasureEpoch;
+     m_dvMeasureSubmitted.clear();
+     m_dvMeasuredPts = DVD_NOPTS_VALUE;
++    m_dvMeasuredVideo = 0;
++    m_dvMeasureEveryOther = false;
+     dvbridge_measure_reset(m_dvMeasure.get());
+     dvbridge_measured_reset(m_dvMeasured.get(), false);
+   }
+@@ -8585,16 +8938,83 @@ void CWinSystemGbmGLESContext::DVL5Measured(const dvbridge_measured_raw* raw, ui
+                                   : nullptr);
+ }
+ 
++namespace
++{
++//! Hades: how many elements of the GUI pass a subtitle line draws at most (its runs of text and
++//! their background): a menu, a dialog or the OSD draws many more, and a frame with nothing over
++//! the picture draws none
++constexpr unsigned int GUI_ELEMENTS_OF_A_SUBTITLE = 8;
++} // namespace
++
++bool CWinSystemGbmGLESContext::HeavyGuiOverPicture() const
++{
++  // (Hades: the elements that the GUI pass of the frame before drew: the windows and the dialogs
++  // over the picture are drawn after the picture's own pass, so the count of this frame's pass is
++  // not theirs yet. EndGuiComposite() keeps the count of the pass that drew, and a frame whose
++  // pass was left out shows the GUI of the frame before, which the FBO holds where it is not
++  // clean.)
++  if (!m_guiWillRender)
++    return m_guiReusing && !m_guiFboClean;
++  return m_guiPassElements > GUI_ELEMENTS_OF_A_SUBTITLE;
++}
++
++void CWinSystemGbmGLESContext::DVMeasureTold(const char* what)
++{
++  if (!m_dvMeasureTold.exchange(true))
++    CLog::Log(LOGINFO,
++              "DVBridge: {}; what is mapped to the display is guided by the pictures' static "
++              "metadata alone",
++              what);
++}
++
+ bool CWinSystemGbmGLESContext::DVMeasurePicture(const CDVBridgeGLES::Layer& layer)
+ {
+-  if (!m_dvBridge || !m_outputHandover.HoldsOutput() || layer.layout != DVBRIDGE_P010 ||
+-      !DVMeasureReady())
++  const bool dtmNeedsMeasure = m_dvConvertMapping.enabled;
++  if (!dtmNeedsMeasure && (!m_dvBridge || !m_outputHandover.HoldsOutput()))
+     return false;
++  if (layer.layout != DVBRIDGE_P010)
++  {
++    // (the measurement reads the ten bits at the top of the sixteen of a P010 picture: another
++    // layout is not measured, and the mapping goes on with the static metadata of the stream)
++    DVMeasureTold("the pictures are not of 10-bit 4:2:0 (P010), so they are not measured");
++    return false;
++  }
++  if (!DVMeasureReady())
++    return false;
++  // (a picture that this pass handled, measured or left out: drawn again while the video is paused
++  // or by a redraw of the interface, it takes no turn of its own)
+   if (std::find(m_dvMeasureSubmitted.begin(), m_dvMeasureSubmitted.end(), layer.pts) !=
+       m_dvMeasureSubmitted.end())
+     return true;
++  const auto record = [&]
++  {
++    m_dvMeasureSubmitted.push_back(layer.pts);
++    if (m_dvMeasureSubmitted.size() > 64)
++      m_dvMeasureSubmitted.pop_front();
++  };
++  // (Hades: the fast mode of the mapping (videoscreen.hadesdtmfastmode) measures every other
++  // picture only: one that is not measured keeps the level 1 statistics last taken, as a picture
++  // measured after its presentation does. The turn is taken here, past the layout and past the
++  // pictures this pass handled already: taken at the top of the pass, a redraw of a picture, or a
++  // picture of a layout that is not measured, took the turn of a picture that the fast mode was to
++  // measure, so the alternation counted pictures that were never measured)
++  if (m_dvConvertMapping.enabled && DVBRIDGE::DtmFast())
++  {
++    m_dvMeasureEveryOther = !m_dvMeasureEveryOther;
++    if (!m_dvMeasureEveryOther)
++    {
++      record();
++      CLog::Log(LOGDEBUG,
++                "DVBridge: picture {:.3f} not measured (the fast mode measures every other one)",
++                layer.pts);
++      return true;
++    }
++  }
+   int window[2];
+   dvbridge_measured_window(m_dvMeasured.get(), layer.width / 2, window);
++  // Hades: enable subsampled 1-tap measurement (stride 4) during DTM fast mode to eliminate
++  // single-frame GPU spikes while keeping exact 2x2 scan when fast mode is off.
++  dvbridge_measure_set_fast(m_dvMeasure.get(), m_dvConvertMapping.enabled && DVBRIDGE::DtmFast());
+   // (Hades: an HLG picture is measured as the PQ picture that goes out:
+   // dvbridge_measure_submit_ex())
+   if (!dvbridge_measure_submit_ex(m_dvMeasure.get(), layer.planes[0].texture,
+@@ -8602,9 +9022,7 @@ bool CWinSystemGbmGLESContext::DVMeasurePicture(const CDVBridgeGLES::Layer& laye
+                                   layer.pts, m_dvMeasureEpoch,
+                                   layer.baseTransfer == DVBRIDGE_BASE_HLG_TO_PQ))
+     return false;
+-  m_dvMeasureSubmitted.push_back(layer.pts);
+-  if (m_dvMeasureSubmitted.size() > 64)
+-    m_dvMeasureSubmitted.pop_front();
++  record();
+   return true;
+ }
+ 
+@@ -8616,11 +9034,12 @@ void CWinSystemGbmGLESContext::DVMeasuredMetadata(const CDVBridgeGLES::Layer& la
+   // a jump of the video (a seek): what was measured of the pictures around it says nothing of the
+   // ones after it (the active area of the stream stays)
+   const double gap = layer.duration > 0 ? 24 * layer.duration : 0;
+-  if (m_dvMeasuredPts != DVD_NOPTS_VALUE &&
++  if (layer.pts != DVD_NOPTS_VALUE && m_dvMeasuredPts != DVD_NOPTS_VALUE &&
+       (layer.pts < m_dvMeasuredPts || (gap > 0 && layer.pts > m_dvMeasuredPts + gap)))
+   {
+     ++m_dvMeasureEpoch;
+     m_dvMeasureSubmitted.clear();
++    m_dvMeasureEveryOther = false;
+     dvbridge_measure_reset(m_dvMeasure.get());
+     dvbridge_measured_reset(m_dvMeasured.get(), true);
+   }
+@@ -8750,7 +9169,7 @@ void CWinSystemGbmGLESContext::DVHdr10PlusMetadata(const CDVBridgeGLES::Layer& l
+   // a jump of the video (a seek): no scene goes on, and what was measured of the pictures around
+   // it says nothing of those after it (the active area of the stream stays)
+   const double gap = layer.duration > 0 ? 24 * layer.duration : 0;
+-  if (!again && m_dvFillPts != DVD_NOPTS_VALUE &&
++  if (!again && layer.pts != DVD_NOPTS_VALUE && m_dvFillPts != DVD_NOPTS_VALUE &&
+       (layer.pts < m_dvFillPts || (gap > 0 && layer.pts > m_dvFillPts + gap)))
+   {
+     m_dvFill.Reset();
+@@ -8758,6 +9177,7 @@ void CWinSystemGbmGLESContext::DVHdr10PlusMetadata(const CDVBridgeGLES::Layer& l
+     {
+       ++m_dvMeasureEpoch;
+       m_dvMeasureSubmitted.clear();
++      m_dvMeasureEveryOther = false;
+       dvbridge_measure_reset(m_dvMeasure.get());
+       dvbridge_measured_reset(m_dvMeasured.get(), true);
+     }
+@@ -8988,7 +9408,10 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+       m_guiWillRender ? GetGUIElementCount() > 0 : (m_guiReusing && !m_guiFboClean);
+   if (!overlayFree)
+     m_dvGuiReuse.Frame(CDVGuiReuse::Classify(captured, guiElements), m_guiReusing);
+-  const bool guiFrame = guiElements && !captured;
++  // Hades: include subtitle/overlay frames (!overlayFree) alongside GUI elements so sustained
++  // over-budget 4K60 styled subtitles can trigger CDVGuiLevel / CDVGuiStep; 24p subtitles stay
++  // well within budget and never step down.
++  const bool guiFrame = !overlayFree && !captured;
+   // What earlier sessions found with this GPU, driver and build, before the first frame; and the
+   // automatic choices begin this output as its settings say (before the times of its frames are
+   // taken, with the first of them: there are none to take then)
+@@ -11903,10 +12326,21 @@ int CWinSystemGbmGLESContext::ConvStepLevel(uint64_t format, unsigned int ladder
+     read.step = settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVSTEPMODE)
+                     ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVSTEPMODE)
+                     : 0;
++    // Hades: DTM fast mode (videoscreen.hadesdtmfast) forces step-down level 3 while keeping FEL
++    // and ETSI GS CCM 001, overriding hadesdvstepmode while DTM takes the output.
++    const bool dtmFast = DVBRIDGE::DtmFast();
++    if (dtmFast)
++      read.step = static_cast<int>(CDVEngineSettings::Step::AUTOMATIC);
+     CDVEngineSettings::Advanced fromFile;
+     if (advanced)
+       fromFile.stepDown = advanced->m_videoDVStepDown;
+-    const CDVEngineSettings engine = CDVEngineSettings::Resolve(read, fromFile);
++    CDVEngineSettings engine = CDVEngineSettings::Resolve(read, fromFile);
++    const bool byDtmFast = dtmFast && engine.stepForced < 0;
++    if (byDtmFast)
++    {
++      engine.stepForced = ConversionStepLevel();
++      engine.stepAutomatic = false;
++    }
+     const bool changed =
+         engine.stepForced != m_convStep.Forced() || engine.stepAutomatic != m_convStep.Automatic();
+     m_convStep.Configure(engine.stepForced, engine.stepAutomatic);
+@@ -11924,6 +12358,7 @@ int CWinSystemGbmGLESContext::ConvStepLevel(uint64_t format, unsigned int ladder
+             "the highest level under it that changes it, or exactly)",
+             engine.stepForced,
+             engine.stepByAdvanced ? "advancedsettings.xml (dvstepdown)"
++            : byDtmFast           ? "the fast mode of the mapping (videoscreen.hadesdtmfast)"
+                                   : "the setting (videoscreen.hadesdvstepmode)",
+             DVStepWhat(engine.stepForced, m_dvConvertBridge && m_dvConvertBridge->CCMComposer()));
+       else if (!engine.stepAutomatic)
+@@ -13618,6 +14053,26 @@ void CWinSystemGbmGLESContext::LogDVStats(const char* period)
+   m_dvStats.hasLastShown = hasLastShown;
+ }
+ 
++void CWinSystemGbmGLESContext::LogDtmStats()
++{
++  // Hades: the format is the one kodi-diag eval reads (RE_DV_STATS / RE_DV_NOT_SHOWN /
++  // RE_DV_MAX_GAP). "last 10 s" is required: "until the end" over a partial window must never
++  // enter the frames/(windows*10) denominator. The kept-pictures count is zero here: on this path
++  // a picture held on the screen is drawn again from the bridge's reconstructed frame each pass.
++  CLog::Log(LOGINFO,
++            "DVBridge: last 10 s: {} frames shown ({} of them keeping the picture on the screen, "
++            "which was not drawn again), {} not shown, longest gap between shown frames {:.1f} ms; "
++            "frame-by-frame dynamic tone mapping",
++            m_dtmStats.shown, 0, m_dtmStats.notShown, m_dtmStats.gapMaxMs);
++  // Keep measuring the gap across the period boundary, as LogDVStats() does.
++  const auto lastShown = m_dtmStats.lastShown;
++  const bool hasLastShown = m_dtmStats.hasLastShown;
++  m_dtmStats = {};
++  m_dtmStats.start = std::chrono::steady_clock::now();
++  m_dtmStats.lastShown = lastShown;
++  m_dtmStats.hasLastShown = hasLastShown;
++}
++
+ bool CWinSystemGbmGLESContext::DVPresentStalled(bool plain, double presentMs, bool ahead)
+ {
+   const unsigned int stalls = m_dvPresentStall.Stalls();
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index ad78ee6..ed046c9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -256,6 +256,13 @@ public:
+   //! Hades: HDR10 measured as Dolby Vision: a picture queued for presentation is measured on the
+   //! GPU ahead of it (render thread; only while native output is on). false: not measured.
+   bool DVMeasurePicture(const CDVBridgeGLES::Layer& layer);
++  //! Hades: what kept the pictures of a video from being measured (their layout, HLG), told once
++  //! for the video: what is mapped to the display is then guided by their static metadata alone
++  void DVMeasureTold(const char* what);
++  //! Hades: whether the GUI of a menu, of a dialog or of the OSD is over the picture, rather than
++  //! subtitles alone (the elements that the GUI pass of the frame before drew, past what a
++  //! subtitle line draws): the mapping zeroes its contrast recovery for it (RenderDVConversion())
++  bool HeavyGuiOverPicture() const;
+   //! \param tellModeset (Hades) the other subsystems are told of the modeset that leaving the
+   //!        transport is (not while the window or the window system goes)
+   //! \param withMode (Hades) the restoration goes out with the mode that the caller selected, in
+@@ -382,7 +389,8 @@ public:
+                          const dvbridge_plain& plain,
+                          const CRect& source,
+                          const CRect& dest,
+-                         unsigned int serial);
++                         unsigned int serial,
++                         const CDVMetadataBuffer& metadata = {});
+   /*!
+    * \brief Hades: the bridge that draws the pictures of the mapping taken last is set up now, where
+    *        the renderer is configured for them (render thread), rather than by the first of them:
+@@ -946,8 +954,9 @@ private:
+   std::unique_ptr<CDVBridgeGLES> m_dvBridge;
+   //! Hades: HDR10 measured as Dolby Vision (DVMeasurePicture(), DVMeasuredMetadata()): the
+   //! measurement on the GPU and the decisions made of it, the epoch that tells the measurements of
+-  //! the stream as it plays now from those made before a jump, the pictures queued for measurement
+-  //! since, and for the log
++  //! the stream as it plays now from those made before a jump, the pictures this pass handled since
++  //! (measured, or left out in the fast mode: a picture drawn again takes no turn of its own), and
++  //! for the log
+   struct DVMeasureFree
+   {
+     void operator()(dvbridge_measure* m) const;
+@@ -960,9 +969,19 @@ private:
+   std::unique_ptr<dvbridge_measured, DVMeasuredFree> m_dvMeasured;
+   bool m_dvMeasureFailed = false;
+   std::atomic<bool> m_dvMeasureRestart{false};
++  //! Hades: whether the warning about a wider gamut mapped to SDR was given (DVBridge: an SDR
++  //! output does not signal the gamut of its picture, so the display is to be locked to it)
++  std::atomic<bool> m_sdrWideGamutTold{false};
+   uint64_t m_dvMeasureEpoch = 0;
+   std::deque<double> m_dvMeasureSubmitted;
++  //! Hades: the fast mode of the mapping (videoscreen.hadesdtmfastmode) measures every other
++  //! picture (DVMeasurePicture()): the picture drawn after one that was measured. Counted per
++  //! picture of the stream, and cleared where the stream jumps or changes
++  bool m_dvMeasureEveryOther = false;
++  //! ... and whether what kept the pictures of this video from being measured was said once
++  std::atomic<bool> m_dvMeasureTold{false};
+   double m_dvMeasuredPts = DVD_NOPTS_VALUE;
++  unsigned int m_dvMeasuredVideo = 0;
+   unsigned int m_dvMeasureFrames = 0, m_dvMeasureLate = 0, m_dvMeasureCuts = 0;
+   bool DVMeasureReady();
+   void DVMeasuredMetadata(const CDVBridgeGLES::Layer& layer, CDVMetadataBuffer& metadata);
+@@ -1552,6 +1571,21 @@ private:
+     std::chrono::steady_clock::time_point lastShown;
+   } m_dvStats;
+   void LogDVStats(const char* period);
++  //! Hades: presentation statistics of the frame-by-frame dynamic tone mapping path. Its pictures
++  //! are rebuilt by the bridge into an ordinary HDR10/SDR frame and go out through the ordinary
++  //! output, so native Dolby Vision is never signalled and LogDVStats() above is never reached:
++  //! the diagnostics had no "last 10 s" line to read on this path. These counters are kept in the
++  //! same format and logged every ten seconds instead; only one of the two logs runs per frame.
++  struct DtmStats
++  {
++    unsigned int shown = 0; //!< pictures presented (a standing still picture drawn again counts)
++    unsigned int notShown = 0;
++    double gapMaxMs = 0;
++    bool hasLastShown = false;
++    std::chrono::steady_clock::time_point start;
++    std::chrono::steady_clock::time_point lastShown;
++  } m_dtmStats;
++  void LogDtmStats();
+   std::atomic<unsigned int> m_dvDiscards{0};
+   std::atomic<unsigned int> m_dvBaseImportFailures{0}; //!< Hades: DVBaseImportFailed()
+   //! GPU time of the Dolby Vision work of a frame, from before PrepareHardware() to after the
+-- 
+2.43.0
+
