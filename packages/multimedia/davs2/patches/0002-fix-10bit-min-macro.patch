@@ -1,0 +1,13 @@
+Use DAVS2_MIN instead of MSVC-only min() in 10-bit bilinear intra pred.
+
+--- a/source/common/vec/intrinsic_intra-pred.cc	2026-12-07 21:26:36.796924650 +0800
++++ b/source/common/vec/intrinsic_intra-pred.cc	2026-12-07 21:26:36.796924650 +0800
+@@ -8549,7 +8549,7 @@
+     int x, y;
+     int ishift_x = tab_log2[iWidth];
+     int ishift_y = tab_log2[iHeight];
+-    int ishift = min(ishift_x, ishift_y);
++    int ishift = DAVS2_MIN(ishift_x, ishift_y);
+     int ishift_xy = ishift_x + ishift_y + 1;
+     int offset = 1 << (ishift_x + ishift_y);
+     int a, b, c, w, val;
