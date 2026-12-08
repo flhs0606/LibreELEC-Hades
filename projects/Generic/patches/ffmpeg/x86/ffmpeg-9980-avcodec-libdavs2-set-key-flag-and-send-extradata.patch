@@ -1,0 +1,42 @@
+avcodec/libdavs2: set AV_FRAME_FLAG_KEY on I/G frames and feed Annex-B extradata
+
+--- a/libavcodec/libdavs2.c	2026-12-07 21:31:34.076920284 +0800
++++ b/libavcodec/libdavs2.c	2026-12-07 21:31:34.076920284 +0800
+@@ -57,6 +57,16 @@
+         return AVERROR_EXTERNAL;
+     }
+ 
++    if (avctx->extradata_size >= 4 && avctx->extradata &&
++        avctx->extradata[0] == 0x00 && avctx->extradata[1] == 0x00 &&
++        avctx->extradata[2] == 0x01) {
++        cad->packet.data = avctx->extradata;
++        cad->packet.len  = avctx->extradata_size;
++        cad->packet.pts  = AV_NOPTS_VALUE;
++        cad->packet.dts  = AV_NOPTS_VALUE;
++        davs2_decoder_send_packet(cad->decoder, &cad->packet);
++    }
++
+     av_log(avctx, AV_LOG_VERBOSE, "decoder created. %p\n", cad->decoder);
+     return 0;
+ }
+@@ -96,16 +106,20 @@
+     case DAVS2_PIC_I:
+     case DAVS2_PIC_G:
+         frame->pict_type = AV_PICTURE_TYPE_I;
++        frame->flags    |= AV_FRAME_FLAG_KEY;
+         break;
+     case DAVS2_PIC_P:
+     case DAVS2_PIC_S:
+         frame->pict_type = AV_PICTURE_TYPE_P;
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
+         break;
+     case DAVS2_PIC_B:
+         frame->pict_type = AV_PICTURE_TYPE_B;
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
+         break;
+     case DAVS2_PIC_F:
+         frame->pict_type = AV_PICTURE_TYPE_S;
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
+         break;
+     default:
+         av_log(avctx, AV_LOG_ERROR, "Decoder error: unknown frame type\n");

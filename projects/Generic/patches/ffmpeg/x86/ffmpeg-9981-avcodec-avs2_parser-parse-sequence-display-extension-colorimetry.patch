@@ -1,0 +1,191 @@
+avcodec/avs2_parser: scan header units and parse sequence display extension colorimetry
+
+--- a/libavcodec/avs2.h	2026-12-07 21:31:34.080744273 +0800
++++ b/libavcodec/avs2.h	2026-12-07 21:31:34.080744273 +0800
+@@ -46,6 +46,11 @@
+     AVS2_PROFILE_MAIN10     = 0x22,
+ };
+ 
++#define AVS2_SEQ_DISPLAY_EXTENSION_ID 2
++
+ extern const AVRational ff_avs2_frame_rate_tab[16];
++extern const int ff_avs2_color_primaries_tab[10];
++extern const int ff_avs2_color_transfer_tab[15];
++extern const int ff_avs2_color_matrix_tab[12];
+ 
+ #endif
+--- a/libavcodec/avs2.c	2026-12-07 21:31:34.080744273 +0800
++++ b/libavcodec/avs2.c	2026-12-07 21:31:34.084568261 +0800
+@@ -20,6 +20,7 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
++#include "libavutil/pixfmt.h"
+ #include "avs2.h"
+ 
+ const AVRational ff_avs2_frame_rate_tab[16] = {
+@@ -40,3 +41,50 @@
+     { 0    , 0   }, // reserved
+     { 0    , 0   }  // reserved
+ };
++
++
++const int ff_avs2_color_primaries_tab[10] = {
++    AVCOL_PRI_RESERVED0,
++    AVCOL_PRI_BT709,
++    AVCOL_PRI_UNSPECIFIED,
++    AVCOL_PRI_RESERVED,
++    AVCOL_PRI_BT470M,
++    AVCOL_PRI_BT470BG,
++    AVCOL_PRI_SMPTE170M,
++    AVCOL_PRI_SMPTE240M,
++    AVCOL_PRI_FILM,
++    AVCOL_PRI_BT2020,
++};
++
++const int ff_avs2_color_transfer_tab[15] = {
++    AVCOL_TRC_RESERVED0,
++    AVCOL_TRC_BT709,
++    AVCOL_TRC_UNSPECIFIED,
++    AVCOL_TRC_RESERVED,
++    AVCOL_TRC_GAMMA22,
++    AVCOL_TRC_GAMMA28,
++    AVCOL_TRC_SMPTE170M,
++    AVCOL_TRC_SMPTE240M,
++    AVCOL_TRC_LINEAR,
++    AVCOL_TRC_LOG,
++    AVCOL_TRC_LOG_SQRT,
++    AVCOL_TRC_BT2020_12,
++    AVCOL_TRC_SMPTE2084,
++    AVCOL_TRC_UNSPECIFIED,
++    AVCOL_TRC_ARIB_STD_B67,
++};
++
++const int ff_avs2_color_matrix_tab[12] = {
++    AVCOL_SPC_RESERVED,
++    AVCOL_SPC_BT709,
++    AVCOL_SPC_UNSPECIFIED,
++    AVCOL_SPC_RESERVED,
++    AVCOL_SPC_FCC,
++    AVCOL_SPC_BT470BG,
++    AVCOL_SPC_SMPTE170M,
++    AVCOL_SPC_SMPTE240M,
++    AVCOL_SPC_BT2020_NCL,
++    AVCOL_SPC_BT2020_CL,
++    AVCOL_SPC_UNSPECIFIED,
++    AVCOL_SPC_UNSPECIFIED,
++};
+--- a/libavcodec/avs2_parser.c	2026-12-07 21:31:34.084568261 +0800
++++ b/libavcodec/avs2_parser.c	2026-12-07 21:31:34.084568261 +0800
+@@ -24,6 +24,7 @@
+ #include "get_bits.h"
+ #include "parser.h"
+ #include "parser_internal.h"
++#include "startcode.h"
+ 
+ static int avs2_find_frame_end(ParseContext *pc, const uint8_t *buf, int buf_size)
+ {
+@@ -132,35 +133,80 @@
+            aspect_ratio, avctx->framerate.num, avctx->framerate.den, low_delay);
+ }
+ 
+-static void parse_avs2_units(AVCodecParserContext *s, const uint8_t *buf,
+-                             int buf_size, AVCodecContext *avctx)
++static void parse_avs2_seq_display_ext(const uint8_t *buf, int buf_size,
++                                       AVCodecContext *avctx)
+ {
+-    if (buf_size < 5)
+-        return;
++    GetBitContext gb;
++    int extension_id, sample_range, colour_description;
+ 
+-    if (!(buf[0] == 0x0 && buf[1] == 0x0 && buf[2] == 0x1))
++    if (buf_size < 2 || init_get_bits8(&gb, buf, buf_size) < 0)
+         return;
+ 
+-    switch (buf[3]) {
+-    case AVS2_SEQ_START_CODE:
+-        parse_avs2_seq_header(s, buf + 4, buf_size - 4, avctx);
+-        return;
+-    case AVS2_INTRA_PIC_START_CODE:
+-        s->key_frame = 1;
+-        s->pict_type = AV_PICTURE_TYPE_I;
++    extension_id = get_bits(&gb, 4);
++    if (extension_id != AVS2_SEQ_DISPLAY_EXTENSION_ID)
+         return;
+-    case AVS2_INTER_PIC_START_CODE:
+-        s->key_frame = 0;
+-        if (buf_size > 9) {
+-            int pic_code_type = buf[8] & 0x3;
+-            if (pic_code_type == 1)
+-                s->pict_type = AV_PICTURE_TYPE_P;
+-            else if (pic_code_type == 3)
+-                s->pict_type = AV_PICTURE_TYPE_S;
+-            else
+-                s->pict_type = AV_PICTURE_TYPE_B;
++
++    skip_bits(&gb, 3); // video_format
++    sample_range = get_bits1(&gb);
++    avctx->color_range = sample_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
++
++    colour_description = get_bits1(&gb);
++    if (colour_description && get_bits_left(&gb) >= 24) {
++        unsigned primaries = get_bits(&gb, 8);
++        unsigned transfer  = get_bits(&gb, 8);
++        unsigned matrix    = get_bits(&gb, 8);
++
++        if (primaries < FF_ARRAY_ELEMS(ff_avs2_color_primaries_tab))
++            avctx->color_primaries = ff_avs2_color_primaries_tab[primaries];
++        if (transfer < FF_ARRAY_ELEMS(ff_avs2_color_transfer_tab))
++            avctx->color_trc = ff_avs2_color_transfer_tab[transfer];
++        if (matrix < FF_ARRAY_ELEMS(ff_avs2_color_matrix_tab))
++            avctx->colorspace = ff_avs2_color_matrix_tab[matrix];
++    }
++}
++
++static void parse_avs2_units(AVCodecParserContext *s, const uint8_t *buf,
++                             int buf_size, AVCodecContext *avctx)
++{
++    const uint8_t *buf_end = buf + buf_size;
++
++    while (buf < buf_end) {
++        uint32_t start_code = -1;
++        int bytes_left;
++
++        buf = avpriv_find_start_code(buf, buf_end, &start_code);
++        bytes_left = buf_end - buf;
++        if ((start_code & 0xFFFFFF00) != 0x100)
++            break;
++
++        switch (start_code & 0xFF) {
++        case AVS2_SEQ_START_CODE:
++            parse_avs2_seq_header(s, buf, bytes_left, avctx);
++            break;
++        case AVS2_EXTENSION_START_CODE:
++            parse_avs2_seq_display_ext(buf, bytes_left, avctx);
++            break;
++        case AVS2_INTRA_PIC_START_CODE:
++            s->key_frame = 1;
++            s->pict_type = AV_PICTURE_TYPE_I;
++            break;
++        case AVS2_INTER_PIC_START_CODE:
++            s->key_frame = 0;
++            if (bytes_left > 5) {
++                int pic_code_type = buf[4] & 0x3;
++                if (pic_code_type == 1)
++                    s->pict_type = AV_PICTURE_TYPE_P;
++                else if (pic_code_type == 3)
++                    s->pict_type = AV_PICTURE_TYPE_S;
++                else
++                    s->pict_type = AV_PICTURE_TYPE_B;
++            }
++            break;
++        default:
++            if ((start_code & 0xFF) < AVS2_SEQ_START_CODE)
++                return;
++            break;
+         }
+-        return;
+     }
+ }
+ 

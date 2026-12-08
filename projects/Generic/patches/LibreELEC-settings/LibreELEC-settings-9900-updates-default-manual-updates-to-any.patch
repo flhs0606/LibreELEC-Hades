@@ -1,0 +1,52 @@
+From 82f129c31add075c3b463dc67efb0cd9477e8d85 Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 8 Dec 2026 13:22:45 +0800
+Subject: [PATCH] updates: default manual updates to install without prompt (as
+ in LibreELEC)
+
+Match the busybox init default for this fork: non-Secure-Boot manual updates
+
+placed in /storage/.update/ install on reboot without popping up the on-screen
+
+confirmation dialog unless the user explicitly turns on "Ask before installing
+
+an update placed by hand". Secure Boot signature checks stay unchanged.
+---
+ resources/lib/hades_update.py    | 7 +++----
+ resources/lib/modules/updates.py | 2 +-
+ 2 files changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index 316a6c1..5065102 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -846,13 +846,12 @@ def read_approval(path):
+ 
+ 
+ def manual_choice(path):
+-    '''MANUAL_ANY when the choice in path is to install any update placed by hand without a question, as LibreELEC does;
+-    else 'ask' (also when there is no choice, or it cannot be read).'''
++    '''MANUAL_ANY by default (as LibreELEC does), unless the choice in path explicitly says 'ask'.'''
+     try:
+         with open(path, encoding='ascii') as f:
+-            return MANUAL_ANY if f.read(64).strip() == MANUAL_ANY else 'ask'
++            return 'ask' if f.read(64).strip() == 'ask' else MANUAL_ANY
+     except (OSError, UnicodeDecodeError):
+-        return 'ask'
++        return MANUAL_ANY
+ 
+ 
+ def set_manual_choice(path, any_update):
+diff --git a/resources/lib/modules/updates.py b/resources/lib/modules/updates.py
+index 365c129..03d6cbe 100644
+--- a/resources/lib/modules/updates.py
++++ b/resources/lib/modules/updates.py
+@@ -148,7 +148,7 @@ class updates(modules.Module):
+                 # choice is kept where the init reads it (HADES_MANUAL)
+                 'ManualUpdates': {
+                     'name': 34300,
+-                    'value': '1',
++                    'value': '0',
+                     'action': 'set_manual_updates',
+                     'type': 'bool',
+                     'InfoText': 34301,
