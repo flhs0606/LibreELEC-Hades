@@ -1,14 +1,18 @@
-From 6d6059460b9675fc9d103600bb2b0b54e51dda6d Mon Sep 17 00:00:00 2001
+From 5e858e22eca553e1bb89cdcb2f808f6948ce3f00 Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
-Date: Tue, 8 Dec 2026 15:20:27 +0800
-Subject: [PATCH] guilib: CJK line wrapping, FileItem art lookup, and Estuary
- description left align
+Date: Tue, 8 Dec 2026 21:26:23 +0800
+Subject: [PATCH] guilib: CJK line wrapping, FileItem art lookup, Estuary
+ align, and CFile::Open reset
 
+Includes resetting m_pFile on failed CFile::Open() and closing bi.fp on
+failed CUDFBlockInput::OpenAgain() to prevent stale already-open errors.
 ---
  addons/skin.estuary/xml/SettingsCategory.xml |  2 +-
  xbmc/FileItem.cpp                            | 20 +++++
+ xbmc/filesystem/File.cpp                     | 11 +++
+ xbmc/filesystem/UDFBlockInput.cpp            |  1 +
  xbmc/guilib/GUITextLayout.cpp                | 94 +++++++++++++++++++-
- 3 files changed, 112 insertions(+), 4 deletions(-)
+ 5 files changed, 124 insertions(+), 4 deletions(-)
 
 diff --git a/addons/skin.estuary/xml/SettingsCategory.xml b/addons/skin.estuary/xml/SettingsCategory.xml
 index cd305a1..149a0c6 100644
@@ -68,6 +72,67 @@ index 33c7755..f312307 100644
        return true;
      }
  
+diff --git a/xbmc/filesystem/File.cpp b/xbmc/filesystem/File.cpp
+index bdf586a..587f940 100644
+--- a/xbmc/filesystem/File.cpp
++++ b/xbmc/filesystem/File.cpp
+@@ -332,7 +332,10 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
+     try
+     {
+       if (!m_pFile->Open(authUrl))
++      {
++        m_pFile.reset();
+         return false;
++      }
+     }
+     catch (CRedirectException *pRedirectEx)
+     {
+@@ -350,18 +353,25 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
+           CURL newAuthUrl = URIUtils::AddCredentials(*pNewUrl);
+ 
+           if (!m_pFile->Open(newAuthUrl))
++          {
++            m_pFile.reset();
+             return false;
++          }
+         }
+         else
+         {
+           if (!m_pFile->Open(authUrl))
++          {
++            m_pFile.reset();
+             return false;
++          }
+         }
+       }
+     }
+     catch (...)
+     {
+       CLog::Log(LOGERROR, "File::Open - unknown exception when opening {}", file.GetRedacted());
++      m_pFile.reset();
+       return false;
+     }
+ 
+@@ -382,6 +392,7 @@ bool CFile::Open(const CURL& file, const unsigned int flags)
+   XBMCCOMMONS_HANDLE_UNCHECKED
+   catch (...) { CLog::Log(LOGERROR, "{} - Unhandled exception", __FUNCTION__); }
+   CLog::Log(LOGERROR, "{} - Error opening {}", __FUNCTION__, file.GetRedacted());
++  m_pFile.reset();
+   return false;
+ }
+ 
+diff --git a/xbmc/filesystem/UDFBlockInput.cpp b/xbmc/filesystem/UDFBlockInput.cpp
+index 5a8df53..185ebfa 100644
+--- a/xbmc/filesystem/UDFBlockInput.cpp
++++ b/xbmc/filesystem/UDFBlockInput.cpp
+@@ -56,6 +56,7 @@ bool CUDFBlockInput::OpenAgain(UDF_BI& bi)
+ 
+   if (!bi.fp->Open(bi.path))
+   {
++    bi.fp->Close();
+     CLog::Log(LOGERROR, "CUDFBlockInput::Read - the image {} could not be opened again",
+               CURL::GetRedacted(bi.path));
+     return false;
 diff --git a/xbmc/guilib/GUITextLayout.cpp b/xbmc/guilib/GUITextLayout.cpp
 index 409e77e..b32fa7f 100644
 --- a/xbmc/guilib/GUITextLayout.cpp
@@ -176,6 +241,3 @@ index 409e77e..b32fa7f 100644
        const float wordWidth = widthOf(current, wordEnd);
  
        // Try to include word + trailing space
--- 
-2.43.0
-

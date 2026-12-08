@@ -745,17 +745,20 @@ index f4f3e3d..86c4c4a 100644
          ok = composed_luma && chroma &&
               dvbridge_source_rows(r->source_packer, &r->source_params, chroma,
                                    geometry.source_width, geometry.source_height, geometry.x,
-@@ -2059,8 +2066,12 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+@@ -2059,8 +2066,15 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
          hlg_to_pq(&image, &target);
      // Own exact PQ-zero borders below (base_params(): PL_CLEAR_SKIP). Do not translate an sRGB clear
      // color through the output transfer function or clear a full-raster frame twice.
 +    /* Hades: when native DV frames with GUI/subtitles switch to converted transport because the
-+     * GPU cannot keep up (gui_converted), also step down composed chroma upscaling to bilinear
-+     * (level 3) instead of 2-pass Lanczos so 4K60 styled subtitles stay within the 16.7 ms budget. */
++     * GPU cannot keep up (gui_converted), also step down chroma upscaling to bilinear (level 3)
++     * and compose directly via libplacebo (for PQ base layers) rather than running extra CCM 001
++     * intermediate YCbCr passes so 4K60 GUI/subtitles stay within the 16.7 ms budget. */
      bool ccm_composed = false;
 -    struct pl_render_params params = base_params(r, &ccm_composed, r->step);
 +    const int step = r->gui_converted && r->step < 3 ? 3 : r->step;
 +    struct pl_render_params params = base_params(r, &ccm_composed, step);
++    if (r->gui_converted && r->base_transfer == DVBRIDGE_BASE_PQ)
++        params.dovi_ccm = false;
      params.min_fbo_precision = 32;
      unsigned margins[4];
      if (!dvbridge_active_area(r->pending, margins)) {
