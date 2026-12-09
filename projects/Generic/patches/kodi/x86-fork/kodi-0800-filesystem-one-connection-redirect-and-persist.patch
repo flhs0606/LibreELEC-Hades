@@ -1,0 +1,331 @@
+From 4c20dd8bb0a641061c773b1cdc276cec5c3bce06 Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 8 Dec 2026 23:06:14 +0800
+Subject: [PATCH] filesystem: enforce one-connection after redirect, persist
+ hosts, and skip sidecar probes
+
+Check CHttpSourceMemory::AllowsOneConnection(HostOf(m_url)) after
+CURLINFO_EFFECTIVE_URL is resolved in CCurlFile::Open() so redirected
+sources (such as .strm resolvers) disable multisession immediately, and
+persist learned one-connection hosts to
+special://profile/hades-http-one-connection.txt.
+
+Also reuse CHttpSourceMemory::AllowsOneConnectionFor() to skip sibling
+directory/sidecar HTTP probes (external audio/subtitle listing, EDL, and
+local art lookups) on LAN-hosted .strm resolvers that redirect to a
+one-connection CDN.
+---
+ xbmc/FileItem.cpp                    |  6 +++
+ xbmc/Util.cpp                        | 13 +++---
+ xbmc/cores/VideoPlayer/Edl.cpp       | 11 +++++
+ xbmc/filesystem/CurlFile.cpp         | 11 +++++
+ xbmc/filesystem/HttpSourceMemory.cpp | 67 ++++++++++++++++++++++++++++
+ xbmc/utils/ArtUtils.cpp              | 15 ++++++-
+ xbmc/video/VideoThumbLoader.cpp      |  4 +-
+ 7 files changed, 119 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index f312307..e0081cd 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -15,6 +15,7 @@
+ #include "filesystem/CurlFile.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
++#include "filesystem/HttpSourceMemory.h"
+ #include "filesystem/MultiPathDirectory.h"
+ #include "filesystem/MusicDatabaseDirectory/DirectoryNode.h"
+ #include "filesystem/MusicDatabaseDirectory/QueryParams.h"
+@@ -1890,6 +1891,11 @@ std::string CFileItem::GetUserMusicThumb(bool alwaysCheckRemote /* = false */, b
+ 
+ bool CFileItem::SkipLocalArt() const
+ {
++  const std::string checkPath =
++      URIUtils::IsBlurayPath(m_strPath) ? URIUtils::GetDiscFile(m_strPath) : m_strPath;
++  if (XFILE::CHttpSourceMemory::AllowsOneConnectionFor(checkPath))
++    return true;
++
+   return (m_strPath.empty() || StringUtils::StartsWithNoCase(m_strPath, "newsmartplaylist://") ||
+           StringUtils::StartsWithNoCase(m_strPath, "newplaylist://") || m_bIsShareOrDrive ||
+           NETWORK::IsInternetStream(*this) || URIUtils::IsUPnP(m_strPath) ||
+diff --git a/xbmc/Util.cpp b/xbmc/Util.cpp
+index 85b5a40..2555bfd 100644
+--- a/xbmc/Util.cpp
++++ b/xbmc/Util.cpp
+@@ -2150,7 +2150,8 @@ bool IsDiscOnTheInternet(const std::string& videoPath)
+   if (!URIUtils::IsBlurayPath(videoPath))
+     return false;
+   const std::string disc{URIUtils::GetDiscFile(videoPath)};
+-  return URIUtils::IsInternetStream(disc) && !URIUtils::IsOnLAN(disc);
++  return (URIUtils::IsInternetStream(disc) && !URIUtils::IsOnLAN(disc)) ||
++         XFILE::CHttpSourceMemory::AllowsOneConnectionFor(disc);
+ }
+ } // namespace
+ 
+@@ -2251,8 +2252,9 @@ void CUtil::ScanForExternalSubtitles(const std::string& strMovie,
+             "isInternetStream={} isOnLAN={} isPvr={}",
+             CURL::GetRedacted(item.GetPath()), CURL::GetRedacted(item.GetDynPath()), isStrmAnchor,
+             isPlayList, isVideo, isInternetStream, isOnLAN, isPvr);
+-  if ((isInternetStream && !isOnLAN) || (!isStrmAnchor && isPlayList) || isPvr ||
+-      (!isStrmAnchor && !isVideo))
++  if ((isInternetStream && !isOnLAN) ||
++      (!isStrmAnchor && XFILE::CHttpSourceMemory::AllowsOneConnectionFor(item.GetDynPath())) ||
++      (!isStrmAnchor && isPlayList) || isPvr || (!isStrmAnchor && !isVideo))
+     return;
+   if (IsDiscOnTheInternet(strMovie))
+   {
+@@ -2614,8 +2616,9 @@ void CUtil::ScanForExternalAudio(const std::string& videoPath,
+                                  const CVideoInfoTag* tag /* = nullptr */)
+ {
+   CFileItem item(videoPath, false);
+-  if (NETWORK::IsInternetStream(item) || PLAYLIST::IsPlayList(item) || item.IsLiveTV() ||
+-      item.IsPVR() || !VIDEO::IsVideo(item))
++  if (NETWORK::IsInternetStream(item) ||
++      XFILE::CHttpSourceMemory::AllowsOneConnectionFor(item.GetDynPath()) ||
++      PLAYLIST::IsPlayList(item) || item.IsLiveTV() || item.IsPVR() || !VIDEO::IsVideo(item))
+     return;
+   if (IsDiscOnTheInternet(videoPath))
+   {
+diff --git a/xbmc/cores/VideoPlayer/Edl.cpp b/xbmc/cores/VideoPlayer/Edl.cpp
+index e1d5ab2..3b3dc05 100644
+--- a/xbmc/cores/VideoPlayer/Edl.cpp
++++ b/xbmc/cores/VideoPlayer/Edl.cpp
+@@ -14,6 +14,7 @@
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "cores/EdlEdit.h"
++#include "filesystem/HttpSourceMemory.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/StringUtils.h"
+@@ -74,6 +75,16 @@ bool CEdl::ReadEditDecisionLists(const CFileItem& fileItem,
+ {
+   Clear();
+ 
++  const std::string& dynPath = fileItem.GetDynPath();
++  const std::string edlTarget =
++      URIUtils::IsBlurayPath(dynPath) ? URIUtils::GetDiscFile(dynPath) : dynPath;
++  if (XFILE::CHttpSourceMemory::AllowsOneConnectionFor(edlTarget))
++  {
++    CLog::LogF(LOGDEBUG, "Skipping EDL lookup for one-connection HTTP source: {}",
++               XFILE::CHttpSourceMemory::ShortForLog(edlTarget));
++    return false;
++  }
++
+   CLog::LogF(LOGDEBUG, "Checking for edit decision lists (EDL) for: {}",
+              CURL::GetRedacted(fileItem.GetDynPath()));
+ 
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index 07ca6bd..f8c1124 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -1369,6 +1369,17 @@ bool CCurlFile::Open(const CURL& url)
+     m_url = efurl;
+   }
+ 
++  // Hades-fork: a redirect may land on a host already known to allow only one
++  // connection (the check above ran on url2 before CURLINFO_EFFECTIVE_URL).
++  if (m_multisession && CHttpSourceMemory::AllowsOneConnection(HostOf(m_url)))
++  {
++    CLog::Log(LOGINFO,
++              "CCurlFile::Open - {}: the server refused a second connection to a file before, "
++              "so this file is read over one connection",
++              CHttpSourceMemory::ShortForLog(m_url));
++    m_multisession = false;
++  }
++
+   // Hades: an address that is itself where a redirect of another file sent to
+   if (m_origUrl.empty())
+   {
+diff --git a/xbmc/filesystem/HttpSourceMemory.cpp b/xbmc/filesystem/HttpSourceMemory.cpp
+index ccf76f7..f804f23 100644
+--- a/xbmc/filesystem/HttpSourceMemory.cpp
++++ b/xbmc/filesystem/HttpSourceMemory.cpp
+@@ -8,9 +8,14 @@
+ 
+ #include "HttpSourceMemory.h"
+ 
++#include "SpecialProtocol.h"
++#include "utils/log.h"
++
+ #include <algorithm>
+ #include <cctype>
+ #include <deque>
++#include <filesystem>
++#include <fstream>
+ #include <mutex>
+ 
+ using namespace XFILE;
+@@ -21,7 +26,9 @@ std::mutex g_lock;
+ std::deque<CHttpSourceMemory::Redirect> g_redirects; // newest last
+ std::deque<CHttpSourceMemory::Redirect> g_direct; // reached as they are, newest last
+ std::deque<std::string> g_discImages;
++constexpr const char* ONE_CONNECTION_MEMORY = "special://profile/hades-http-one-connection.txt";
+ std::deque<std::string> g_oneConnection;
++bool g_oneConnectionLoaded = false;
+ 
+ bool EqualsNoCase(std::string_view a, std::string_view b)
+ {
+@@ -39,6 +46,62 @@ void Bound(std::deque<T>& list, std::size_t max)
+   while (list.size() > max)
+     list.pop_front();
+ }
++
++void LoadOneConnectionLocked()
++{
++  if (g_oneConnectionLoaded)
++    return;
++  const std::string path = CSpecialProtocol::TranslatePath(ONE_CONNECTION_MEMORY);
++  if (path.empty())
++    return;
++  g_oneConnectionLoaded = true;
++  std::ifstream in(path);
++  if (!in.is_open())
++    return;
++  std::size_t loaded = 0;
++  std::string line;
++  while (std::getline(in, line))
++  {
++    while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back())))
++      line.pop_back();
++    std::size_t start = 0;
++    while (start < line.size() && std::isspace(static_cast<unsigned char>(line[start])))
++      start++;
++    if (start > 0)
++      line.erase(0, start);
++    if (line.empty() || line[0] == '#')
++      continue;
++    if (std::ranges::any_of(g_oneConnection,
++                            [&](const std::string& h) { return EqualsNoCase(h, line); }))
++      continue;
++    g_oneConnection.push_back(std::move(line));
++    Bound(g_oneConnection, CHttpSourceMemory::MAX_ONE_CONNECTION_HOSTS);
++    loaded++;
++  }
++  if (loaded > 0)
++    CLog::Log(LOGINFO, "CHttpSourceMemory: loaded {} one-connection host(s) from {}", loaded,
++              ONE_CONNECTION_MEMORY);
++}
++
++void SaveOneConnectionLocked()
++{
++  const std::string path = CSpecialProtocol::TranslatePath(ONE_CONNECTION_MEMORY);
++  if (path.empty())
++    return;
++  const std::string tmp = path + ".new";
++  {
++    std::ofstream out(tmp, std::ios::trunc);
++    if (!out.is_open())
++      return;
++    for (const auto& host : g_oneConnection)
++      out << host << '\n';
++    out.flush();
++    if (!out.good())
++      return;
++  }
++  std::error_code ec;
++  std::filesystem::rename(tmp, path, ec);
++}
+ } // namespace
+ 
+ std::string CHttpSourceMemory::Key(std::string_view url)
+@@ -165,11 +228,13 @@ void CHttpSourceMemory::RememberOneConnection(const std::string& host)
+   if (host.empty())
+     return;
+   std::lock_guard lock(g_lock);
++  LoadOneConnectionLocked();
+   if (std::ranges::any_of(g_oneConnection,
+                           [&](const std::string& h) { return EqualsNoCase(h, host); }))
+     return;
+   g_oneConnection.push_back(host);
+   Bound(g_oneConnection, MAX_ONE_CONNECTION_HOSTS);
++  SaveOneConnectionLocked();
+ }
+ 
+ bool CHttpSourceMemory::AllowsOneConnection(const std::string& host)
+@@ -177,6 +242,7 @@ bool CHttpSourceMemory::AllowsOneConnection(const std::string& host)
+   if (host.empty())
+     return false;
+   std::lock_guard lock(g_lock);
++  LoadOneConnectionLocked();
+   return std::ranges::any_of(g_oneConnection,
+                              [&](const std::string& h) { return EqualsNoCase(h, host); });
+ }
+@@ -239,4 +305,5 @@ void CHttpSourceMemory::Clear()
+   g_redirects.clear();
+   g_discImages.clear();
+   g_oneConnection.clear();
++  g_oneConnectionLoaded = true;
+ }
+diff --git a/xbmc/utils/ArtUtils.cpp b/xbmc/utils/ArtUtils.cpp
+index ac0925c..35de992 100644
+--- a/xbmc/utils/ArtUtils.cpp
++++ b/xbmc/utils/ArtUtils.cpp
+@@ -14,6 +14,7 @@
+ #include "TextureCache.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
++#include "filesystem/HttpSourceMemory.h"
+ #include "filesystem/MultiPathDirectory.h"
+ #include "filesystem/StackDirectory.h"
+ #include "music/MusicFileItemClassify.h"
+@@ -240,7 +241,11 @@ std::string GetLocalArtBaseFilename(const CFileItem& item,
+     strFile = CMultiPathDirectory::GetFirstPath(item.GetPath());
+ 
+   if (URIUtils::IsBlurayPath(item.GetDynPath()))
+-    file = strFile = URIUtils::GetDiscFile(item.GetDynPath());
++  {
++    const std::string disc{URIUtils::GetDiscFile(item.GetDynPath())};
++    if (!XFILE::CHttpSourceMemory::AllowsOneConnectionFor(disc))
++      file = strFile = disc;
++  }
+ 
+   bool isOpticalMediaFolder{false};
+   if (URIUtils::IsOpticalMediaFile(file) && !URIUtils::IsArchive(url))
+@@ -299,6 +304,11 @@ std::string GetLocalArtBaseFilename(const CFileItem& item,
+   if (strFile.empty())
+     strFile = item.GetDynPath();
+ 
++  const std::string artCheck =
++      URIUtils::IsBlurayPath(strFile) ? URIUtils::GetDiscFile(strFile) : strFile;
++  if (XFILE::CHttpSourceMemory::AllowsOneConnectionFor(artCheck))
++    return "";
++
+   return strFile;
+ }
+ 
+@@ -340,7 +350,8 @@ std::string GetLocalFanart(const CFileItem& item)
+     file = URIUtils::GetDiscFile(file);
+ 
+   // no local fanart available for these
+-  if (NETWORK::IsInternetStream(item) || URIUtils::IsUPnP(file) || item.IsLiveTV() ||
++  if (NETWORK::IsInternetStream(item) || XFILE::CHttpSourceMemory::AllowsOneConnectionFor(file) ||
++      URIUtils::IsUPnP(file) || item.IsLiveTV() ||
+       item.IsPlugin() || item.IsAddonsPath() || item.IsDVD() ||
+       (URIUtils::IsFTP(file) &&
+        !CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_bFTPThumbs) ||
+diff --git a/xbmc/video/VideoThumbLoader.cpp b/xbmc/video/VideoThumbLoader.cpp
+index 5217e35..ee7d979 100644
+--- a/xbmc/video/VideoThumbLoader.cpp
++++ b/xbmc/video/VideoThumbLoader.cpp
+@@ -17,6 +17,7 @@
+ #include "cores/VideoSettings.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
++#include "filesystem/HttpSourceMemory.h"
+ #include "filesystem/StackDirectory.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/StereoscopicsManager.h"
+@@ -308,7 +309,8 @@ bool CVideoThumbLoader::LoadItemLookup(CFileItem* pItem)
+       else
+       {
+         // the cached file is gone, so forget it
+-        if (!cachedArt.empty() && !CFile::Exists(cachedArt))
++        if (!cachedArt.empty() &&
++            (XFILE::CHttpSourceMemory::AllowsOneConnectionFor(cachedArt) || !CFile::Exists(cachedArt)))
+         {
+           CLog::LogF(LOGDEBUG, "cached {} art {} for {} is gone, forgetting it", type,
+                      CURL::GetRedacted(cachedArt), CURL::GetRedacted(pItem->GetPath()));
+-- 
+2.43.0
+
