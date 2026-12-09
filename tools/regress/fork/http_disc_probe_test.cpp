@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 LibreELEC Hades Fork
+
+#include "HttpSourceMemory.h"
+#include "SpecialProtocol.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+std::string CSpecialProtocol::TranslatePath(const std::string&)
+{
+  return {};
+}
+
+namespace
+{
+int g_checks = 0;
+int g_failures = 0;
+
+void Check(bool ok, const char* msg)
+{
+  ++g_checks;
+  if (!ok)
+  {
+    ++g_failures;
+    std::fprintf(stderr, "FAIL: %s\n", msg);
+  }
+}
+
+std::string ReadFile(const std::string& path)
+{
+  std::ifstream in(path);
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+  using namespace XFILE;
+  using namespace std::chrono_literals;
+
+  // 1. RememberRedirect preserves target, mimeType, seekable, and Content-Disposition fileName
+  CHttpSourceMemory::Clear();
+  const std::string origin = "http://192.168.5.222:3000/redirect_url";
+  const std::string cdnIso = "https://cdnfhnfile.115cdn.net/abc/movie.iso?t=1";
+  CHttpSourceMemory::RememberRedirect(origin, cdnIso, "application/force-download", true,
+                                      "Decision.to.Leave.2022.iso");
+  const auto gotRedirect = CHttpSourceMemory::FindByOrigin(origin + "|User-Agent=Kodi", 30s);
+  Check(gotRedirect.has_value(), "FindByOrigin matches redirect ignoring protocol options");
+  if (gotRedirect)
+  {
+    Check(gotRedirect->target == cdnIso, "FindByOrigin returns redirected ISO URL");
+    Check(gotRedirect->mimeType == "application/force-download", "FindByOrigin keeps CDN MIME type");
+    Check(gotRedirect->seekable, "FindByOrigin keeps seekable flag");
+    Check(gotRedirect->fileName == "Decision.to.Leave.2022.iso",
+          "FindByOrigin keeps Content-Disposition fileName");
+  }
+
+  // 2. RememberDirect preserves Content-Disposition fileName for extensionless direct URLs
+  const std::string directUrl = "https://cdn.example.com/stream/12345";
+  CHttpSourceMemory::RememberDirect(directUrl, "application/octet-stream", "BD_DISC.ISO");
+  const auto gotDirect = CHttpSourceMemory::FindByOrigin(directUrl, 30s);
+  Check(gotDirect.has_value(), "FindByOrigin matches direct URL");
+  if (gotDirect)
+  {
+    Check(gotDirect->target == directUrl, "Direct entry target equals origin");
+    Check(gotDirect->fileName == "BD_DISC.ISO", "Direct entry keeps Content-Disposition fileName");
+  }
+
+  // 3. Disc-image MIME helper rejects generic download types while matching ISO/UDF types
+  Check(CHttpSourceMemory::IsDiscImageMimeType("application/x-iso9660-image"),
+        "recognizes application/x-iso9660-image");
+  Check(!CHttpSourceMemory::IsDiscImageMimeType("application/force-download"),
+        "does not treat application/force-download as explicit disc MIME");
+  Check(!CHttpSourceMemory::IsDiscImageMimeType("application/octet-stream"),
+        "does not treat application/octet-stream as explicit disc MIME");
+
+  // 4. Source checks on unpacked Kodi files (when Kodi dir path is passed)
+  if (argc > 1)
+  {
+    const std::string kodiDir = argv[1];
+    const std::string appPlay = ReadFile(kodiDir + "/xbmc/application/ApplicationPlay.cpp");
+    const std::string curlFile = ReadFile(kodiDir + "/xbmc/filesystem/CurlFile.cpp");
+
+    const size_t findPos = appPlay.find("CHttpSourceMemory::FindByOrigin(path");
+    const size_t mimePos = appPlay.find("!IsGenericDownloadMimeType(mime)");
+    const size_t probePos = appPlay.find("CTargetProbe probe{path}");
+    Check(findPos != std::string::npos, "DetectDiscImage checks CHttpSourceMemory::FindByOrigin");
+    Check(mimePos != std::string::npos, "DetectDiscImage uses IsGenericDownloadMimeType");
+    Check(probePos != std::string::npos, "DetectDiscImage keeps CTargetProbe fallback");
+    Check(findPos < mimePos && mimePos < probePos,
+          "FindByOrigin runs before MIME guard and CTargetProbe fallback");
+    Check(appPlay.find("application/force-download") != std::string::npos &&
+              appPlay.find("application/x-download") != std::string::npos,
+          "IsGenericDownloadMimeType covers download MIME types");
+
+    Check(curlFile.find("const std::string& origin = cachedOrigin.empty() ? m_url : cachedOrigin;") !=
+              std::string::npos,
+          "CCurlFile::Stat compares efurl against cachedOrigin when reusing redirects");
+    Check(curlFile.find("CHttpSourceMemory::RememberDirect(asked, mimeType, fileName);") !=
+              std::string::npos,
+          "CCurlFile::ProbeTarget remembers direct responses with fileName");
+  }
+
+  if (g_failures > 0)
+  {
+    std::fprintf(stderr, "http_disc_probe_test: %d/%d checks failed\n", g_failures, g_checks);
+    return EXIT_FAILURE;
+  }
+  std::printf("http_disc_probe_test: %d/%d checks passed\n", g_checks, g_checks);
+  return EXIT_SUCCESS;
+}

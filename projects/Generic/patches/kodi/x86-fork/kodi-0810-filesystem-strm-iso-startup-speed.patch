@@ -1,4 +1,4 @@
-From 33849f07a43c679870871b45e945b74f1c4c78e9 Mon Sep 17 00:00:00 2001
+From d8b7b73733e54e5e97e48d13f3b44f4641b3a701 Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
 Date: Wed, 9 Dec 2026 08:11:00 +0800
 Subject: [PATCH] filesystem: speed up .strm disc-image startup
@@ -7,14 +7,29 @@ Skip HEAD MIME lookups in CPlayListFactory and CFileItem::FillInMimeType
 for HTTP URLs with explicit disc-image extensions (.iso/.img/.nrg/.udf),
 enlarge CUDFBlockInput::PIECES_KEPT from 8 to 64 (8 MiB), reuse recent
 seekable/disc-image HTTP redirects from CHttpSourceMemory in CCurlFile,
-and delay CUDFContext::Suspend() for 5s so consecutive disc probes and
-player startup reuse one live HTTP connection (closing immediately on
-image switch, Libdvd fallback, or shutdown).
+reuse cached redirects/Content-Disposition metadata and tolerate generic
+download MIME types in CApplicationPlay::DetectDiscImage(), and delay
+CUDFContext::Suspend() for 5s so consecutive disc probes and player
+startup reuse one live HTTP connection (closing immediately on image
+switch, Libdvd fallback, or shutdown).
 ---
+ xbmc/FileItem.cpp                             |   7 +
+ xbmc/application/Application.cpp              |  12 +-
+ xbmc/application/ApplicationPlay.cpp          | 103 ++++++++---
+ .../DVDInputStreams/DVDFactoryInputStream.cpp |  10 ++
+ xbmc/filesystem/CurlFile.cpp                  | 113 ++++++++++--
+ xbmc/filesystem/HttpSourceMemory.cpp          |  14 +-
+ xbmc/filesystem/HttpSourceMemory.h            |  10 +-
+ xbmc/filesystem/UDFBlockInput.h               |   2 +-
+ xbmc/filesystem/UDFContext.cpp                | 169 +++++++++++++++---
+ xbmc/filesystem/UDFContext.h                  |  12 ++
+ 10 files changed, 376 insertions(+), 76 deletions(-)
+
 diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index e0081cd..a9c3c40 100644
 --- a/xbmc/FileItem.cpp
 +++ b/xbmc/FileItem.cpp
-@@ -1193,6 +1193,13 @@
+@@ -1193,6 +1193,13 @@ void CFileItem::FillInMimeType(bool lookup /*= true*/)
               StringUtils::StartsWithNoCase(GetDynPath(), "http://") ||
               StringUtils::StartsWithNoCase(GetDynPath(), "https://"))
      {
@@ -29,6 +44,7 @@ diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
        if (!lookup)
          return;
 diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index f81e83d..9c48092 100644
 --- a/xbmc/application/Application.cpp
 +++ b/xbmc/application/Application.cpp
 @@ -76,6 +76,9 @@
@@ -41,7 +57,7 @@ diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
  #include "filesystem/PluginDirectory.h"
  #include "filesystem/SpecialProtocol.h"
  #include "guilib/GUIAudioManager.h"
-@@ -2045,6 +2048,9 @@
+@@ -2045,6 +2048,9 @@ bool CApplication::Cleanup()
  #ifdef HAVE_LIBBLURAY
      CServiceBroker::UnregisterBlurayDiscCache();
  #endif
@@ -51,7 +67,7 @@ diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
  
      CServiceBroker::UnregisterSpeechRecognition();
  
-@@ -2483,7 +2489,8 @@
+@@ -2483,7 +2489,8 @@ bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIS
        return ProcessAndStartPlaylist(smartpl.GetName(), playlist, smartplPlaylistId);
      }
    }
@@ -61,7 +77,7 @@ diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
    {
      // Not owner. Dialog auto-deletes itself.
      CGUIDialogCache* dlgCache = new CGUIDialogCache(
-@@ -3030,6 +3037,9 @@
+@@ -3030,6 +3037,9 @@ void CApplication::ProcessSlow()
  
    // check for any idle curl connections
    g_curlInterface.CheckIdle();
@@ -71,7 +87,146 @@ diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
  
    CServiceBroker::GetGUI()->GetLargeTextureManager().CleanupUnusedImages();
  
+diff --git a/xbmc/application/ApplicationPlay.cpp b/xbmc/application/ApplicationPlay.cpp
+index ba2aa54..64e380f 100644
+--- a/xbmc/application/ApplicationPlay.cpp
++++ b/xbmc/application/ApplicationPlay.cpp
+@@ -33,6 +33,7 @@
+ #include "threads/IRunnable.h"
+ #include "utils/DiscsUtils.h"
+ #include "utils/FileExtensionProvider.h"
++#include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+ #include "video/Bookmark.h"
+@@ -555,6 +556,52 @@ public:
+  * before; the stream factory takes what was asked here instead of asking again
+  * (CDVDFactoryInputStream).
+  */
++bool IsGenericDownloadMimeType(std::string_view mimeType)
++{
++  if (mimeType.empty())
++    return true;
++  for (std::string_view generic : {"application/octet-stream", "binary/octet-stream",
++                                   "application/force-download", "application/x-download",
++                                   "application/download", "application/unknown"})
++  {
++    if (StringUtils::EqualsNoCase(mimeType, generic))
++      return true;
++  }
++  return false;
++}
++
++bool ApplyDetectedDiscImage(CFileItem& item,
++                            const std::string& originPath,
++                            const std::string& targetUrl,
++                            const std::string& mimeType,
++                            const std::string& fileName,
++                            std::string_view timingLabel)
++{
++  const bool byAddress{URIUtils::HasExtension(targetUrl, ".img|.iso|.nrg|.udf")};
++  const bool byType{XFILE::CHttpSourceMemory::IsDiscImageMimeType(mimeType)};
++  const bool byName{!fileName.empty() &&
++                    URIUtils::HasExtension(fileName, ".img|.iso|.nrg|.udf")};
++  if (!byAddress && !byType && !byName)
++    return false;
++
++  CURL target{targetUrl};
++  target.SetProtocolOptions(CURL(originPath).GetProtocolOptions());
++  if (!byAddress)
++    XFILE::CHttpSourceMemory::RememberDiscImage(target.Get());
++  item.SetDynPath(target.Get());
++  if (!mimeType.empty())
++    item.SetMimeType(mimeType);
++  CLog::Log(
++      LOGINFO,
++      "CApplicationPlay: {} leads to a disc image, as {} says: {} ({}); it plays as a disc",
++      XFILE::CHttpSourceMemory::ShortForLog(originPath),
++      byAddress ? "the extension of the address it sends to"
++      : byType  ? fmt::format("the type its server gives it ({})", mimeType)
++                : fmt::format("the name its server gives it ({})", fileName),
++      XFILE::CHttpSourceMemory::ShortForLog(target.Get()), timingLabel);
++  return true;
++}
++
+ void DetectDiscImage(CFileItem& item)
+ {
+   const std::string path{item.GetDynPath()};
+@@ -568,9 +615,29 @@ void DetectDiscImage(CFileItem& item)
+                                        extensions.GetMusicExtensions() +
+                                        "|.m3u8|.mpd|.ism|.strm|.m3u|.pls"))
+     return;
++
++  // Reuse the redirect and metadata just learned by FillInMimeTypeKeepingGuiAlive() before
++  // checking the MIME filter, so a CDN returning a download MIME type (e.g. force-download)
++  // never hides an .iso redirect target or forces a duplicate request to single-use resolvers.
++  if (const auto resolved =
++          XFILE::CHttpSourceMemory::FindByOrigin(path, std::chrono::seconds(30));
++      resolved.has_value())
++  {
++    if (ApplyDetectedDiscImage(item, path, resolved->target, resolved->mimeType,
++                               resolved->fileName, "asked a moment ago"))
++      return;
++    const std::string& knownMime =
++        !resolved->mimeType.empty() ? resolved->mimeType : item.GetMimeType();
++    if (IsGenericDownloadMimeType(knownMime))
++      CLog::Log(LOGINFO, "CApplicationPlay: {} leads to {} ({}; asked a moment ago): not a disc image",
++                XFILE::CHttpSourceMemory::ShortForLog(path),
++                XFILE::CHttpSourceMemory::ShortForLog(resolved->target),
++                knownMime.empty() ? "no type" : knownMime);
++    return;
++  }
++
+   if (const std::string mime{item.GetMimeType()};
+-      !mime.empty() && mime != "application/octet-stream" && mime != "binary/octet-stream" &&
+-      !XFILE::CHttpSourceMemory::IsDiscImageMimeType(mime))
++      !IsGenericDownloadMimeType(mime) && !XFILE::CHttpSourceMemory::IsDiscImageMimeType(mime))
+     return;
+ 
+   const auto start = std::chrono::steady_clock::now();
+@@ -591,34 +658,14 @@ void DetectDiscImage(CFileItem& item)
+     return;
+   }
+ 
+-  const bool byAddress{URIUtils::HasExtension(probe.m_target, ".img|.iso|.nrg|.udf")};
+-  const bool byType{XFILE::CHttpSourceMemory::IsDiscImageMimeType(probe.m_mimeType)};
+-  const bool byName{!probe.m_fileName.empty() &&
+-                    URIUtils::HasExtension(probe.m_fileName, ".img|.iso|.nrg|.udf")};
+-  if (!byAddress && !byType && !byName)
+-  {
+-    CLog::Log(LOGINFO, "CApplicationPlay: {} leads to {} ({}; {} ms): not a disc image",
+-              XFILE::CHttpSourceMemory::ShortForLog(path),
+-              XFILE::CHttpSourceMemory::ShortForLog(probe.m_target),
+-              probe.m_mimeType.empty() ? "no type" : probe.m_mimeType, ms);
++  if (ApplyDetectedDiscImage(item, path, probe.m_target, probe.m_mimeType, probe.m_fileName,
++                             fmt::format("{} ms", ms)))
+     return;
+-  }
+ 
+-  CURL target{probe.m_target};
+-  target.SetProtocolOptions(CURL(path).GetProtocolOptions());
+-  if (!byAddress)
+-    XFILE::CHttpSourceMemory::RememberDiscImage(target.Get());
+-  item.SetDynPath(target.Get());
+-  if (!probe.m_mimeType.empty())
+-    item.SetMimeType(probe.m_mimeType);
+-  CLog::Log(
+-      LOGINFO,
+-      "CApplicationPlay: {} leads to a disc image, as {} says: {} ({} ms); it plays as a disc",
+-      XFILE::CHttpSourceMemory::ShortForLog(path),
+-      byAddress ? "the extension of the address it sends to"
+-      : byType  ? fmt::format("the type its server gives it ({})", probe.m_mimeType)
+-                : fmt::format("the name its server gives it ({})", probe.m_fileName),
+-      XFILE::CHttpSourceMemory::ShortForLog(target.Get()), ms);
++  CLog::Log(LOGINFO, "CApplicationPlay: {} leads to {} ({}; {} ms): not a disc image",
++            XFILE::CHttpSourceMemory::ShortForLog(path),
++            XFILE::CHttpSourceMemory::ShortForLog(probe.m_target),
++            probe.m_mimeType.empty() ? "no type" : probe.m_mimeType, ms);
+ }
+ } // namespace
+ 
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
+index 4448f94..24dea6c 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
 @@ -30,6 +30,9 @@
@@ -84,7 +239,7 @@ diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp b/
  #include "storage/MediaManager.h"
  #include "utils/DiscsUtils.h"
  #include "utils/FileUtils.h"
-@@ -94,6 +97,10 @@
+@@ -94,6 +97,10 @@ std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVide
        return std::make_shared<CDVDInputStreamBluray>(pPlayer, fileitem);
  #endif
  
@@ -95,20 +250,21 @@ diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp b/
      return std::make_shared<CDVDInputStreamNavigator>(pPlayer, fileitem);
    }
  
-@@ -216,6 +223,9 @@
+@@ -215,6 +222,9 @@ std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVide
+ #ifdef HAVE_LIBBLURAY
        if (::UTILS::DISCS::IsBlurayDiscImage(finalFileitem))
          return std::make_shared<CDVDInputStreamBluray>(pPlayer, finalFileitem);
- #endif
++#endif
 +#ifdef HAS_UDFREAD
 +      XFILE::CUDFContext::SuspendIdle();
-+#endif
+ #endif
        return std::make_shared<CDVDInputStreamNavigator>(pPlayer, finalFileitem);
      }
- 
 diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index f8c1124..62adcaf 100644
 --- a/xbmc/filesystem/CurlFile.cpp
 +++ b/xbmc/filesystem/CurlFile.cpp
-@@ -47,6 +47,9 @@
+@@ -47,6 +47,9 @@ namespace
  {
  // Hades: how long the type of an address that a request gave is taken for it (GetMimeType())
  constexpr std::chrono::seconds MIME_TYPE_KEPT{10};
@@ -118,7 +274,7 @@ diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
  } // namespace
  using namespace XCURL;
  
-@@ -91,6 +94,36 @@
+@@ -91,6 +94,36 @@ std::string HostOf(const std::string& url)
    return CURL(url).GetHostName();
  }
  
@@ -155,7 +311,7 @@ diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
  } // unnamed namespace
  
  #define FILLBUFFER_OK         0
-@@ -1217,10 +1250,13 @@
+@@ -1217,10 +1250,13 @@ bool CCurlFile::Open(const CURL& url)
    m_seekable = true;
  
    CURL url2(url);
@@ -170,7 +326,7 @@ diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
  
    std::string redactPath = CURL::GetRedacted(m_url);
    CLog::Log(LOGDEBUG, "CurlFile::{} - <{}>", __FUNCTION__, redactPath);
-@@ -1245,19 +1281,34 @@
+@@ -1245,19 +1281,34 @@ bool CCurlFile::Open(const CURL& url)
    // its stream factory resolved; an add-on's resolver sends to its CDN with a token), refused
    // as a CDN refuses it once the token ran out or was used: the address it came from is asked
    // again, once, and sends to a new one
@@ -212,7 +368,7 @@ diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
        SetCommonOptions(m_state,
                         m_failOnError && !CServiceBroker::GetLogging().CanLogComponent(LOGCURL));
        SetRequestHeaders(m_state);
-@@ -1265,7 +1316,7 @@
+@@ -1265,7 +1316,7 @@ bool CCurlFile::Open(const CURL& url)
        m_state->m_bRetry = m_allowRetry;
        m_httpresponse = m_state->Connect(m_bufferSize);
        CLog::Log(LOGINFO, "CCurlFile::Open - {} answered HTTP {}{}",
@@ -221,7 +377,7 @@ diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
                  RefusesTheAddress(m_httpresponse) || m_httpresponse < 0
                      ? ": the file cannot be opened"
                      : ": the file is opened");
-@@ -1364,7 +1415,8 @@
+@@ -1364,7 +1415,8 @@ bool CCurlFile::Open(const CURL& url)
        // Hades: kept, for a refusal of the address it sent to (Seek()), and for the other files
        if (m_origUrl.empty())
          m_origUrl = m_url;
@@ -231,7 +387,7 @@ diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
      }
      m_url = efurl;
    }
-@@ -1471,7 +1523,8 @@
+@@ -1471,7 +1523,8 @@ long CCurlFile::AfterRefusal(long response, int64_t position, int64_t knownSize)
          m_url = efurl;
        if (response >= 200 && response < 300)
        {
@@ -241,7 +397,7 @@ diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
          CLog::Log(LOGINFO,
                    "CCurlFile::Seek - {} sent to a new address, {}: the file goes on "
                    "from byte {}",
-@@ -1655,6 +1708,8 @@
+@@ -1655,6 +1708,8 @@ bool CCurlFile::Exists(const CURL& url)
    }
  
    CURL url2(url);
@@ -250,7 +406,7 @@ diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
    ParseAndCorrectUrl(url2);
  
    assert(m_state->m_easyHandle == NULL);
-@@ -1878,6 +1933,8 @@
+@@ -1878,6 +1933,8 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
    }
  
    CURL url2(url);
@@ -259,7 +415,7 @@ diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
    ParseAndCorrectUrl(url2);
  
    assert(m_state->m_easyHandle == NULL);
-@@ -1902,6 +1959,25 @@
+@@ -1902,6 +1959,25 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
  
    CURLcode result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
  
@@ -285,63 +441,112 @@ diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
    if(result == CURLE_HTTP_RETURNED_ERROR)
    {
      long code;
-@@ -1975,7 +2051,8 @@
+@@ -1974,10 +2050,15 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
+   {
      if (const std::string efurl = GetInfoString(CURLINFO_EFFECTIVE_URL); !efurl.empty())
      {
-       if (CHttpSourceMemory::Key(efurl) != CHttpSourceMemory::Key(m_url))
+-      if (CHttpSourceMemory::Key(efurl) != CHttpSourceMemory::Key(m_url))
 -        CHttpSourceMemory::RememberRedirect(m_url, efurl, m_state->m_httpheader.GetMimeType());
-+        CHttpSourceMemory::RememberRedirect(cachedOrigin.empty() ? m_url : cachedOrigin, efurl,
-+                                            m_state->m_httpheader.GetMimeType(), length > 0.0);
++      std::string fileName =
++          FileNameOfDisposition(m_state->m_httpheader.GetValue("content-disposition"));
++      const std::string& origin = cachedOrigin.empty() ? m_url : cachedOrigin;
++      if (CHttpSourceMemory::Key(efurl) != CHttpSourceMemory::Key(origin))
++        CHttpSourceMemory::RememberRedirect(origin, efurl, m_state->m_httpheader.GetMimeType(),
++                                            length > 0.0, std::move(fileName));
        else
-         CHttpSourceMemory::RememberDirect(m_url, m_state->m_httpheader.GetMimeType());
+-        CHttpSourceMemory::RememberDirect(m_url, m_state->m_httpheader.GetMimeType());
++        CHttpSourceMemory::RememberDirect(m_url, m_state->m_httpheader.GetMimeType(),
++                                          std::move(fileName));
      }
+   }
+ 
+@@ -2062,7 +2143,9 @@ bool CCurlFile::ProbeTarget(const CURL& url,
+     mimeType = m_state->m_httpheader.GetMimeType();
+     fileName = FileNameOfDisposition(m_state->m_httpheader.GetValue("content-disposition"));
+     if (CHttpSourceMemory::Key(target) != CHttpSourceMemory::Key(asked))
+-      CHttpSourceMemory::RememberRedirect(asked, target, mimeType);
++      CHttpSourceMemory::RememberRedirect(asked, target, mimeType, false, fileName);
++    else
++      CHttpSourceMemory::RememberDirect(asked, mimeType, fileName);
+   }
+   g_curlInterface.easy_release(&m_state->m_easyHandle, NULL);
+   return ok;
 diff --git a/xbmc/filesystem/HttpSourceMemory.cpp b/xbmc/filesystem/HttpSourceMemory.cpp
+index f804f23..8d06715 100644
 --- a/xbmc/filesystem/HttpSourceMemory.cpp
 +++ b/xbmc/filesystem/HttpSourceMemory.cpp
-@@ -138,7 +138,8 @@
+@@ -138,7 +138,9 @@ std::string CHttpSourceMemory::ShortForLog(std::string_view url)
  
  void CHttpSourceMemory::RememberRedirect(const std::string& origin,
                                           const std::string& target,
 -                                         const std::string& mimeType)
 +                                         const std::string& mimeType,
-+                                         bool seekable)
++                                         bool seekable,
++                                         std::string fileName)
  {
    if (origin.empty() || target.empty())
      return;
-@@ -148,7 +149,7 @@
+@@ -148,18 +150,22 @@ void CHttpSourceMemory::RememberRedirect(const std::string& origin,
      return;
    std::lock_guard lock(g_lock);
    std::erase_if(g_redirects, [&](const Redirect& r) { return r.origin == from && r.target == to; });
 -  g_redirects.push_back({from, to, mimeType, std::chrono::steady_clock::now()});
-+  g_redirects.push_back({from, to, mimeType, std::chrono::steady_clock::now(), seekable});
++  g_redirects.push_back(
++      {from, to, mimeType, std::chrono::steady_clock::now(), seekable, std::move(fileName)});
    Bound(g_redirects, MAX_REDIRECTS);
  }
  
+-void CHttpSourceMemory::RememberDirect(const std::string& url, const std::string& mimeType)
++void CHttpSourceMemory::RememberDirect(const std::string& url,
++                                       const std::string& mimeType,
++                                       std::string fileName)
+ {
+   if (url.empty())
+     return;
+   const std::string key = Key(url);
+   std::lock_guard lock(g_lock);
+   std::erase_if(g_direct, [&](const Redirect& r) { return r.origin == key; });
+-  g_direct.push_back({key, key, mimeType, std::chrono::steady_clock::now()});
++  g_direct.push_back(
++      {key, key, mimeType, std::chrono::steady_clock::now(), false, std::move(fileName)});
+   Bound(g_direct, MAX_DIRECT);
+ }
+ 
 diff --git a/xbmc/filesystem/HttpSourceMemory.h b/xbmc/filesystem/HttpSourceMemory.h
+index 6fc8344..034bb86 100644
 --- a/xbmc/filesystem/HttpSourceMemory.h
 +++ b/xbmc/filesystem/HttpSourceMemory.h
-@@ -45,6 +45,7 @@
+@@ -45,6 +45,8 @@ public:
      std::string target; //!< where it sent to, in the end
      std::string mimeType; //!< the type the server gave the file there, if any
      std::chrono::steady_clock::time_point at;
 +    bool seekable{false}; //!< true when the target is a seekable/rangeable file
++    std::string fileName; //!< file name from Content-Disposition, if any
    };
  
    static constexpr std::size_t MAX_REDIRECTS = 64;
-@@ -54,7 +55,8 @@
+@@ -54,10 +56,14 @@ public:
  
    static void RememberRedirect(const std::string& origin,
                                 const std::string& target,
 -                               const std::string& mimeType);
 +                               const std::string& mimeType,
-+                               bool seekable = false);
++                               bool seekable = false,
++                               std::string fileName = {});
    //! That this address was reached as it is (no redirect), with the type the server gave it; kept
    //! apart from the redirects, which FindByTarget() looks through
-   static void RememberDirect(const std::string& url, const std::string& mimeType);
+-  static void RememberDirect(const std::string& url, const std::string& mimeType);
++  static void RememberDirect(const std::string& url,
++                             const std::string& mimeType,
++                             std::string fileName = {});
+   //! The latest redirect that ended at this address
+   static std::optional<Redirect> FindByTarget(const std::string& target);
+   //! The latest redirect of this address, or that it was reached as it is (its target is then the
 diff --git a/xbmc/filesystem/UDFBlockInput.h b/xbmc/filesystem/UDFBlockInput.h
+index adde33c..cdfb110 100644
 --- a/xbmc/filesystem/UDFBlockInput.h
 +++ b/xbmc/filesystem/UDFBlockInput.h
-@@ -47,7 +47,7 @@
+@@ -47,7 +47,7 @@ public:
     *        to open an image of 173 MB, measured in a VM).
     */
    static constexpr int64_t PIECE_BYTES = 128 * 1024;
@@ -351,9 +556,10 @@ diff --git a/xbmc/filesystem/UDFBlockInput.h b/xbmc/filesystem/UDFBlockInput.h
  private:
    static int Close(udfread_block_input* bi);
 diff --git a/xbmc/filesystem/UDFContext.cpp b/xbmc/filesystem/UDFContext.cpp
+index 0cfa52e..d40b6bc 100644
 --- a/xbmc/filesystem/UDFContext.cpp
 +++ b/xbmc/filesystem/UDFContext.cpp
-@@ -38,12 +38,82 @@
+@@ -38,12 +38,82 @@ std::map<std::string, std::weak_ptr<CUDFContext>, std::less<>> g_mounts;
   * takes the volume as it is; the image is opened again at its first read.
   */
  constexpr auto KEEP_IDLE = std::chrono::seconds(60);
@@ -436,7 +642,7 @@ diff --git a/xbmc/filesystem/UDFContext.cpp b/xbmc/filesystem/UDFContext.cpp
  CUDFContext::~CUDFContext()
  {
    if (m_udf)
-@@ -78,54 +148,60 @@
+@@ -78,54 +148,60 @@ bool CUDFContext::Mount(const std::string& image)
  void CUDFContext::Release(CUDFContext* context)
  {
    // Hades: (KEEP_IDLE) only the volume of an image that is not on a local disk is kept, with its
@@ -522,7 +728,7 @@ diff --git a/xbmc/filesystem/UDFContext.cpp b/xbmc/filesystem/UDFContext.cpp
    }
  
    // Cannot use make_shared as the constructor is private
-@@ -148,6 +224,49 @@
+@@ -148,6 +224,49 @@ std::shared_ptr<CUDFContext> CUDFContext::Get(const std::string& image)
    return context;
  }
  
@@ -573,6 +779,7 @@ diff --git a/xbmc/filesystem/UDFContext.cpp b/xbmc/filesystem/UDFContext.cpp
  {
    if (const CURL url{path}; url.IsProtocol("udf"))
 diff --git a/xbmc/filesystem/UDFContext.h b/xbmc/filesystem/UDFContext.h
+index 1fd4890..7d44317 100644
 --- a/xbmc/filesystem/UDFContext.h
 +++ b/xbmc/filesystem/UDFContext.h
 @@ -11,8 +11,10 @@
@@ -586,7 +793,7 @@ diff --git a/xbmc/filesystem/UDFContext.h b/xbmc/filesystem/UDFContext.h
  struct udfread;
  
  namespace XFILE
-@@ -53,6 +55,13 @@
+@@ -53,6 +55,13 @@ public:
     \return the mounted volume, or nullptr if the image could not be mounted
     */
    static std::shared_ptr<CUDFContext> Get(const std::string& image);
@@ -600,7 +807,7 @@ diff --git a/xbmc/filesystem/UDFContext.h b/xbmc/filesystem/UDFContext.h
  
    udfread* GetHandle() const { return m_udf; }
  
-@@ -61,6 +70,9 @@
+@@ -61,6 +70,9 @@ private:
    bool Mount(const std::string& image);
    //! Hades: the last holder let go (the deleter of what Get() hands out)
    static void Release(CUDFContext* context);
@@ -612,3 +819,4 @@ diff --git a/xbmc/filesystem/UDFContext.h b/xbmc/filesystem/UDFContext.h
    udfread* m_udf{nullptr};
 -- 
 2.43.0
+

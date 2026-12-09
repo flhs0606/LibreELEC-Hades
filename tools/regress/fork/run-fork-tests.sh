@@ -24,6 +24,24 @@ if [ -n "$KODI_DIR" ]; then
   "$TMP/chroma_step_bailout_test"
 
   python3 "$ROOT/tools/regress/kodi-host/chroma/chroma_src_check.py" "$KODI_DIR"
+
+  echo "=== Running HttpSourceMemory + DetectDiscImage host tests ==="
+  mkdir -p "$TMP/stubs/utils"
+  cat > "$TMP/stubs/utils/log.h" << 'EOF'
+#pragma once
+#define LOGINFO 0
+class CLog
+{
+public:
+  template<typename... Args>
+  static void Log(int, const char*, Args&&...) {}
+};
+EOF
+  g++ -std=c++20 -O2 -Wall -Wextra -Wshadow \
+    -I"$TMP/stubs" -I"$KODI_DIR/xbmc/filesystem" \
+    "$SELF_DIR/http_disc_probe_test.cpp" "$KODI_DIR/xbmc/filesystem/HttpSourceMemory.cpp" \
+    -o "$TMP/http_disc_probe_test"
+  "$TMP/http_disc_probe_test" "$KODI_DIR"
 else
   echo "SKIP: kodi not unpacked (run ./scripts/unpack kodi)"
 fi
