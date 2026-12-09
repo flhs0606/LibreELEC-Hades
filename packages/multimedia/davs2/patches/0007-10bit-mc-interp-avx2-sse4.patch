@@ -1,0 +1,1440 @@
+Implement 10-bit SSE4.1 and AVX2 motion compensation interpolation for davs2.
+
+--- a/build/linux/Makefile
++++ b/build/linux/Makefile
+@@ -75,6 +75,7 @@
+ 			common/vec/intrinsic_intra-filledge.cc \
+ 			common/vec/intrinsic_intra-pred.cc \
+ 			common/vec/intrinsic_inter_pred.cc \
++			common/vec/intrinsic_inter_pred_10bit_sse4.cc \
+ 			common/vec/intrinsic_idct.cc \
+ 			common/vec/intrinsic_pixel.cc
+ 
+@@ -82,6 +83,7 @@
+ 		  common/vec/intrinsic_deblock_avx2.cc \
+ 		  common/vec/intrinsic_intra-pred_avx2.cc \
+ 		  common/vec/intrinsic_inter_pred_avx2.cc \
++		  common/vec/intrinsic_inter_pred_10bit_avx2.cc \
+ 		  common/vec/intrinsic_pixel_avx.cc \
+ 		  common/vec/intrinsic_idct_avx2.cc
+ 
+--- a/source/common/mc.cc
++++ b/source/common/mc.cc
+@@ -699,7 +699,31 @@
+         /* block average */
+         pf->block_avg        = avs_pixel_average_sse128;
+ 
+-#if !HIGH_BIT_DEPTH
++#if HIGH_BIT_DEPTH
++        pf->intpl_luma_hor[0][0] = intpl_luma_block_hor_10bit_sse4;
++        pf->intpl_luma_hor[0][1] = intpl_luma_block_hor_10bit_sse4;
++        pf->intpl_luma_hor[0][2] = intpl_luma_block_hor_10bit_sse4;
++        pf->intpl_luma_ver[0][0] = intpl_luma_block_ver_10bit_sse4;
++        pf->intpl_luma_ver[0][1] = intpl_luma_block_ver_10bit_sse4;
++        pf->intpl_luma_ver[0][2] = intpl_luma_block_ver_10bit_sse4;
++        pf->intpl_luma_ext[0]    = intpl_luma_block_ext_10bit_sse4;
++
++        pf->intpl_chroma_hor[0]  = intpl_chroma_block_hor_10bit_sse4;
++        pf->intpl_chroma_ver[0]  = intpl_chroma_block_ver_10bit_sse4;
++        pf->intpl_chroma_ext[0]  = intpl_chroma_block_ext_10bit_sse4;
++
++        pf->intpl_luma_hor[1][0] = intpl_luma_block_hor_10bit_sse4;
++        pf->intpl_luma_hor[1][1] = intpl_luma_block_hor_10bit_sse4;
++        pf->intpl_luma_hor[1][2] = intpl_luma_block_hor_10bit_sse4;
++        pf->intpl_luma_ver[1][0] = intpl_luma_block_ver_10bit_sse4;
++        pf->intpl_luma_ver[1][1] = intpl_luma_block_ver_10bit_sse4;
++        pf->intpl_luma_ver[1][2] = intpl_luma_block_ver_10bit_sse4;
++        pf->intpl_luma_ext[1]    = intpl_luma_block_ext_10bit_sse4;
++
++        pf->intpl_chroma_hor[1]  = intpl_chroma_block_hor_10bit_sse4;
++        pf->intpl_chroma_ver[1]  = intpl_chroma_block_ver_10bit_sse4;
++        pf->intpl_chroma_ext[1]  = intpl_chroma_block_ext_10bit_sse4;
++#else
+         /* interpolate */
+         pf->intpl_luma_hor[0][0] = intpl_luma_block_hor_sse128;
+         pf->intpl_luma_hor[0][1] = intpl_luma_block_hor_sse128;
+@@ -739,7 +763,19 @@
+     }
+     
+     if (cpuid & DAVS2_CPU_AVX2) {
+-#if !HIGH_BIT_DEPTH
++#if HIGH_BIT_DEPTH
++        pf->intpl_luma_hor[1][0] = intpl_luma_block_hor_10bit_avx2;
++        pf->intpl_luma_hor[1][1] = intpl_luma_block_hor_10bit_avx2;
++        pf->intpl_luma_hor[1][2] = intpl_luma_block_hor_10bit_avx2;
++        pf->intpl_luma_ver[1][0] = intpl_luma_block_ver_10bit_avx2;
++        pf->intpl_luma_ver[1][1] = intpl_luma_block_ver_10bit_avx2;
++        pf->intpl_luma_ver[1][2] = intpl_luma_block_ver_10bit_avx2;
++        pf->intpl_luma_ext[1]    = intpl_luma_block_ext_10bit_avx2;
++
++        pf->intpl_chroma_hor[1]  = intpl_chroma_block_hor_10bit_avx2;
++        pf->intpl_chroma_ver[1]  = intpl_chroma_block_ver_10bit_avx2;
++        pf->intpl_chroma_ext[1]  = intpl_chroma_block_ext_10bit_avx2;
++#else
+         pf->intpl_luma_hor[1][0] = intpl_luma_block_hor_avx2;
+         pf->intpl_luma_hor[1][1] = intpl_luma_block_hor_avx2;
+         pf->intpl_luma_hor[1][2] = intpl_luma_block_hor_avx2;
+--- a/source/common/vec/intrinsic.h
++++ b/source/common/vec/intrinsic.h
+@@ -209,6 +209,32 @@
+ void intpl_chroma_block_ver_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff);
+ #define intpl_chroma_block_ext_avx2 FPFX(intpl_chroma_block_ext_avx2)
+ void intpl_chroma_block_ext_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff_h, const int8_t *coeff_v);
++#if HIGH_BIT_DEPTH
++#define intpl_luma_block_hor_10bit_sse4 FPFX(intpl_luma_block_hor_10bit_sse4)
++void intpl_luma_block_hor_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff);
++#define intpl_luma_block_ver_10bit_sse4 FPFX(intpl_luma_block_ver_10bit_sse4)
++void intpl_luma_block_ver_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff);
++#define intpl_luma_block_ext_10bit_sse4 FPFX(intpl_luma_block_ext_10bit_sse4)
++void intpl_luma_block_ext_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff_h, const int8_t *coeff_v);
++#define intpl_chroma_block_hor_10bit_sse4 FPFX(intpl_chroma_block_hor_10bit_sse4)
++void intpl_chroma_block_hor_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff);
++#define intpl_chroma_block_ver_10bit_sse4 FPFX(intpl_chroma_block_ver_10bit_sse4)
++void intpl_chroma_block_ver_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff);
++#define intpl_chroma_block_ext_10bit_sse4 FPFX(intpl_chroma_block_ext_10bit_sse4)
++void intpl_chroma_block_ext_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff_h, const int8_t *coeff_v);
++#define intpl_luma_block_hor_10bit_avx2 FPFX(intpl_luma_block_hor_10bit_avx2)
++void intpl_luma_block_hor_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff);
++#define intpl_luma_block_ver_10bit_avx2 FPFX(intpl_luma_block_ver_10bit_avx2)
++void intpl_luma_block_ver_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff);
++#define intpl_luma_block_ext_10bit_avx2 FPFX(intpl_luma_block_ext_10bit_avx2)
++void intpl_luma_block_ext_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff_h, const int8_t *coeff_v);
++#define intpl_chroma_block_hor_10bit_avx2 FPFX(intpl_chroma_block_hor_10bit_avx2)
++void intpl_chroma_block_hor_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff);
++#define intpl_chroma_block_ver_10bit_avx2 FPFX(intpl_chroma_block_ver_10bit_avx2)
++void intpl_chroma_block_ver_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff);
++#define intpl_chroma_block_ext_10bit_avx2 FPFX(intpl_chroma_block_ext_10bit_avx2)
++void intpl_chroma_block_ext_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src, int width, int height, const int8_t *coeff_h, const int8_t *coeff_v);
++#endif
+ #define deblock_edge_ver_sse128 FPFX(deblock_edge_ver_sse128)
+ void deblock_edge_ver_sse128  (pel_t *SrcPtr, int stride, int Alpha, int Beta, uint8_t *flt_flag);
+ #define deblock_edge_hor_sse128 FPFX(deblock_edge_hor_sse128)
+--- /dev/null
++++ b/source/common/vec/intrinsic_inter_pred_10bit_avx2.cc
+@@ -0,0 +1,765 @@
++/*
++ * intrinsic_inter_pred_10bit_avx2.cc
++ *
++ * AVX2 10-bit motion compensation interpolation functions for davs2
++ */
++
++#include <string.h>
++#include <immintrin.h>
++
++#include "../common.h"
++#include "intrinsic.h"
++
++#if HIGH_BIT_DEPTH
++
++static ALWAYS_INLINE int pack_coeff2_256(int8_t a, int8_t b)
++{
++    return (int)((uint32_t)(uint16_t)(int16_t)a |
++                 ((uint32_t)(uint16_t)(int16_t)b << 16));
++}
++
++static ALWAYS_INLINE __m128i load_pel2_avx(const int16_t *p)
++{
++    uint32_t v;
++    memcpy(&v, p, sizeof(v));
++    return _mm_cvtsi32_si128((int)v);
++}
++
++static ALWAYS_INLINE void store_pel2_avx(int16_t *p, __m128i v)
++{
++    uint32_t u = (uint32_t)_mm_cvtsi128_si32(v);
++    memcpy(p, &u, sizeof(u));
++}
++
++static ALWAYS_INLINE void interp8_16px_256(
++    __m256i s0, __m256i s1, __m256i s2, __m256i s3,
++    __m256i s4, __m256i s5, __m256i s6, __m256i s7,
++    __m256i c01, __m256i c23, __m256i c45, __m256i c67,
++    __m256i *out_lo, __m256i *out_hi)
++{
++    __m256i lo = _mm256_madd_epi16(_mm256_unpacklo_epi16(s0, s1), c01);
++    lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(s2, s3), c23));
++    lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(s4, s5), c45));
++    lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(s6, s7), c67));
++
++    __m256i hi = _mm256_madd_epi16(_mm256_unpackhi_epi16(s0, s1), c01);
++    hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(s2, s3), c23));
++    hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(s4, s5), c45));
++    hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(s6, s7), c67));
++
++    *out_lo = lo;
++    *out_hi = hi;
++}
++
++static ALWAYS_INLINE void interp4_16px_256(
++    __m256i s0, __m256i s1, __m256i s2, __m256i s3,
++    __m256i c01, __m256i c23,
++    __m256i *out_lo, __m256i *out_hi)
++{
++    __m256i lo = _mm256_madd_epi16(_mm256_unpacklo_epi16(s0, s1), c01);
++    lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(s2, s3), c23));
++
++    __m256i hi = _mm256_madd_epi16(_mm256_unpackhi_epi16(s0, s1), c01);
++    hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(s2, s3), c23));
++
++    *out_lo = lo;
++    *out_hi = hi;
++}
++
++static ALWAYS_INLINE void interp8_8px_128(
++    __m128i s0, __m128i s1, __m128i s2, __m128i s3,
++    __m128i s4, __m128i s5, __m128i s6, __m128i s7,
++    __m128i c01, __m128i c23, __m128i c45, __m128i c67,
++    __m128i *out_lo, __m128i *out_hi)
++{
++    __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), c01);
++    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), c23));
++    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s4, s5), c45));
++    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s6, s7), c67));
++
++    __m128i hi = _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), c01);
++    hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(s2, s3), c23));
++    hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(s4, s5), c45));
++    hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(s6, s7), c67));
++
++    *out_lo = lo;
++    *out_hi = hi;
++}
++
++static ALWAYS_INLINE void interp4_8px_128(
++    __m128i s0, __m128i s1, __m128i s2, __m128i s3,
++    __m128i c01, __m128i c23,
++    __m128i *out_lo, __m128i *out_hi)
++{
++    __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), c01);
++    lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), c23));
++
++    __m128i hi = _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), c01);
++    hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(s2, s3), c23));
++
++    *out_lo = lo;
++    *out_hi = hi;
++}
++
++/* ---------------------------------------------------------------------------
++ * 8-tap luma horizontal interpolation (10-bit, AVX2)
++ */
++void intpl_luma_block_hor_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                     int width, int height, const int8_t *coeff)
++{
++    const int k01 = pack_coeff2_256(coeff[0], coeff[1]);
++    const int k23 = pack_coeff2_256(coeff[2], coeff[3]);
++    const int k45 = pack_coeff2_256(coeff[4], coeff[5]);
++    const int k67 = pack_coeff2_256(coeff[6], coeff[7]);
++    const __m256i c01 = _mm256_set1_epi32(k01);
++    const __m256i c23 = _mm256_set1_epi32(k23);
++    const __m256i c45 = _mm256_set1_epi32(k45);
++    const __m256i c67 = _mm256_set1_epi32(k67);
++    const __m256i v_add = _mm256_set1_epi32(32);
++    const __m256i v_max = _mm256_set1_epi16((int16_t)max_pel_value);
++    const __m128i c01_128 = _mm256_castsi256_si128(c01);
++    const __m128i c23_128 = _mm256_castsi256_si128(c23);
++    const __m128i c45_128 = _mm256_castsi256_si128(c45);
++    const __m128i c67_128 = _mm256_castsi256_si128(c67);
++    const __m128i v_add_128 = _mm256_castsi256_si128(v_add);
++    const __m128i v_max_128 = _mm256_castsi256_si128(v_max);
++    int row, col;
++
++    src -= 3;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 16 <= width; col += 16) {
++            const pel_t *p = src + col;
++            __m256i s0 = _mm256_loadu_si256((const __m256i *)(p + 0));
++            __m256i s1 = _mm256_loadu_si256((const __m256i *)(p + 1));
++            __m256i s2 = _mm256_loadu_si256((const __m256i *)(p + 2));
++            __m256i s3 = _mm256_loadu_si256((const __m256i *)(p + 3));
++            __m256i s4 = _mm256_loadu_si256((const __m256i *)(p + 4));
++            __m256i s5 = _mm256_loadu_si256((const __m256i *)(p + 5));
++            __m256i s6 = _mm256_loadu_si256((const __m256i *)(p + 6));
++            __m256i s7 = _mm256_loadu_si256((const __m256i *)(p + 7));
++            __m256i lo, hi;
++
++            interp8_16px_256(s0, s1, s2, s3, s4, s5, s6, s7, c01, c23, c45, c67, &lo, &hi);
++            lo = _mm256_srai_epi32(_mm256_add_epi32(lo, v_add), 6);
++            hi = _mm256_srai_epi32(_mm256_add_epi32(hi, v_add), 6);
++            __m256i res = _mm256_min_epu16(_mm256_packus_epi32(lo, hi), v_max);
++            _mm256_storeu_si256((__m256i *)(dst + col), res);
++        }
++        if (col + 8 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + 3));
++            __m128i s4 = _mm_loadu_si128((const __m128i *)(p + 4));
++            __m128i s5 = _mm_loadu_si128((const __m128i *)(p + 5));
++            __m128i s6 = _mm_loadu_si128((const __m128i *)(p + 6));
++            __m128i s7 = _mm_loadu_si128((const __m128i *)(p + 7));
++            __m128i lo, hi;
++
++            interp8_8px_128(s0, s1, s2, s3, s4, s5, s6, s7,
++                            c01_128, c23_128, c45_128, c67_128, &lo, &hi);
++            lo = _mm_srai_epi32(_mm_add_epi32(lo, v_add_128), 6);
++            hi = _mm_srai_epi32(_mm_add_epi32(hi, v_add_128), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, hi), v_max_128);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++            col += 8;
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3));
++            __m128i s4 = _mm_loadl_epi64((const __m128i *)(p + 4));
++            __m128i s5 = _mm_loadl_epi64((const __m128i *)(p + 5));
++            __m128i s6 = _mm_loadl_epi64((const __m128i *)(p + 6));
++            __m128i s7 = _mm_loadl_epi64((const __m128i *)(p + 7));
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), c01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), c23_128));
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s4, s5), c45_128));
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s6, s7), c67_128));
++            lo = _mm_srai_epi32(_mm_add_epi32(lo, v_add_128), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, lo), v_max_128);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++        }
++        src += i_src;
++        dst += i_dst;
++    }
++}
++
++/* ---------------------------------------------------------------------------
++ * 8-tap luma vertical interpolation (10-bit, AVX2)
++ */
++void intpl_luma_block_ver_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                     int width, int height, const int8_t *coeff)
++{
++    const __m256i c01 = _mm256_set1_epi32(pack_coeff2_256(coeff[0], coeff[1]));
++    const __m256i c23 = _mm256_set1_epi32(pack_coeff2_256(coeff[2], coeff[3]));
++    const __m256i c45 = _mm256_set1_epi32(pack_coeff2_256(coeff[4], coeff[5]));
++    const __m256i c67 = _mm256_set1_epi32(pack_coeff2_256(coeff[6], coeff[7]));
++    const __m256i v_add = _mm256_set1_epi32(32);
++    const __m256i v_max = _mm256_set1_epi16((int16_t)max_pel_value);
++    const __m128i c01_128 = _mm256_castsi256_si128(c01);
++    const __m128i c23_128 = _mm256_castsi256_si128(c23);
++    const __m128i c45_128 = _mm256_castsi256_si128(c45);
++    const __m128i c67_128 = _mm256_castsi256_si128(c67);
++    const __m128i v_add_128 = _mm256_castsi256_si128(v_add);
++    const __m128i v_max_128 = _mm256_castsi256_si128(v_max);
++    const int s2_off = 2 * i_src;
++    const int s3_off = 3 * i_src;
++    const int s4_off = 4 * i_src;
++    const int s5_off = 5 * i_src;
++    const int s6_off = 6 * i_src;
++    const int s7_off = 7 * i_src;
++    int row, col;
++
++    src -= 3 * i_src;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 16 <= width; col += 16) {
++            const pel_t *p = src + col;
++            __m256i s0 = _mm256_loadu_si256((const __m256i *)(p));
++            __m256i s1 = _mm256_loadu_si256((const __m256i *)(p + i_src));
++            __m256i s2 = _mm256_loadu_si256((const __m256i *)(p + s2_off));
++            __m256i s3 = _mm256_loadu_si256((const __m256i *)(p + s3_off));
++            __m256i s4 = _mm256_loadu_si256((const __m256i *)(p + s4_off));
++            __m256i s5 = _mm256_loadu_si256((const __m256i *)(p + s5_off));
++            __m256i s6 = _mm256_loadu_si256((const __m256i *)(p + s6_off));
++            __m256i s7 = _mm256_loadu_si256((const __m256i *)(p + s7_off));
++            __m256i lo, hi;
++
++            interp8_16px_256(s0, s1, s2, s3, s4, s5, s6, s7, c01, c23, c45, c67, &lo, &hi);
++            lo = _mm256_srai_epi32(_mm256_add_epi32(lo, v_add), 6);
++            hi = _mm256_srai_epi32(_mm256_add_epi32(hi, v_add), 6);
++            __m256i res = _mm256_min_epu16(_mm256_packus_epi32(lo, hi), v_max);
++            _mm256_storeu_si256((__m256i *)(dst + col), res);
++        }
++        if (col + 8 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + i_src));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + s2_off));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + s3_off));
++            __m128i s4 = _mm_loadu_si128((const __m128i *)(p + s4_off));
++            __m128i s5 = _mm_loadu_si128((const __m128i *)(p + s5_off));
++            __m128i s6 = _mm_loadu_si128((const __m128i *)(p + s6_off));
++            __m128i s7 = _mm_loadu_si128((const __m128i *)(p + s7_off));
++            __m128i lo, hi;
++
++            interp8_8px_128(s0, s1, s2, s3, s4, s5, s6, s7,
++                            c01_128, c23_128, c45_128, c67_128, &lo, &hi);
++            lo = _mm_srai_epi32(_mm_add_epi32(lo, v_add_128), 6);
++            hi = _mm_srai_epi32(_mm_add_epi32(hi, v_add_128), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, hi), v_max_128);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++            col += 8;
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + i_src));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + s2_off));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + s3_off));
++            __m128i s4 = _mm_loadl_epi64((const __m128i *)(p + s4_off));
++            __m128i s5 = _mm_loadl_epi64((const __m128i *)(p + s5_off));
++            __m128i s6 = _mm_loadl_epi64((const __m128i *)(p + s6_off));
++            __m128i s7 = _mm_loadl_epi64((const __m128i *)(p + s7_off));
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), c01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), c23_128));
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s4, s5), c45_128));
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s6, s7), c67_128));
++            lo = _mm_srai_epi32(_mm_add_epi32(lo, v_add_128), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, lo), v_max_128);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++        }
++        src += i_src;
++        dst += i_dst;
++    }
++}
++
++/* ---------------------------------------------------------------------------
++ * 8-tap luma 2D (hor + ver) interpolation (10-bit, AVX2)
++ */
++void intpl_luma_block_ext_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                     int width, int height, const int8_t *coeff_h, const int8_t *coeff_v)
++{
++    const int TMP_STRIDE = 64;
++    const int shift1 = g_bit_depth - 8;
++    const int add1   = (1 << shift1) >> 1;
++    const int shift2 = 20 - g_bit_depth;
++    const int add2   = 1 << (shift2 - 1);
++
++    ALIGN32(mct_t tmp_buf[(64 + 7) * 64]);
++    mct_t *tmp = tmp_buf;
++
++    const __m256i ch01 = _mm256_set1_epi32(pack_coeff2_256(coeff_h[0], coeff_h[1]));
++    const __m256i ch23 = _mm256_set1_epi32(pack_coeff2_256(coeff_h[2], coeff_h[3]));
++    const __m256i ch45 = _mm256_set1_epi32(pack_coeff2_256(coeff_h[4], coeff_h[5]));
++    const __m256i ch67 = _mm256_set1_epi32(pack_coeff2_256(coeff_h[6], coeff_h[7]));
++    const __m256i cv01 = _mm256_set1_epi32(pack_coeff2_256(coeff_v[0], coeff_v[1]));
++    const __m256i cv23 = _mm256_set1_epi32(pack_coeff2_256(coeff_v[2], coeff_v[3]));
++    const __m256i cv45 = _mm256_set1_epi32(pack_coeff2_256(coeff_v[4], coeff_v[5]));
++    const __m256i cv67 = _mm256_set1_epi32(pack_coeff2_256(coeff_v[6], coeff_v[7]));
++
++    const __m128i ch01_128 = _mm256_castsi256_si128(ch01);
++    const __m128i ch23_128 = _mm256_castsi256_si128(ch23);
++    const __m128i ch45_128 = _mm256_castsi256_si128(ch45);
++    const __m128i ch67_128 = _mm256_castsi256_si128(ch67);
++    const __m128i cv01_128 = _mm256_castsi256_si128(cv01);
++    const __m128i cv23_128 = _mm256_castsi256_si128(cv23);
++    const __m128i cv45_128 = _mm256_castsi256_si128(cv45);
++    const __m128i cv67_128 = _mm256_castsi256_si128(cv67);
++
++    const __m256i v_add1   = _mm256_set1_epi32(add1);
++    const __m128i v_shift1 = _mm_cvtsi32_si128(shift1);
++    const __m256i v_add2   = _mm256_set1_epi32(add2);
++    const __m128i v_shift2 = _mm_cvtsi32_si128(shift2);
++    const __m256i v_max    = _mm256_set1_epi16((int16_t)max_pel_value);
++    const __m128i v_add1_128 = _mm256_castsi256_si128(v_add1);
++    const __m128i v_add2_128 = _mm256_castsi256_si128(v_add2);
++    const __m128i v_max_128  = _mm256_castsi256_si128(v_max);
++    int row, col;
++
++    src -= 3 * i_src + 3;
++    for (row = 0; row < height + 7; row++) {
++        for (col = 0; col + 16 <= width; col += 16) {
++            const pel_t *p = src + col;
++            __m256i s0 = _mm256_loadu_si256((const __m256i *)(p + 0));
++            __m256i s1 = _mm256_loadu_si256((const __m256i *)(p + 1));
++            __m256i s2 = _mm256_loadu_si256((const __m256i *)(p + 2));
++            __m256i s3 = _mm256_loadu_si256((const __m256i *)(p + 3));
++            __m256i s4 = _mm256_loadu_si256((const __m256i *)(p + 4));
++            __m256i s5 = _mm256_loadu_si256((const __m256i *)(p + 5));
++            __m256i s6 = _mm256_loadu_si256((const __m256i *)(p + 6));
++            __m256i s7 = _mm256_loadu_si256((const __m256i *)(p + 7));
++            __m256i lo, hi;
++
++            interp8_16px_256(s0, s1, s2, s3, s4, s5, s6, s7, ch01, ch23, ch45, ch67, &lo, &hi);
++            lo = _mm256_sra_epi32(_mm256_add_epi32(lo, v_add1), v_shift1);
++            hi = _mm256_sra_epi32(_mm256_add_epi32(hi, v_add1), v_shift1);
++            _mm256_store_si256((__m256i *)(tmp + col), _mm256_packs_epi32(lo, hi));
++        }
++        if (col + 8 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + 3));
++            __m128i s4 = _mm_loadu_si128((const __m128i *)(p + 4));
++            __m128i s5 = _mm_loadu_si128((const __m128i *)(p + 5));
++            __m128i s6 = _mm_loadu_si128((const __m128i *)(p + 6));
++            __m128i s7 = _mm_loadu_si128((const __m128i *)(p + 7));
++            __m128i lo, hi;
++
++            interp8_8px_128(s0, s1, s2, s3, s4, s5, s6, s7,
++                            ch01_128, ch23_128, ch45_128, ch67_128, &lo, &hi);
++            lo = _mm_sra_epi32(_mm_add_epi32(lo, v_add1_128), v_shift1);
++            hi = _mm_sra_epi32(_mm_add_epi32(hi, v_add1_128), v_shift1);
++            _mm_store_si128((__m128i *)(tmp + col), _mm_packs_epi32(lo, hi));
++            col += 8;
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3));
++            __m128i s4 = _mm_loadl_epi64((const __m128i *)(p + 4));
++            __m128i s5 = _mm_loadl_epi64((const __m128i *)(p + 5));
++            __m128i s6 = _mm_loadl_epi64((const __m128i *)(p + 6));
++            __m128i s7 = _mm_loadl_epi64((const __m128i *)(p + 7));
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), ch01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), ch23_128));
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s4, s5), ch45_128));
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s6, s7), ch67_128));
++            lo = _mm_sra_epi32(_mm_add_epi32(lo, v_add1_128), v_shift1);
++            _mm_storel_epi64((__m128i *)(tmp + col), _mm_packs_epi32(lo, lo));
++        }
++        src += i_src;
++        tmp += TMP_STRIDE;
++    }
++
++    tmp = tmp_buf;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 16 <= width; col += 16) {
++            const mct_t *p = tmp + col;
++            __m256i s0 = _mm256_load_si256((const __m256i *)(p + 0 * TMP_STRIDE));
++            __m256i s1 = _mm256_load_si256((const __m256i *)(p + 1 * TMP_STRIDE));
++            __m256i s2 = _mm256_load_si256((const __m256i *)(p + 2 * TMP_STRIDE));
++            __m256i s3 = _mm256_load_si256((const __m256i *)(p + 3 * TMP_STRIDE));
++            __m256i s4 = _mm256_load_si256((const __m256i *)(p + 4 * TMP_STRIDE));
++            __m256i s5 = _mm256_load_si256((const __m256i *)(p + 5 * TMP_STRIDE));
++            __m256i s6 = _mm256_load_si256((const __m256i *)(p + 6 * TMP_STRIDE));
++            __m256i s7 = _mm256_load_si256((const __m256i *)(p + 7 * TMP_STRIDE));
++            __m256i lo, hi;
++
++            interp8_16px_256(s0, s1, s2, s3, s4, s5, s6, s7, cv01, cv23, cv45, cv67, &lo, &hi);
++            lo = _mm256_sra_epi32(_mm256_add_epi32(lo, v_add2), v_shift2);
++            hi = _mm256_sra_epi32(_mm256_add_epi32(hi, v_add2), v_shift2);
++            __m256i res = _mm256_min_epu16(_mm256_packus_epi32(lo, hi), v_max);
++            _mm256_storeu_si256((__m256i *)(dst + col), res);
++        }
++        if (col + 8 <= width) {
++            const mct_t *p = tmp + col;
++            __m128i s0 = _mm_load_si128((const __m128i *)(p + 0 * TMP_STRIDE));
++            __m128i s1 = _mm_load_si128((const __m128i *)(p + 1 * TMP_STRIDE));
++            __m128i s2 = _mm_load_si128((const __m128i *)(p + 2 * TMP_STRIDE));
++            __m128i s3 = _mm_load_si128((const __m128i *)(p + 3 * TMP_STRIDE));
++            __m128i s4 = _mm_load_si128((const __m128i *)(p + 4 * TMP_STRIDE));
++            __m128i s5 = _mm_load_si128((const __m128i *)(p + 5 * TMP_STRIDE));
++            __m128i s6 = _mm_load_si128((const __m128i *)(p + 6 * TMP_STRIDE));
++            __m128i s7 = _mm_load_si128((const __m128i *)(p + 7 * TMP_STRIDE));
++            __m128i lo, hi;
++
++            interp8_8px_128(s0, s1, s2, s3, s4, s5, s6, s7,
++                            cv01_128, cv23_128, cv45_128, cv67_128, &lo, &hi);
++            lo = _mm_sra_epi32(_mm_add_epi32(lo, v_add2_128), v_shift2);
++            hi = _mm_sra_epi32(_mm_add_epi32(hi, v_add2_128), v_shift2);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, hi), v_max_128);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++            col += 8;
++        }
++        if (col + 4 <= width) {
++            const mct_t *p = tmp + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0 * TMP_STRIDE));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1 * TMP_STRIDE));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2 * TMP_STRIDE));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3 * TMP_STRIDE));
++            __m128i s4 = _mm_loadl_epi64((const __m128i *)(p + 4 * TMP_STRIDE));
++            __m128i s5 = _mm_loadl_epi64((const __m128i *)(p + 5 * TMP_STRIDE));
++            __m128i s6 = _mm_loadl_epi64((const __m128i *)(p + 6 * TMP_STRIDE));
++            __m128i s7 = _mm_loadl_epi64((const __m128i *)(p + 7 * TMP_STRIDE));
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), cv01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), cv23_128));
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s4, s5), cv45_128));
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s6, s7), cv67_128));
++            lo = _mm_sra_epi32(_mm_add_epi32(lo, v_add2_128), v_shift2);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, lo), v_max_128);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++        }
++        dst += i_dst;
++        tmp += TMP_STRIDE;
++    }
++}
++
++/* ---------------------------------------------------------------------------
++ * 4-tap chroma horizontal interpolation (10-bit, AVX2)
++ */
++void intpl_chroma_block_hor_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                       int width, int height, const int8_t *coeff)
++{
++    const __m256i c01 = _mm256_set1_epi32(pack_coeff2_256(coeff[0], coeff[1]));
++    const __m256i c23 = _mm256_set1_epi32(pack_coeff2_256(coeff[2], coeff[3]));
++    const __m256i v_add = _mm256_set1_epi32(32);
++    const __m256i v_max = _mm256_set1_epi16((int16_t)max_pel_value);
++    const __m128i c01_128 = _mm256_castsi256_si128(c01);
++    const __m128i c23_128 = _mm256_castsi256_si128(c23);
++    const __m128i v_add_128 = _mm256_castsi256_si128(v_add);
++    const __m128i v_max_128 = _mm256_castsi256_si128(v_max);
++    int row, col;
++
++    src -= 1;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 16 <= width; col += 16) {
++            const pel_t *p = src + col;
++            __m256i s0 = _mm256_loadu_si256((const __m256i *)(p + 0));
++            __m256i s1 = _mm256_loadu_si256((const __m256i *)(p + 1));
++            __m256i s2 = _mm256_loadu_si256((const __m256i *)(p + 2));
++            __m256i s3 = _mm256_loadu_si256((const __m256i *)(p + 3));
++            __m256i lo, hi;
++
++            interp4_16px_256(s0, s1, s2, s3, c01, c23, &lo, &hi);
++            lo = _mm256_srai_epi32(_mm256_add_epi32(lo, v_add), 6);
++            hi = _mm256_srai_epi32(_mm256_add_epi32(hi, v_add), 6);
++            __m256i res = _mm256_min_epu16(_mm256_packus_epi32(lo, hi), v_max);
++            _mm256_storeu_si256((__m256i *)(dst + col), res);
++        }
++        if (col + 8 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + 3));
++            __m128i lo, hi;
++
++            interp4_8px_128(s0, s1, s2, s3, c01_128, c23_128, &lo, &hi);
++            lo = _mm_srai_epi32(_mm_add_epi32(lo, v_add_128), 6);
++            hi = _mm_srai_epi32(_mm_add_epi32(hi, v_add_128), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, hi), v_max_128);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++            col += 8;
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3));
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), c01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), c23_128));
++            lo = _mm_srai_epi32(_mm_add_epi32(lo, v_add_128), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, lo), v_max_128);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++            col += 4;
++        }
++        if (col + 2 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = load_pel2_avx((const int16_t *)(p + 0));
++            __m128i s1 = load_pel2_avx((const int16_t *)(p + 1));
++            __m128i s2 = load_pel2_avx((const int16_t *)(p + 2));
++            __m128i s3 = load_pel2_avx((const int16_t *)(p + 3));
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), c01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), c23_128));
++            lo = _mm_srai_epi32(_mm_add_epi32(lo, v_add_128), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, lo), v_max_128);
++            store_pel2_avx((int16_t *)(dst + col), res);
++        }
++        src += i_src;
++        dst += i_dst;
++    }
++}
++
++/* ---------------------------------------------------------------------------
++ * 4-tap chroma vertical interpolation (10-bit, AVX2)
++ */
++void intpl_chroma_block_ver_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                       int width, int height, const int8_t *coeff)
++{
++    const __m256i c01 = _mm256_set1_epi32(pack_coeff2_256(coeff[0], coeff[1]));
++    const __m256i c23 = _mm256_set1_epi32(pack_coeff2_256(coeff[2], coeff[3]));
++    const __m256i v_add = _mm256_set1_epi32(32);
++    const __m256i v_max = _mm256_set1_epi16((int16_t)max_pel_value);
++    const __m128i c01_128 = _mm256_castsi256_si128(c01);
++    const __m128i c23_128 = _mm256_castsi256_si128(c23);
++    const __m128i v_add_128 = _mm256_castsi256_si128(v_add);
++    const __m128i v_max_128 = _mm256_castsi256_si128(v_max);
++    const int s2_off = 2 * i_src;
++    const int s3_off = 3 * i_src;
++    int row, col;
++
++    src -= i_src;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 16 <= width; col += 16) {
++            const pel_t *p = src + col;
++            __m256i s0 = _mm256_loadu_si256((const __m256i *)(p));
++            __m256i s1 = _mm256_loadu_si256((const __m256i *)(p + i_src));
++            __m256i s2 = _mm256_loadu_si256((const __m256i *)(p + s2_off));
++            __m256i s3 = _mm256_loadu_si256((const __m256i *)(p + s3_off));
++            __m256i lo, hi;
++
++            interp4_16px_256(s0, s1, s2, s3, c01, c23, &lo, &hi);
++            lo = _mm256_srai_epi32(_mm256_add_epi32(lo, v_add), 6);
++            hi = _mm256_srai_epi32(_mm256_add_epi32(hi, v_add), 6);
++            __m256i res = _mm256_min_epu16(_mm256_packus_epi32(lo, hi), v_max);
++            _mm256_storeu_si256((__m256i *)(dst + col), res);
++        }
++        if (col + 8 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + i_src));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + s2_off));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + s3_off));
++            __m128i lo, hi;
++
++            interp4_8px_128(s0, s1, s2, s3, c01_128, c23_128, &lo, &hi);
++            lo = _mm_srai_epi32(_mm_add_epi32(lo, v_add_128), 6);
++            hi = _mm_srai_epi32(_mm_add_epi32(hi, v_add_128), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, hi), v_max_128);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++            col += 8;
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + i_src));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + s2_off));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + s3_off));
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), c01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), c23_128));
++            lo = _mm_srai_epi32(_mm_add_epi32(lo, v_add_128), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, lo), v_max_128);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++            col += 4;
++        }
++        if (col + 2 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = load_pel2_avx((const int16_t *)(p));
++            __m128i s1 = load_pel2_avx((const int16_t *)(p + i_src));
++            __m128i s2 = load_pel2_avx((const int16_t *)(p + s2_off));
++            __m128i s3 = load_pel2_avx((const int16_t *)(p + s3_off));
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), c01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), c23_128));
++            lo = _mm_srai_epi32(_mm_add_epi32(lo, v_add_128), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, lo), v_max_128);
++            store_pel2_avx((int16_t *)(dst + col), res);
++        }
++        src += i_src;
++        dst += i_dst;
++    }
++}
++
++/* ---------------------------------------------------------------------------
++ * 4-tap chroma 2D (hor + ver) interpolation (10-bit, AVX2)
++ */
++void intpl_chroma_block_ext_10bit_avx2(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                       int width, int height, const int8_t *coeff_h, const int8_t *coeff_v)
++{
++    const int TMP_STRIDE = 32;
++    const int shift1 = g_bit_depth - 8;
++    const int add1   = (1 << shift1) >> 1;
++    const int shift2 = 20 - g_bit_depth;
++    const int add2   = 1 << (shift2 - 1);
++
++    ALIGN32(mct_t tmp_buf[(32 + 3) * 32]);
++    mct_t *tmp = tmp_buf;
++
++    const __m256i ch01 = _mm256_set1_epi32(pack_coeff2_256(coeff_h[0], coeff_h[1]));
++    const __m256i ch23 = _mm256_set1_epi32(pack_coeff2_256(coeff_h[2], coeff_h[3]));
++    const __m256i cv01 = _mm256_set1_epi32(pack_coeff2_256(coeff_v[0], coeff_v[1]));
++    const __m256i cv23 = _mm256_set1_epi32(pack_coeff2_256(coeff_v[2], coeff_v[3]));
++
++    const __m128i ch01_128 = _mm256_castsi256_si128(ch01);
++    const __m128i ch23_128 = _mm256_castsi256_si128(ch23);
++    const __m128i cv01_128 = _mm256_castsi256_si128(cv01);
++    const __m128i cv23_128 = _mm256_castsi256_si128(cv23);
++
++    const __m256i v_add1   = _mm256_set1_epi32(add1);
++    const __m128i v_shift1 = _mm_cvtsi32_si128(shift1);
++    const __m256i v_add2   = _mm256_set1_epi32(add2);
++    const __m128i v_shift2 = _mm_cvtsi32_si128(shift2);
++    const __m256i v_max    = _mm256_set1_epi16((int16_t)max_pel_value);
++    const __m128i v_add1_128 = _mm256_castsi256_si128(v_add1);
++    const __m128i v_add2_128 = _mm256_castsi256_si128(v_add2);
++    const __m128i v_max_128  = _mm256_castsi256_si128(v_max);
++    int row, col;
++
++    src -= i_src + 1;
++    for (row = 0; row < height + 3; row++) {
++        for (col = 0; col + 16 <= width; col += 16) {
++            const pel_t *p = src + col;
++            __m256i s0 = _mm256_loadu_si256((const __m256i *)(p + 0));
++            __m256i s1 = _mm256_loadu_si256((const __m256i *)(p + 1));
++            __m256i s2 = _mm256_loadu_si256((const __m256i *)(p + 2));
++            __m256i s3 = _mm256_loadu_si256((const __m256i *)(p + 3));
++            __m256i lo, hi;
++
++            interp4_16px_256(s0, s1, s2, s3, ch01, ch23, &lo, &hi);
++            lo = _mm256_sra_epi32(_mm256_add_epi32(lo, v_add1), v_shift1);
++            hi = _mm256_sra_epi32(_mm256_add_epi32(hi, v_add1), v_shift1);
++            _mm256_store_si256((__m256i *)(tmp + col), _mm256_packs_epi32(lo, hi));
++        }
++        if (col + 8 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + 3));
++            __m128i lo, hi;
++
++            interp4_8px_128(s0, s1, s2, s3, ch01_128, ch23_128, &lo, &hi);
++            lo = _mm_sra_epi32(_mm_add_epi32(lo, v_add1_128), v_shift1);
++            hi = _mm_sra_epi32(_mm_add_epi32(hi, v_add1_128), v_shift1);
++            _mm_store_si128((__m128i *)(tmp + col), _mm_packs_epi32(lo, hi));
++            col += 8;
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3));
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), ch01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), ch23_128));
++            lo = _mm_sra_epi32(_mm_add_epi32(lo, v_add1_128), v_shift1);
++            _mm_storel_epi64((__m128i *)(tmp + col), _mm_packs_epi32(lo, lo));
++            col += 4;
++        }
++        if (col + 2 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = load_pel2_avx((const int16_t *)(p + 0));
++            __m128i s1 = load_pel2_avx((const int16_t *)(p + 1));
++            __m128i s2 = load_pel2_avx((const int16_t *)(p + 2));
++            __m128i s3 = load_pel2_avx((const int16_t *)(p + 3));
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), ch01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), ch23_128));
++            lo = _mm_sra_epi32(_mm_add_epi32(lo, v_add1_128), v_shift1);
++            store_pel2_avx(tmp + col, _mm_packs_epi32(lo, lo));
++        }
++        src += i_src;
++        tmp += TMP_STRIDE;
++    }
++
++    tmp = tmp_buf;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 16 <= width; col += 16) {
++            const mct_t *p = tmp + col;
++            __m256i s0 = _mm256_load_si256((const __m256i *)(p + 0 * TMP_STRIDE));
++            __m256i s1 = _mm256_load_si256((const __m256i *)(p + 1 * TMP_STRIDE));
++            __m256i s2 = _mm256_load_si256((const __m256i *)(p + 2 * TMP_STRIDE));
++            __m256i s3 = _mm256_load_si256((const __m256i *)(p + 3 * TMP_STRIDE));
++            __m256i lo, hi;
++
++            interp4_16px_256(s0, s1, s2, s3, cv01, cv23, &lo, &hi);
++            lo = _mm256_sra_epi32(_mm256_add_epi32(lo, v_add2), v_shift2);
++            hi = _mm256_sra_epi32(_mm256_add_epi32(hi, v_add2), v_shift2);
++            __m256i res = _mm256_min_epu16(_mm256_packus_epi32(lo, hi), v_max);
++            _mm256_storeu_si256((__m256i *)(dst + col), res);
++        }
++        if (col + 8 <= width) {
++            const mct_t *p = tmp + col;
++            __m128i s0 = _mm_load_si128((const __m128i *)(p + 0 * TMP_STRIDE));
++            __m128i s1 = _mm_load_si128((const __m128i *)(p + 1 * TMP_STRIDE));
++            __m128i s2 = _mm_load_si128((const __m128i *)(p + 2 * TMP_STRIDE));
++            __m128i s3 = _mm_load_si128((const __m128i *)(p + 3 * TMP_STRIDE));
++            __m128i lo, hi;
++
++            interp4_8px_128(s0, s1, s2, s3, cv01_128, cv23_128, &lo, &hi);
++            lo = _mm_sra_epi32(_mm_add_epi32(lo, v_add2_128), v_shift2);
++            hi = _mm_sra_epi32(_mm_add_epi32(hi, v_add2_128), v_shift2);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, hi), v_max_128);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++            col += 8;
++        }
++        if (col + 4 <= width) {
++            const mct_t *p = tmp + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0 * TMP_STRIDE));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1 * TMP_STRIDE));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2 * TMP_STRIDE));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3 * TMP_STRIDE));
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), cv01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), cv23_128));
++            lo = _mm_sra_epi32(_mm_add_epi32(lo, v_add2_128), v_shift2);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, lo), v_max_128);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++            col += 4;
++        }
++        if (col + 2 <= width) {
++            const mct_t *p = tmp + col;
++            __m128i s0 = load_pel2_avx(p + 0 * TMP_STRIDE);
++            __m128i s1 = load_pel2_avx(p + 1 * TMP_STRIDE);
++            __m128i s2 = load_pel2_avx(p + 2 * TMP_STRIDE);
++            __m128i s3 = load_pel2_avx(p + 3 * TMP_STRIDE);
++
++            __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), cv01_128);
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), cv23_128));
++            lo = _mm_sra_epi32(_mm_add_epi32(lo, v_add2_128), v_shift2);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(lo, lo), v_max_128);
++            store_pel2_avx((int16_t *)(dst + col), res);
++        }
++        dst += i_dst;
++        tmp += TMP_STRIDE;
++    }
++}
++
++#endif // HIGH_BIT_DEPTH
+--- /dev/null
++++ b/source/common/vec/intrinsic_inter_pred_10bit_sse4.cc
+@@ -0,0 +1,536 @@
++/*
++ * intrinsic_inter_pred_10bit_sse4.cc
++ *
++ * SSE4.1 10-bit motion compensation interpolation functions for davs2
++ */
++
++#include <string.h>
++#include <smmintrin.h>
++
++#include "../common.h"
++#include "intrinsic.h"
++
++#if HIGH_BIT_DEPTH
++
++static ALWAYS_INLINE int pack_coeff2_128(int8_t a, int8_t b)
++{
++    return (int)((uint32_t)(uint16_t)(int16_t)a |
++                 ((uint32_t)(uint16_t)(int16_t)b << 16));
++}
++
++static ALWAYS_INLINE __m128i load_pel2(const int16_t *p)
++{
++    uint32_t v;
++    memcpy(&v, p, sizeof(v));
++    return _mm_cvtsi32_si128((int)v);
++}
++
++static ALWAYS_INLINE void store_pel2(int16_t *p, __m128i v)
++{
++    uint32_t u = (uint32_t)_mm_cvtsi128_si32(v);
++    memcpy(p, &u, sizeof(u));
++}
++
++static ALWAYS_INLINE __m128i interp8_4px_128(
++    __m128i s0, __m128i s1, __m128i s2, __m128i s3,
++    __m128i s4, __m128i s5, __m128i s6, __m128i s7,
++    __m128i c01, __m128i c23, __m128i c45, __m128i c67)
++{
++    __m128i sum = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), c01);
++    sum = _mm_add_epi32(sum, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), c23));
++    sum = _mm_add_epi32(sum, _mm_madd_epi16(_mm_unpacklo_epi16(s4, s5), c45));
++    sum = _mm_add_epi32(sum, _mm_madd_epi16(_mm_unpacklo_epi16(s6, s7), c67));
++    return sum;
++}
++
++static ALWAYS_INLINE __m128i interp4_4px_128(
++    __m128i s0, __m128i s1, __m128i s2, __m128i s3,
++    __m128i c01, __m128i c23)
++{
++    __m128i sum = _mm_madd_epi16(_mm_unpacklo_epi16(s0, s1), c01);
++    sum = _mm_add_epi32(sum, _mm_madd_epi16(_mm_unpacklo_epi16(s2, s3), c23));
++    return sum;
++}
++
++/* ---------------------------------------------------------------------------
++ * 8-tap luma horizontal interpolation (10-bit, SSE4.1)
++ */
++void intpl_luma_block_hor_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                     int width, int height, const int8_t *coeff)
++{
++    const __m128i c01 = _mm_set1_epi32(pack_coeff2_128(coeff[0], coeff[1]));
++    const __m128i c23 = _mm_set1_epi32(pack_coeff2_128(coeff[2], coeff[3]));
++    const __m128i c45 = _mm_set1_epi32(pack_coeff2_128(coeff[4], coeff[5]));
++    const __m128i c67 = _mm_set1_epi32(pack_coeff2_128(coeff[6], coeff[7]));
++    const __m128i v_add = _mm_set1_epi32(32);
++    const __m128i v_max = _mm_set1_epi16((int16_t)max_pel_value);
++    int row, col;
++
++    src -= 3;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 8 <= width; col += 8) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + 3));
++            __m128i s4 = _mm_loadu_si128((const __m128i *)(p + 4));
++            __m128i s5 = _mm_loadu_si128((const __m128i *)(p + 5));
++            __m128i s6 = _mm_loadu_si128((const __m128i *)(p + 6));
++            __m128i s7 = _mm_loadu_si128((const __m128i *)(p + 7));
++
++            __m128i sum_lo = interp8_4px_128(s0, s1, s2, s3, s4, s5, s6, s7, c01, c23, c45, c67);
++            __m128i sum_hi = _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), c01);
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s2, s3), c23));
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s4, s5), c45));
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s6, s7), c67));
++
++            sum_lo = _mm_srai_epi32(_mm_add_epi32(sum_lo, v_add), 6);
++            sum_hi = _mm_srai_epi32(_mm_add_epi32(sum_hi, v_add), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum_lo, sum_hi), v_max);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3));
++            __m128i s4 = _mm_loadl_epi64((const __m128i *)(p + 4));
++            __m128i s5 = _mm_loadl_epi64((const __m128i *)(p + 5));
++            __m128i s6 = _mm_loadl_epi64((const __m128i *)(p + 6));
++            __m128i s7 = _mm_loadl_epi64((const __m128i *)(p + 7));
++
++            __m128i sum = interp8_4px_128(s0, s1, s2, s3, s4, s5, s6, s7, c01, c23, c45, c67);
++            sum = _mm_srai_epi32(_mm_add_epi32(sum, v_add), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum, sum), v_max);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++        }
++        src += i_src;
++        dst += i_dst;
++    }
++}
++
++/* ---------------------------------------------------------------------------
++ * 8-tap luma vertical interpolation (10-bit, SSE4.1)
++ */
++void intpl_luma_block_ver_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                     int width, int height, const int8_t *coeff)
++{
++    const __m128i c01 = _mm_set1_epi32(pack_coeff2_128(coeff[0], coeff[1]));
++    const __m128i c23 = _mm_set1_epi32(pack_coeff2_128(coeff[2], coeff[3]));
++    const __m128i c45 = _mm_set1_epi32(pack_coeff2_128(coeff[4], coeff[5]));
++    const __m128i c67 = _mm_set1_epi32(pack_coeff2_128(coeff[6], coeff[7]));
++    const __m128i v_add = _mm_set1_epi32(32);
++    const __m128i v_max = _mm_set1_epi16((int16_t)max_pel_value);
++    const int s2_off = 2 * i_src;
++    const int s3_off = 3 * i_src;
++    const int s4_off = 4 * i_src;
++    const int s5_off = 5 * i_src;
++    const int s6_off = 6 * i_src;
++    const int s7_off = 7 * i_src;
++    int row, col;
++
++    src -= 3 * i_src;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 8 <= width; col += 8) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + i_src));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + s2_off));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + s3_off));
++            __m128i s4 = _mm_loadu_si128((const __m128i *)(p + s4_off));
++            __m128i s5 = _mm_loadu_si128((const __m128i *)(p + s5_off));
++            __m128i s6 = _mm_loadu_si128((const __m128i *)(p + s6_off));
++            __m128i s7 = _mm_loadu_si128((const __m128i *)(p + s7_off));
++
++            __m128i sum_lo = interp8_4px_128(s0, s1, s2, s3, s4, s5, s6, s7, c01, c23, c45, c67);
++            __m128i sum_hi = _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), c01);
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s2, s3), c23));
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s4, s5), c45));
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s6, s7), c67));
++
++            sum_lo = _mm_srai_epi32(_mm_add_epi32(sum_lo, v_add), 6);
++            sum_hi = _mm_srai_epi32(_mm_add_epi32(sum_hi, v_add), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum_lo, sum_hi), v_max);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + i_src));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + s2_off));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + s3_off));
++            __m128i s4 = _mm_loadl_epi64((const __m128i *)(p + s4_off));
++            __m128i s5 = _mm_loadl_epi64((const __m128i *)(p + s5_off));
++            __m128i s6 = _mm_loadl_epi64((const __m128i *)(p + s6_off));
++            __m128i s7 = _mm_loadl_epi64((const __m128i *)(p + s7_off));
++
++            __m128i sum = interp8_4px_128(s0, s1, s2, s3, s4, s5, s6, s7, c01, c23, c45, c67);
++            sum = _mm_srai_epi32(_mm_add_epi32(sum, v_add), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum, sum), v_max);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++        }
++        src += i_src;
++        dst += i_dst;
++    }
++}
++
++/* ---------------------------------------------------------------------------
++ * 8-tap luma 2D (hor + ver) interpolation (10-bit, SSE4.1)
++ */
++void intpl_luma_block_ext_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                     int width, int height, const int8_t *coeff_h, const int8_t *coeff_v)
++{
++    const int TMP_STRIDE = 64;
++    const int shift1 = g_bit_depth - 8;
++    const int add1   = (1 << shift1) >> 1;
++    const int shift2 = 20 - g_bit_depth;
++    const int add2   = 1 << (shift2 - 1);
++
++    ALIGN16(mct_t tmp_buf[(64 + 7) * 64]);
++    mct_t *tmp = tmp_buf;
++
++    const __m128i ch01 = _mm_set1_epi32(pack_coeff2_128(coeff_h[0], coeff_h[1]));
++    const __m128i ch23 = _mm_set1_epi32(pack_coeff2_128(coeff_h[2], coeff_h[3]));
++    const __m128i ch45 = _mm_set1_epi32(pack_coeff2_128(coeff_h[4], coeff_h[5]));
++    const __m128i ch67 = _mm_set1_epi32(pack_coeff2_128(coeff_h[6], coeff_h[7]));
++    const __m128i cv01 = _mm_set1_epi32(pack_coeff2_128(coeff_v[0], coeff_v[1]));
++    const __m128i cv23 = _mm_set1_epi32(pack_coeff2_128(coeff_v[2], coeff_v[3]));
++    const __m128i cv45 = _mm_set1_epi32(pack_coeff2_128(coeff_v[4], coeff_v[5]));
++    const __m128i cv67 = _mm_set1_epi32(pack_coeff2_128(coeff_v[6], coeff_v[7]));
++    const __m128i v_add1   = _mm_set1_epi32(add1);
++    const __m128i v_shift1 = _mm_cvtsi32_si128(shift1);
++    const __m128i v_add2   = _mm_set1_epi32(add2);
++    const __m128i v_shift2 = _mm_cvtsi32_si128(shift2);
++    const __m128i v_max    = _mm_set1_epi16((int16_t)max_pel_value);
++    int row, col;
++
++    src -= 3 * i_src + 3;
++    for (row = 0; row < height + 7; row++) {
++        for (col = 0; col + 8 <= width; col += 8) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + 3));
++            __m128i s4 = _mm_loadu_si128((const __m128i *)(p + 4));
++            __m128i s5 = _mm_loadu_si128((const __m128i *)(p + 5));
++            __m128i s6 = _mm_loadu_si128((const __m128i *)(p + 6));
++            __m128i s7 = _mm_loadu_si128((const __m128i *)(p + 7));
++
++            __m128i sum_lo = interp8_4px_128(s0, s1, s2, s3, s4, s5, s6, s7, ch01, ch23, ch45, ch67);
++            __m128i sum_hi = _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), ch01);
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s2, s3), ch23));
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s4, s5), ch45));
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s6, s7), ch67));
++
++            sum_lo = _mm_sra_epi32(_mm_add_epi32(sum_lo, v_add1), v_shift1);
++            sum_hi = _mm_sra_epi32(_mm_add_epi32(sum_hi, v_add1), v_shift1);
++            _mm_store_si128((__m128i *)(tmp + col), _mm_packs_epi32(sum_lo, sum_hi));
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3));
++            __m128i s4 = _mm_loadl_epi64((const __m128i *)(p + 4));
++            __m128i s5 = _mm_loadl_epi64((const __m128i *)(p + 5));
++            __m128i s6 = _mm_loadl_epi64((const __m128i *)(p + 6));
++            __m128i s7 = _mm_loadl_epi64((const __m128i *)(p + 7));
++
++            __m128i sum = interp8_4px_128(s0, s1, s2, s3, s4, s5, s6, s7, ch01, ch23, ch45, ch67);
++            sum = _mm_sra_epi32(_mm_add_epi32(sum, v_add1), v_shift1);
++            _mm_storel_epi64((__m128i *)(tmp + col), _mm_packs_epi32(sum, sum));
++        }
++        src += i_src;
++        tmp += TMP_STRIDE;
++    }
++
++    tmp = tmp_buf;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 8 <= width; col += 8) {
++            const mct_t *p = tmp + col;
++            __m128i s0 = _mm_load_si128((const __m128i *)(p + 0 * TMP_STRIDE));
++            __m128i s1 = _mm_load_si128((const __m128i *)(p + 1 * TMP_STRIDE));
++            __m128i s2 = _mm_load_si128((const __m128i *)(p + 2 * TMP_STRIDE));
++            __m128i s3 = _mm_load_si128((const __m128i *)(p + 3 * TMP_STRIDE));
++            __m128i s4 = _mm_load_si128((const __m128i *)(p + 4 * TMP_STRIDE));
++            __m128i s5 = _mm_load_si128((const __m128i *)(p + 5 * TMP_STRIDE));
++            __m128i s6 = _mm_load_si128((const __m128i *)(p + 6 * TMP_STRIDE));
++            __m128i s7 = _mm_load_si128((const __m128i *)(p + 7 * TMP_STRIDE));
++
++            __m128i sum_lo = interp8_4px_128(s0, s1, s2, s3, s4, s5, s6, s7, cv01, cv23, cv45, cv67);
++            __m128i sum_hi = _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), cv01);
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s2, s3), cv23));
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s4, s5), cv45));
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s6, s7), cv67));
++
++            sum_lo = _mm_sra_epi32(_mm_add_epi32(sum_lo, v_add2), v_shift2);
++            sum_hi = _mm_sra_epi32(_mm_add_epi32(sum_hi, v_add2), v_shift2);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum_lo, sum_hi), v_max);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++        }
++        if (col + 4 <= width) {
++            const mct_t *p = tmp + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0 * TMP_STRIDE));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1 * TMP_STRIDE));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2 * TMP_STRIDE));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3 * TMP_STRIDE));
++            __m128i s4 = _mm_loadl_epi64((const __m128i *)(p + 4 * TMP_STRIDE));
++            __m128i s5 = _mm_loadl_epi64((const __m128i *)(p + 5 * TMP_STRIDE));
++            __m128i s6 = _mm_loadl_epi64((const __m128i *)(p + 6 * TMP_STRIDE));
++            __m128i s7 = _mm_loadl_epi64((const __m128i *)(p + 7 * TMP_STRIDE));
++
++            __m128i sum = interp8_4px_128(s0, s1, s2, s3, s4, s5, s6, s7, cv01, cv23, cv45, cv67);
++            sum = _mm_sra_epi32(_mm_add_epi32(sum, v_add2), v_shift2);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum, sum), v_max);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++        }
++        dst += i_dst;
++        tmp += TMP_STRIDE;
++    }
++}
++
++/* ---------------------------------------------------------------------------
++ * 4-tap chroma horizontal interpolation (10-bit, SSE4.1)
++ */
++void intpl_chroma_block_hor_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                       int width, int height, const int8_t *coeff)
++{
++    const __m128i c01 = _mm_set1_epi32(pack_coeff2_128(coeff[0], coeff[1]));
++    const __m128i c23 = _mm_set1_epi32(pack_coeff2_128(coeff[2], coeff[3]));
++    const __m128i v_add = _mm_set1_epi32(32);
++    const __m128i v_max = _mm_set1_epi16((int16_t)max_pel_value);
++    int row, col;
++
++    src -= 1;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 8 <= width; col += 8) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + 3));
++
++            __m128i sum_lo = interp4_4px_128(s0, s1, s2, s3, c01, c23);
++            __m128i sum_hi = _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), c01);
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s2, s3), c23));
++
++            sum_lo = _mm_srai_epi32(_mm_add_epi32(sum_lo, v_add), 6);
++            sum_hi = _mm_srai_epi32(_mm_add_epi32(sum_hi, v_add), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum_lo, sum_hi), v_max);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3));
++
++            __m128i sum = interp4_4px_128(s0, s1, s2, s3, c01, c23);
++            sum = _mm_srai_epi32(_mm_add_epi32(sum, v_add), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum, sum), v_max);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++            col += 4;
++        }
++        if (col + 2 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = load_pel2((const int16_t *)(p + 0));
++            __m128i s1 = load_pel2((const int16_t *)(p + 1));
++            __m128i s2 = load_pel2((const int16_t *)(p + 2));
++            __m128i s3 = load_pel2((const int16_t *)(p + 3));
++
++            __m128i sum = interp4_4px_128(s0, s1, s2, s3, c01, c23);
++            sum = _mm_srai_epi32(_mm_add_epi32(sum, v_add), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum, sum), v_max);
++            store_pel2((int16_t *)(dst + col), res);
++        }
++        src += i_src;
++        dst += i_dst;
++    }
++}
++
++/* ---------------------------------------------------------------------------
++ * 4-tap chroma vertical interpolation (10-bit, SSE4.1)
++ */
++void intpl_chroma_block_ver_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                       int width, int height, const int8_t *coeff)
++{
++    const __m128i c01 = _mm_set1_epi32(pack_coeff2_128(coeff[0], coeff[1]));
++    const __m128i c23 = _mm_set1_epi32(pack_coeff2_128(coeff[2], coeff[3]));
++    const __m128i v_add = _mm_set1_epi32(32);
++    const __m128i v_max = _mm_set1_epi16((int16_t)max_pel_value);
++    const int s2_off = 2 * i_src;
++    const int s3_off = 3 * i_src;
++    int row, col;
++
++    src -= i_src;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 8 <= width; col += 8) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + i_src));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + s2_off));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + s3_off));
++
++            __m128i sum_lo = interp4_4px_128(s0, s1, s2, s3, c01, c23);
++            __m128i sum_hi = _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), c01);
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s2, s3), c23));
++
++            sum_lo = _mm_srai_epi32(_mm_add_epi32(sum_lo, v_add), 6);
++            sum_hi = _mm_srai_epi32(_mm_add_epi32(sum_hi, v_add), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum_lo, sum_hi), v_max);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + i_src));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + s2_off));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + s3_off));
++
++            __m128i sum = interp4_4px_128(s0, s1, s2, s3, c01, c23);
++            sum = _mm_srai_epi32(_mm_add_epi32(sum, v_add), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum, sum), v_max);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++            col += 4;
++        }
++        if (col + 2 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = load_pel2((const int16_t *)(p));
++            __m128i s1 = load_pel2((const int16_t *)(p + i_src));
++            __m128i s2 = load_pel2((const int16_t *)(p + s2_off));
++            __m128i s3 = load_pel2((const int16_t *)(p + s3_off));
++
++            __m128i sum = interp4_4px_128(s0, s1, s2, s3, c01, c23);
++            sum = _mm_srai_epi32(_mm_add_epi32(sum, v_add), 6);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum, sum), v_max);
++            store_pel2((int16_t *)(dst + col), res);
++        }
++        src += i_src;
++        dst += i_dst;
++    }
++}
++
++/* ---------------------------------------------------------------------------
++ * 4-tap chroma 2D (hor + ver) interpolation (10-bit, SSE4.1)
++ */
++void intpl_chroma_block_ext_10bit_sse4(pel_t *dst, int i_dst, pel_t *src, int i_src,
++                                       int width, int height, const int8_t *coeff_h, const int8_t *coeff_v)
++{
++    const int TMP_STRIDE = 32;
++    const int shift1 = g_bit_depth - 8;
++    const int add1   = (1 << shift1) >> 1;
++    const int shift2 = 20 - g_bit_depth;
++    const int add2   = 1 << (shift2 - 1);
++
++    ALIGN16(mct_t tmp_buf[(32 + 3) * 32]);
++    mct_t *tmp = tmp_buf;
++
++    const __m128i ch01 = _mm_set1_epi32(pack_coeff2_128(coeff_h[0], coeff_h[1]));
++    const __m128i ch23 = _mm_set1_epi32(pack_coeff2_128(coeff_h[2], coeff_h[3]));
++    const __m128i cv01 = _mm_set1_epi32(pack_coeff2_128(coeff_v[0], coeff_v[1]));
++    const __m128i cv23 = _mm_set1_epi32(pack_coeff2_128(coeff_v[2], coeff_v[3]));
++    const __m128i v_add1   = _mm_set1_epi32(add1);
++    const __m128i v_shift1 = _mm_cvtsi32_si128(shift1);
++    const __m128i v_add2   = _mm_set1_epi32(add2);
++    const __m128i v_shift2 = _mm_cvtsi32_si128(shift2);
++    const __m128i v_max    = _mm_set1_epi16((int16_t)max_pel_value);
++    int row, col;
++
++    src -= i_src + 1;
++    for (row = 0; row < height + 3; row++) {
++        for (col = 0; col + 8 <= width; col += 8) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadu_si128((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadu_si128((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadu_si128((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadu_si128((const __m128i *)(p + 3));
++
++            __m128i sum_lo = interp4_4px_128(s0, s1, s2, s3, ch01, ch23);
++            __m128i sum_hi = _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), ch01);
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s2, s3), ch23));
++
++            sum_lo = _mm_sra_epi32(_mm_add_epi32(sum_lo, v_add1), v_shift1);
++            sum_hi = _mm_sra_epi32(_mm_add_epi32(sum_hi, v_add1), v_shift1);
++            _mm_store_si128((__m128i *)(tmp + col), _mm_packs_epi32(sum_lo, sum_hi));
++        }
++        if (col + 4 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3));
++
++            __m128i sum = interp4_4px_128(s0, s1, s2, s3, ch01, ch23);
++            sum = _mm_sra_epi32(_mm_add_epi32(sum, v_add1), v_shift1);
++            _mm_storel_epi64((__m128i *)(tmp + col), _mm_packs_epi32(sum, sum));
++            col += 4;
++        }
++        if (col + 2 <= width) {
++            const pel_t *p = src + col;
++            __m128i s0 = load_pel2((const int16_t *)(p + 0));
++            __m128i s1 = load_pel2((const int16_t *)(p + 1));
++            __m128i s2 = load_pel2((const int16_t *)(p + 2));
++            __m128i s3 = load_pel2((const int16_t *)(p + 3));
++
++            __m128i sum = interp4_4px_128(s0, s1, s2, s3, ch01, ch23);
++            sum = _mm_sra_epi32(_mm_add_epi32(sum, v_add1), v_shift1);
++            store_pel2(tmp + col, _mm_packs_epi32(sum, sum));
++        }
++        src += i_src;
++        tmp += TMP_STRIDE;
++    }
++
++    tmp = tmp_buf;
++    for (row = 0; row < height; row++) {
++        for (col = 0; col + 8 <= width; col += 8) {
++            const mct_t *p = tmp + col;
++            __m128i s0 = _mm_load_si128((const __m128i *)(p + 0 * TMP_STRIDE));
++            __m128i s1 = _mm_load_si128((const __m128i *)(p + 1 * TMP_STRIDE));
++            __m128i s2 = _mm_load_si128((const __m128i *)(p + 2 * TMP_STRIDE));
++            __m128i s3 = _mm_load_si128((const __m128i *)(p + 3 * TMP_STRIDE));
++
++            __m128i sum_lo = interp4_4px_128(s0, s1, s2, s3, cv01, cv23);
++            __m128i sum_hi = _mm_madd_epi16(_mm_unpackhi_epi16(s0, s1), cv01);
++            sum_hi = _mm_add_epi32(sum_hi, _mm_madd_epi16(_mm_unpackhi_epi16(s2, s3), cv23));
++
++            sum_lo = _mm_sra_epi32(_mm_add_epi32(sum_lo, v_add2), v_shift2);
++            sum_hi = _mm_sra_epi32(_mm_add_epi32(sum_hi, v_add2), v_shift2);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum_lo, sum_hi), v_max);
++            _mm_storeu_si128((__m128i *)(dst + col), res);
++        }
++        if (col + 4 <= width) {
++            const mct_t *p = tmp + col;
++            __m128i s0 = _mm_loadl_epi64((const __m128i *)(p + 0 * TMP_STRIDE));
++            __m128i s1 = _mm_loadl_epi64((const __m128i *)(p + 1 * TMP_STRIDE));
++            __m128i s2 = _mm_loadl_epi64((const __m128i *)(p + 2 * TMP_STRIDE));
++            __m128i s3 = _mm_loadl_epi64((const __m128i *)(p + 3 * TMP_STRIDE));
++
++            __m128i sum = interp4_4px_128(s0, s1, s2, s3, cv01, cv23);
++            sum = _mm_sra_epi32(_mm_add_epi32(sum, v_add2), v_shift2);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum, sum), v_max);
++            _mm_storel_epi64((__m128i *)(dst + col), res);
++            col += 4;
++        }
++        if (col + 2 <= width) {
++            const mct_t *p = tmp + col;
++            __m128i s0 = load_pel2(p + 0 * TMP_STRIDE);
++            __m128i s1 = load_pel2(p + 1 * TMP_STRIDE);
++            __m128i s2 = load_pel2(p + 2 * TMP_STRIDE);
++            __m128i s3 = load_pel2(p + 3 * TMP_STRIDE);
++
++            __m128i sum = interp4_4px_128(s0, s1, s2, s3, cv01, cv23);
++            sum = _mm_sra_epi32(_mm_add_epi32(sum, v_add2), v_shift2);
++            __m128i res = _mm_min_epu16(_mm_packus_epi32(sum, sum), v_max);
++            store_pel2((int16_t *)(dst + col), res);
++        }
++        dst += i_dst;
++        tmp += TMP_STRIDE;
++    }
++}
++
++#endif // HIGH_BIT_DEPTH
+--- a/source/common/mc.cc
++++ b/source/common/mc.cc
+@@ -775,6 +775,19 @@
+         pf->intpl_chroma_hor[1]  = intpl_chroma_block_hor_10bit_avx2;
+         pf->intpl_chroma_ver[1]  = intpl_chroma_block_ver_10bit_avx2;
+         pf->intpl_chroma_ext[1]  = intpl_chroma_block_ext_10bit_avx2;
++
++        /* Small blocks (width < 8) use slot[0]; mount the AVX2 kernels there
++         * as well so 4x4/8x4/2xN blocks no longer fall back to SSE4. */
++        pf->intpl_luma_hor[0][0] = intpl_luma_block_hor_10bit_avx2;
++        pf->intpl_luma_hor[0][1] = intpl_luma_block_hor_10bit_avx2;
++        pf->intpl_luma_hor[0][2] = intpl_luma_block_hor_10bit_avx2;
++        pf->intpl_luma_ver[0][0] = intpl_luma_block_ver_10bit_avx2;
++        pf->intpl_luma_ver[0][1] = intpl_luma_block_ver_10bit_avx2;
++        pf->intpl_luma_ver[0][2] = intpl_luma_block_ver_10bit_avx2;
++        pf->intpl_luma_ext[0]    = intpl_luma_block_ext_10bit_avx2;
++        pf->intpl_chroma_hor[0]  = intpl_chroma_block_hor_10bit_avx2;
++        pf->intpl_chroma_ver[0]  = intpl_chroma_block_ver_10bit_avx2;
++        pf->intpl_chroma_ext[0]  = intpl_chroma_block_ext_10bit_avx2;
+ #else
+         pf->intpl_luma_hor[1][0] = intpl_luma_block_hor_avx2;
+         pf->intpl_luma_hor[1][1] = intpl_luma_block_hor_avx2;

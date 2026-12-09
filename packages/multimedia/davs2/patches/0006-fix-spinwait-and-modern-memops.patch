@@ -1,0 +1,204 @@
+Replace busy spin-wait and 1ms sleep polling with condvars, and use glibc memops on x86_64.
+
+--- a/source/common/common.h
++++ b/source/common/common.h
+@@ -949,6 +949,8 @@
+     davs2_thread_t          thread_output;     /* handle of the frame output thread */
+     davs2_thread_mutex_t    mutex_mgr;         /* a non-recursive mutex */
+     davs2_thread_mutex_t    mutex_aec;         /* a non-recursive mutex for AEC */
++    davs2_thread_cond_t     cond_task_free;    /* signaled when a task becomes free */
++    davs2_thread_cond_t     cond_outpic;       /* signaled when an output pic is ready */
+     void                   *thread_pool;       /* AEC encoding thread */ 
+ };
+ 
+--- a/source/common/davs2.cc
++++ b/source/common/davs2.cc
+@@ -241,6 +241,20 @@
+ 
+ /* ---------------------------------------------------------------------------
+  */
++static int has_busy_task(const davs2_mgr_t *mgr)
++{
++    int i;
++
++    for (i = 0; i < mgr->num_decoders; i++) {
++        if (mgr->decoders[i].task_info.task_status != TASK_FREE) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
++/* ---------------------------------------------------------------------------
++ */
+ static
+ davs2_outpic_t *output_list_get_one_output_picture(davs2_mgr_t *mgr)
+ {
+@@ -248,7 +262,15 @@
+ 
+     davs2_thread_mutex_lock(&mgr->mutex_mgr);
+ 
+-    while (mgr->outpics.pics) {
++    while (mgr->b_exit == 0) {
++        if (mgr->outpics.pics == NULL) {
++            if (!has_busy_task(mgr)) {
++                break;
++            }
++            davs2_thread_cond_wait(&mgr->cond_outpic, &mgr->mutex_mgr);
++            continue;
++        }
++
+         davs2_frame_t *frame = mgr->outpics.pics->frame;
+         assert(frame);
+ 
+@@ -275,18 +297,16 @@
+ 
+                 /* a future frame */
+                 int num_delayed_frames = 1;
++                davs2_outpic_t *tail = mgr->outpics.pics;
+ 
+-                pic = mgr->outpics.pics;
+-                while (pic->next != NULL) {
++                while (tail->next != NULL) {
+                     num_delayed_frames++;
+-                    pic = pic->next;
++                    tail = tail->next;
+                 }
+ 
+-                if (num_delayed_frames < 8) {
++                if (num_delayed_frames < 8 && has_busy_task(mgr)) {
+                     /* keep waiting */
+-                    davs2_thread_mutex_unlock(&mgr->mutex_mgr);
+-                    davs2_sleep_ms(1);
+-                    davs2_thread_mutex_lock(&mgr->mutex_mgr);
++                    davs2_thread_cond_wait(&mgr->cond_outpic, &mgr->mutex_mgr);
+                     continue;
+                 }
+             }
+@@ -312,8 +332,8 @@
+     davs2_outpic_t *pic   = NULL;
+     int b_wait_new_frame = mgr->num_frames_in + mgr->num_decoders - mgr->num_frames_out > 8 + mgr->num_aec_thread;
+ 
+-    while (mgr->num_frames_in > mgr->num_frames_out && /* no more output */
+-           (b_wait_new_frame || is_flush)) {
++    if (mgr->num_frames_in > mgr->num_frames_out && /* no more output */
++        (b_wait_new_frame || is_flush)) {
+         if (mgr->new_sps) {
+             memcpy(headerset, &mgr->seq_info.head, sizeof(davs2_seq_info_t));
+             mgr->new_sps = FALSE; /* set flag */
+@@ -323,12 +343,6 @@
+ 
+         /* check for the next frame */
+         pic = output_list_get_one_output_picture(mgr);
+-
+-        if (pic == NULL) {
+-            davs2_sleep_ms(1);
+-        } else {
+-            break;
+-        }
+     }
+ 
+     if (pic == NULL) {
+@@ -394,18 +408,19 @@
+ {
+     int i;
+ 
+-    for (; mgr->b_exit == 0;) {
++    davs2_thread_mutex_lock(&mgr->mutex_mgr);
++    while (mgr->b_exit == 0) {
+         for (i = 0; i < mgr->num_decoders; i++) {
+             davs2_t *h = &mgr->decoders[i];
+-            davs2_thread_mutex_lock(&mgr->mutex_mgr);
+             if (h->task_info.task_status == TASK_FREE) {
+                 h->task_info.task_status = TASK_BUSY;
+                 davs2_thread_mutex_unlock(&mgr->mutex_mgr);
+                 return h;
+             }
+-            davs2_thread_mutex_unlock(&mgr->mutex_mgr);
+         }
++        davs2_thread_cond_wait(&mgr->cond_task_free, &mgr->mutex_mgr);
+     }
++    davs2_thread_mutex_unlock(&mgr->mutex_mgr);
+ 
+     return NULL;
+ }
+@@ -424,6 +439,8 @@
+ 
+     davs2_thread_mutex_lock(&mgr->mutex_mgr);
+     h->task_info.task_status = TASK_FREE;
++    davs2_thread_cond_signal(&mgr->cond_task_free);
++    davs2_thread_cond_signal(&mgr->cond_outpic);
+     davs2_thread_mutex_unlock(&mgr->mutex_mgr);
+ }
+ 
+@@ -530,6 +547,8 @@
+     ALIGN_POINTER(mem_ptr);
+     davs2_thread_mutex_init(&mgr->mutex_mgr, NULL);
+     davs2_thread_mutex_init(&mgr->mutex_aec, NULL);
++    davs2_thread_cond_init(&mgr->cond_task_free, NULL);
++    davs2_thread_cond_init(&mgr->cond_outpic, NULL);
+ 
+     /* init input&output lists */
+     if (create_all_lists(mgr) < 0) {
+@@ -729,7 +748,10 @@
+         return DAVS2_ERROR;
+     }
+ 
++    davs2_thread_mutex_lock(&mgr->mutex_mgr);
+     mgr->b_flushing     = 1; // label the decoder being flushing
++    davs2_thread_cond_broadcast(&mgr->cond_outpic);
++    davs2_thread_mutex_unlock(&mgr->mutex_mgr);
+     out_frame->magic    = NULL;
+     ret = DAVS2_DEFAULT;
+ 
+@@ -782,7 +804,11 @@
+     }
+ 
+     /* signal all decoding threads and the output thread to exit */
++    davs2_thread_mutex_lock(&mgr->mutex_mgr);
+     mgr->b_exit = 1;
++    davs2_thread_cond_broadcast(&mgr->cond_task_free);
++    davs2_thread_cond_broadcast(&mgr->cond_outpic);
++    davs2_thread_mutex_unlock(&mgr->mutex_mgr);
+ 
+     /* destroy thread pool */
+     if (mgr->num_total_thread != 0) {
+@@ -800,7 +826,9 @@
+     destroy_all_lists(mgr);     /* free all lists */
+     destroy_dpb(mgr);           /* free dpb */
+ 
+-    /* destroy the mutex */
++    /* destroy the mutex and condition variables */
++    davs2_thread_cond_destroy(&mgr->cond_task_free);
++    davs2_thread_cond_destroy(&mgr->cond_outpic);
+     davs2_thread_mutex_destroy(&mgr->mutex_mgr);
+     davs2_thread_mutex_destroy(&mgr->mutex_aec);
+ 
+--- a/source/common/decoder.cc
++++ b/source/common/decoder.cc
+@@ -308,6 +308,7 @@
+     DAVS2_ASSERT(h->task_info.task_status == TASK_BUSY,
+         "Invalid task status %d",
+         h->task_info.task_status);
++    davs2_thread_cond_signal(&mgr->cond_outpic);
+     davs2_thread_mutex_unlock(&mgr->mutex_mgr);
+ }
+ 
+--- a/source/common/memory.cc
++++ b/source/common/memory.cc
+@@ -57,6 +57,7 @@
+ 
+     /* init asm function handles */
+ #if HAVE_MMX
++#if !ARCH_X86_64
+     if (cpuid & DAVS2_CPU_MMX) {
+         pf->fast_memcpy     = davs2_fast_memcpy_mmx;
+         pf->memcpy_aligned  = davs2_memcpy_aligned_mmx;
+@@ -64,6 +65,7 @@
+         pf->fast_memzero    = davs2_fast_memzero_mmx;
+         pf->memzero_aligned = davs2_fast_memzero_mmx;
+     }
++#endif
+ 
+     if (cpuid & DAVS2_CPU_SSE) {
+         // pf->memcpy_aligned  = davs2_memcpy_aligned_sse;

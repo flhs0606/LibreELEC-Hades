@@ -22,6 +22,10 @@ configure_target() {
   else
     unset AS
   fi
+  local davs2_cflags="${CFLAGS//-O2/}"
+  CFLAGS="${davs2_cflags}" \
+  AR="${TARGET_PREFIX}gcc-ar" \
+  RANLIB="${TARGET_PREFIX}gcc-ranlib" \
   ./configure --prefix="/usr" \
               --libdir="/usr/lib" \
               --includedir="/usr/include" \
@@ -30,9 +34,10 @@ configure_target() {
               --sysroot="${SYSROOT_PREFIX}" \
               --enable-shared \
               --enable-pic \
+              --enable-lto \
               --disable-cli \
               --bit-depth="10" \
-              --extra-cflags="${CFLAGS}" \
+              --extra-cflags="-O3" \
               --extra-ldflags="${LDFLAGS}"
 }
 
