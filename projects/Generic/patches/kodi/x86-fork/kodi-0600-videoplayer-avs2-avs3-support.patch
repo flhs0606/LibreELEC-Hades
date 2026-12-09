@@ -1,20 +1,21 @@
-From 0171ca9adcf583716973a6e3ddc30841a1bce866 Mon Sep 17 00:00:00 2001
+From fc3fa99574e23cbd3ea081a3af6e7bdf37381499 Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
-Date: Tue, 8 Dec 2026 15:20:26 +0800
+Date: Wed, 9 Dec 2026 09:28:04 +0800
 Subject: [PATCH] videoplayer: enable AVS2/AVS3 multithread decoding, TS probe,
  and extensions
 
+Force software multithreaded decoding for AVS2/AVS3 with thread_count capped at CPUCount (avoiding 6-thread contention on 4-core CPUs while keeping CPUCount*3/2 for other codecs), bypass TS optimization skip for AVS2/AVS3, and register .avs2/.avs3 video extensions.
 ---
- xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp | 3 ++-
- xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp          | 1 +
- xbmc/settings/AdvancedSettings.cpp                             | 2 +-
- 3 files changed, 4 insertions(+), 2 deletions(-)
+ .../VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp     | 6 ++++--
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp       | 1 +
+ xbmc/settings/AdvancedSettings.cpp                          | 2 +-
+ 3 files changed, 6 insertions(+), 3 deletions(-)
 
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
-index fa9ad45..2f61e9c 100644
+index fa9ad45..a671138 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
-@@ -900,7 +900,8 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+@@ -900,13 +900,15 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
    }
    else if (!(hints.codecOptions & CODEC_FORCE_SOFTWARE))
    {
@@ -24,6 +25,14 @@ index fa9ad45..2f61e9c 100644
      {
        m_decoderState = STATE_HW_SINGLE;
      }
+     else
+     {
+-      int num_threads = CServiceBroker::GetCPUInfo()->GetCPUCount() * 3 / 2;
++      int num_threads = swOnly ? CServiceBroker::GetCPUInfo()->GetCPUCount()
++                               : CServiceBroker::GetCPUInfo()->GetCPUCount() * 3 / 2;
+       num_threads = std::max(1, std::min(num_threads, 16));
+       m_pCodecContext->thread_count = num_threads;
+       m_decoderState = STATE_SW_MULTI;
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
 index aca216b..6fd7441 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
@@ -49,6 +58,3 @@ index 9962c58..a544fc5 100644
    m_subtitlesExtensions = ".utf|.utf8|.utf-8|.sub|.srt|.smi|.rt|.txt|.ssa|.text|.ssa|.aqt|.jss|."
                            "ass|.vtt|.idx|.ifo|.zip|.sup";
    m_archiveExtensions = ".tgz|.tbz2|.xz|.7z|.bz2|.gz|.tar|.rar|.zip";
--- 
-2.43.0
-

@@ -1,0 +1,50 @@
+From f2a0f0861e95edf2d52a0f1a6577a2e8a69c93ed Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Wed, 9 Dec 2026 09:28:04 +0800
+Subject: [PATCH] videorenderers: fast ChromaStepDown bailout on 4K50/60
+
+Reduce startup SKIP to 8 frames and trigger early step-down after 8 frames when average GPU time (excluding the slowest outlier) exceeds 1.5x the refresh period, jumping directly to bilinear (Filter::SITED) above 2.0x to avoid multi-second startup stalls on low-power iGPUs.
+---
+ .../cores/VideoPlayer/VideoRenderers/ChromaStepDown.h | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
+index f798b14..3a87cef 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
+@@ -149,11 +149,14 @@ inline const char* LocationName(int location)
+ class CStepDown
+ {
+ public:
+-  static constexpr unsigned int SKIP = 48;
++  static constexpr unsigned int SKIP = 8;
+   static constexpr unsigned int WINDOW = 48;
++  static constexpr unsigned int FAST_WINDOW = 8;
+   static constexpr double LOADED = 0.8; //!< CDVStepDown::LOADED_WAITING
+   static constexpr double PART = 0.05; //!< CDVStepDown::LOST_PART
+   static constexpr unsigned int MIN_OVER = 3;
++  static constexpr double FAST_OVER = 1.5;
++  static constexpr double SKIP_OVER = 2.0;
+ 
+   //! How the pictures of a video are measured
+   enum class Measure
+@@ -232,7 +235,9 @@ public:
+     m_sumMs += ms;
+     m_maxMs = std::max(m_maxMs, ms);
+     m_over += ms > LOADED * periodMs ? 1 : 0;
+-    if (m_frames < WINDOW)
++    const double earlyAvg = m_frames > 1 ? (m_sumMs - m_maxMs) / (m_frames - 1) : ms;
++    const bool severe = m_frames >= FAST_WINDOW && earlyAvg > FAST_OVER * m_periodMs;
++    if (m_frames < WINDOW && !severe)
+       return false;
+ 
+     Window w;
+@@ -252,6 +257,8 @@ public:
+     if (!down)
+       return false;
+     m_filter = m_filter == Filter::LANCZOS3 ? Filter::SPLINE16 : Filter::SITED;
++    if (severe && w.averageMs > SKIP_OVER * m_periodMs)
++      m_filter = Filter::SITED;
+     Restart();
+     return true;
+   }
