@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Host-side verification runner for LibreELEC-Hades fork optimizations.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+KODI_DIR="$(find "$ROOT"/build.*/build -maxdepth 1 -type d -name 'kodi-*' ! -name 'kodi-theme-*' | head -n 1 || true)"
+DAVS2_DIR="$(find "$ROOT"/build.*/build -maxdepth 1 -type d -name 'davs2-*' | head -n 1 || true)"
+
+if [ -n "$KODI_DIR" ]; then
+  echo "=== Running ChromaStepDown host + bailout tests ==="
+  g++ -std=c++20 -O2 -Wall -Wextra -Wshadow \
+    -I"$KODI_DIR/xbmc/cores/VideoPlayer/VideoRenderers" \
+    "$ROOT/tools/regress/kodi-host/chroma/chroma_step_test.cpp" -o "$TMP/chroma_step_test"
+  "$TMP/chroma_step_test"
+
+  g++ -std=c++20 -O2 -Wall -Wextra -Wshadow \
+    -I"$KODI_DIR/xbmc/cores/VideoPlayer/VideoRenderers" \
+    "$SELF_DIR/chroma_step_bailout_test.cpp" -o "$TMP/chroma_step_bailout_test"
+  "$TMP/chroma_step_bailout_test"
+
+  python3 "$ROOT/tools/regress/kodi-host/chroma/chroma_src_check.py" "$KODI_DIR"
+else
+  echo "SKIP: kodi not unpacked (run ./scripts/unpack kodi)"
+fi
+
+if [ -n "$DAVS2_DIR" ]; then
+  DAVS2_CFG="$DAVS2_DIR/build/linux"
+  if [ ! -f "$DAVS2_CFG/config.h" ]; then
+    mkdir -p "$TMP/cfg" && printf "#define HAVE_MALLOC_H 1\n" > "$TMP/cfg/config.h"
+    DAVS2_CFG="$TMP/cfg"
+  fi
+  echo "=== Running davs2 10-bit MC and IDCT AVX2 bit-exact tests ==="
+  MC_FLAGS="-O3 -std=gnu++11 -DHIGH_BIT_DEPTH=1 -DBIT_DEPTH=10 -DARCH_X86_64=1 -I$DAVS2_CFG -I$DAVS2_DIR/source -I$DAVS2_DIR/source/common"
+  g++ $MC_FLAGS -msse4.1 -c "$DAVS2_DIR/source/common/vec/intrinsic_inter_pred_10bit_sse4.cc" -o "$TMP/mc10_sse4.o"
+  g++ $MC_FLAGS -mavx2   -c "$DAVS2_DIR/source/common/vec/intrinsic_inter_pred_10bit_avx2.cc" -o "$TMP/mc10_avx2.o"
+  g++ $MC_FLAGS "$SELF_DIR/davs2_mc_10bit_test.cc" "$TMP/mc10_sse4.o" "$TMP/mc10_avx2.o" -o "$TMP/mc10_test"
+  "$TMP/mc10_test"
+
+  echo "=== Running davs2 10-bit pixel average bit-exact test ==="
+  g++ $MC_FLAGS -msse2 -c "$DAVS2_DIR/source/common/vec/intrinsic_pixel.cc" -o "$TMP/pixel_sse.o"
+  g++ $MC_FLAGS -mavx2 -c "$DAVS2_DIR/source/common/vec/intrinsic_pixel_avx.cc" -o "$TMP/pixel_avx.o"
+  g++ $MC_FLAGS -mavx2 -c "$DAVS2_DIR/source/common/vec/intrinsic.cc" -o "$TMP/intrinsic.o"
+  g++ -no-pie $MC_FLAGS -mavx2 "$SELF_DIR/davs2_pixel_avg_10bit_test.cc" "$TMP/pixel_sse.o" "$TMP/pixel_avx.o" "$TMP/intrinsic.o" -o "$TMP/pixel_avg_test"
+  "$TMP/pixel_avg_test"
+  g++ $MC_FLAGS -msse4.1 -c "$DAVS2_DIR/source/common/vec/intrinsic_idct.cc" -o "$TMP/idct_sse.o"
+  g++ $MC_FLAGS -mavx2   -c "$DAVS2_DIR/source/common/vec/intrinsic_idct_avx2.cc" -o "$TMP/idct_avx2.o"
+  g++ -no-pie $MC_FLAGS -mavx2 "$SELF_DIR/davs2_idct_avx2_test.cc" "$TMP/idct_sse.o" "$TMP/idct_avx2.o" -o "$TMP/idct_test"
+  "$TMP/idct_test"
+else
+  echo "SKIP: davs2 not unpacked/configured (need build/linux/config.h)"
+fi
