@@ -127,44 +127,44 @@ Adapted from upstream Kodi best practices:
 
 ## Hades (this fork)
 
-The rules above are upstream's. These are specific to this fork, which carries
-native Dolby Vision, HDR10+ and a PGS OCR engine on top of Hades.
+Upstream Hades provides native Dolby Vision and HDR10+ on x86_64; this fork
+adds PGS Chinese OCR, HDR Vivid → DV 8.1, Projector DTM, AVS2/AVS3,
+GUI/subtitle enhancements, and `zh_CN` localization.
 
-### Where the shell is
-The tree lives at `/home/mephis/Project/LibreELEC-Hades` inside WSL. An agent
-whose shell *is* that environment runs repo commands directly. An agent on the
-Windows side goes through `wsl.exe -e bash -lc "..."` and strips the NUL bytes
-of its UTF-16LE output (`2>&1 | tr -d '\0'`); it must not build on `/mnt/d`.
+### Shell Environment
+The repo lives at `/home/mephis/Project/LibreELEC-Hades` inside WSL. Run
+commands directly when already in WSL; from Windows, wrap with
+`wsl.exe -e bash -lc "..."` (`2>&1 | tr -d '\0'` to strip UTF-16LE NULs) and
+never build on `/mnt/d`.
 
-### Rules
-1. **`build.*/build/` is read-only for intent.** Changes made there are lost on
-   the next unpack. Every source change becomes a patch under
-   `projects/Generic/patches/` or `packages/<pkg>/patches/`. Never delete a
-   whole build directory (tens of gigabytes, hours to rebuild); clean one
-   package's stamps with `./scripts/clean <pkg>`.
-2. **Explain before continuing.** After changing code or patches, state the
-   cause, the change and the conclusion, and wait for confirmation.
-3. **Never push, never file issues or PRs.** Work stays local.
-4. **Diagnose before guessing** a playback problem: `kodi-diag log mark`,
-   reproduce, `kodi-diag diff`. A constant `flips 0` in `kodi-diag eval` is a
+### Fork Rules (Override Upstream Defaults Where Stricter)
+1. **No autonomous builds.** Overrides upstream's default: do not run any build
+   or compile command (including `./scripts/build_mt <pkg>`) unless explicitly
+   requested by the user.
+2. **Explain first, English comments.** After changing code or patches, state
+   root cause, changes, and conclusion, then wait for confirmation. Write code
+   comments in English and reference code as `[file.cpp:42](path/file.cpp#L42)`.
+3. **Protect `build.*`; persist all edits as patches.** Never delete a whole
+   `build.*` directory (clean one package with `./scripts/clean <pkg>`). Never
+   leave changes only in `build.*/build/`.
+4. **Patch & fork architecture (mandatory for every patch change).** Before
+   adding/editing fork patches or syncing upstream, read
+   [docs/agent-upstream-sync.md](docs/agent-upstream-sync.md) (§2 for daily
+   rules & slot table; §3 for upstream syncs). Core invariants:
+   - **Namespace isolation:** Never touch or renumber upstream `x86*` folders.
+     Kodi fork patches go in `projects/Generic/patches/kodi/x86-fork/` (applied
+     after `kodi/` → `x86/` → `x86-2/` → `x86-3/`). Non-Kodi fork patches go in
+     `projects/Generic/patches/<pkg>/` (or `.../x86/` / `z-fork-NN-*.patch` if
+     upstream already patches under `projects/Generic/patches/<pkg>/`, e.g. `ffmpeg`).
+   - **One feature = one patch:** Never append `fix-*` patches on top of fork
+     patches; update the owning feature patch (`0100`–`08xx`) in place. Keep
+     `kodi-0900-*` last for `zh_CN` translations.
+   - **Low coupling & string IDs:** Put new logic in new files with minimal
+     hooks; never reorder upstream `settings.xml` (append only); put fork tests
+     in `tools/regress/fork/`. New string IDs use `#64000+` (core) and
+     `#56020+` (Estuary), verified against unpacked `.po` files (referencing an
+     upstream Hades 1.0 ID adds `+20000`).
+5. **Diagnose before guessing** playback issues: `kodi-diag log mark` →
+   reproduce → `kodi-diag diff`. A constant `flips 0` in `kodi-diag eval` is a
    false FAIL; read `output_attempts` and `presented=` instead.
-5. **Comments in English**, referring to code as
-   `[file.cpp:42](path/file.cpp#L42)`.
-6. **The four patch folders are a chain.** `x86` (`kodi-9001`..`kodi-9971`),
-   `x86-2` (`kodi-9001`..`kodi-9992`), and `x86-3` (`kodi-9001`..`kodi-9031`)
-   are upstream's chain, applied in that order, followed by `x86-fork`
-   (`kodi-0100`..`kodi-0900`) for all local fork features and Simplified
-   Chinese translations. A patch in an earlier folder must keep working for
-   those that follow it; new local work goes into `x86-fork` and never
-   touches or renumbers upstream's `x86*` folders.
-7. **String IDs.** Upstream moved the Hades strings of 1.0 up by 20000 and
-   occupies `#59220`..`#63847` in Kodi's core (including `#60500`..`#60507`
-   and `#61850`..`#61889`) and `#51616`..`#55847` in Estuary. A local string
-   that references an upstream one adds 20000; a new one goes into `#64000+`
-   (core) or `#56000+` (Estuary), checked against the unpacked `.po` files.
-8. **Upstream syncs.** When syncing this fork onto a new upstream Hades
-   release or refactor, read and follow
-   [docs/agent-upstream-sync.md](docs/agent-upstream-sync.md) (namespace
-   isolation in `x86-fork/`, one feature per patch, 5-layer linear stack,
-   and 3-way Git rebase over unpacked Kodi trees).
 

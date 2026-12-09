@@ -33,17 +33,18 @@
 
 ### 2.2 单功能单补丁（One Feature = One Patch）
 - **禁止对本仓已有补丁追加 `fix-*` 增量补丁**。修复自有功能缺陷或适配上游时，直接更新对应功能补丁本身并重新导出。
-- `projects/Generic/patches/kodi/x86-fork/` 采用固定功能号段，保持补丁总数精简（建议 7~9 个）：
+- `projects/Generic/patches/kodi/x86-fork/` 采用固定功能号段，保持补丁总数精简（建议 10 个以内）：
 
 | 号段 | 职责 | 说明 |
 | :--- | :--- | :--- |
 | `0100` | PGS 中文 OCR | 独立文件为主（`PGS*.cpp` / `FindONNXRuntime.cmake`） |
 | `0200` | HDR Vivid → DV 8.1 | 含 demuxer / GPU L1 测量 / Ch9-10 shader 映射（合为单补丁） |
 | `0300` | Projector DTM | 含质量预设、fast mode、step-down 级别（合为单补丁） |
-| `0400` | GUI 折叠合成 / L5 / 动态字幕偏移 | 4K60 字幕优化、GUI pack fold、L5 边缘保护、自由动态字幕偏移及记忆（与上游 `hadesinbars`/`hadesinpicture` 互补，注意偏移激活时优先于两者） |
+| `0400` / `0410` | VideoRenderers 与字幕优化 | GUI 折叠合成、RGB16 转换、L5 边缘保护与动态字幕偏移（`0400`）；4K50/60 色度缩放快速降级（`0410`） |
 | `0500` | VAAPI 复用与 BD 双层配对 | 硬件解码与 m2ts 双层识别 |
 | `0600` | AVS2 / AVS3 支持 | 多线程软解、TS probe、扩展名 |
 | `0700` | UI 与杂项修复 | CJK 换行、FileItem 封面/非光盘镜像等小补丁 |
+| `0800` / `0810` | 文件系统与网络流优化 | 单连接重定向与 host 持久化（`0800`）、`.strm` 碟片镜像秒开与 UDF 缓存（`0810`） |
 | `0900` | 简体中文翻译（`zh_CN`） | 永远排在最后，独立生成与刷新 |
 
 ### 2.3 低耦合原则（避免侵入上游热点）
@@ -213,8 +214,8 @@
 
 ### Phase 6：文档同步、自检与交接
 1. 更新 [AGENTS.md](../AGENTS.md)：
-   - 刷新「Hades (this fork)」中的补丁目录链说明（包含上游新目录与 `x86-fork`）；
-   - 刷新上游已占用的字符串 ID 上限。
+   - 若上游新增了补丁目录，刷新「Hades (this fork)」中的补丁目录链说明；
+   - 若上游占用逼近 `#64000` / `#56020`，更新安全起始号段说明。
 2. 清理 `/tmp/kodi-sync-*` 临时目录，检查 `git status` 与 `git log --oneline upstream/main..HEAD`：
    - 确认符合 5 层线性提交结构，无 AI 残留或临时文件；
    - 确认所有修改过的包通过 `./tools/pkgcheck <pkg>`。
