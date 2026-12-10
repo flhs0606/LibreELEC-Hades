@@ -81,12 +81,35 @@ int main(int argc, char** argv)
   Check(!CHttpSourceMemory::IsDiscImageMimeType("application/octet-stream"),
         "does not treat application/octet-stream as explicit disc MIME");
 
-  // 4. Source checks on unpacked Kodi files (when Kodi dir path is passed)
+  // 4. NormalizeHttpUrl converts raw spaces and UTF-8 Chinese while preserving options and syntax
+  const std::string rawUrl =
+      "http://192.168.50.254:30000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=123&file_name=[双子杀手].iso";
+  const std::string expectedUrl =
+      "http://192.168.50.254:30000/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=123&file_name=[%E5%8F%8C%E5%AD%90%E6%9D%80%E6%89%8B].iso";
+  Check(CHttpSourceMemory::NormalizeHttpUrl(rawUrl) == expectedUrl,
+        "NormalizeHttpUrl encodes UTF-8 Chinese query without altering brackets");
+  Check(CHttpSourceMemory::NormalizeHttpUrl("https://example.com/media/Movie Name.mkv") ==
+            "https://example.com/media/Movie%20Name.mkv",
+        "NormalizeHttpUrl encodes spaces to %20");
+  Check(CHttpSourceMemory::NormalizeHttpUrl(expectedUrl) == expectedUrl,
+        "NormalizeHttpUrl is idempotent on already encoded URL");
+  Check(CHttpSourceMemory::NormalizeHttpUrl("http://example.com/file name.iso|User-Agent=Kodi") ==
+            "http://example.com/file%20name.iso|User-Agent=Kodi",
+        "NormalizeHttpUrl preserves Kodi protocol options");
+  Check(CHttpSourceMemory::NormalizeHttpUrl("smb://nas/share/电影.mkv") == "smb://nas/share/电影.mkv",
+        "NormalizeHttpUrl ignores non-HTTP URLs");
+  Check(CHttpSourceMemory::NormalizeHttpUrl("https:/") == "https:/",
+        "NormalizeHttpUrl handles truncated 7-byte https:/ safely");
+  Check(CHttpSourceMemory::Key(rawUrl) == CHttpSourceMemory::Key(expectedUrl),
+        "Key produces identical normalized keys for raw and encoded URLs");
+
+  // 5. Source checks on unpacked Kodi files (when Kodi dir path is passed)
   if (argc > 1)
   {
     const std::string kodiDir = argv[1];
     const std::string appPlay = ReadFile(kodiDir + "/xbmc/application/ApplicationPlay.cpp");
     const std::string curlFile = ReadFile(kodiDir + "/xbmc/filesystem/CurlFile.cpp");
+    const std::string m3u = ReadFile(kodiDir + "/xbmc/playlists/PlayListM3U.cpp");
 
     const size_t findPos = appPlay.find("CHttpSourceMemory::FindByOrigin(path");
     const size_t mimePos = appPlay.find("!IsGenericDownloadMimeType(mime)");
@@ -101,6 +124,8 @@ int main(int argc, char** argv)
     Check(appPlay.find("application/force-download") != std::string::npos &&
               appPlay.find("application/x-download") != std::string::npos,
           "IsGenericDownloadMimeType covers download MIME types");
+    Check(appPlay.find("CHttpSourceMemory::NormalizeHttpUrl") != std::string::npos,
+          "ApplicationPlay normalizes HTTP URLs for playback");
 
     Check(curlFile.find("const std::string& origin = cachedOrigin.empty() ? m_url : cachedOrigin;") !=
               std::string::npos,
@@ -112,6 +137,11 @@ int main(int argc, char** argv)
           "CCurlFile::ProbeTarget remembers direct responses with fileName");
     Check(curlFile.find("GetRedirectURL()") != std::string::npos,
           "CCurlFile::ProbeTarget checks hop-by-hop redirects");
+    Check(curlFile.find("CHttpSourceMemory::NormalizeHttpUrl(m_url)") != std::string::npos,
+          "CCurlFile::ParseAndCorrectUrl normalizes HTTP URLs");
+
+    Check(m3u.find("CHttpSourceMemory::NormalizeHttpUrl(filePath)") != std::string::npos,
+          "PlayListM3U normalizes HTTP URLs when loading");
 
     const std::string bluray = ReadFile(kodiDir + "/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp");
     Check(bluray.find("XFILE::CUDFContext::SuspendIdle();") != std::string::npos,
