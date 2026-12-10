@@ -90,12 +90,14 @@ int main(int argc, char** argv)
 
     const size_t findPos = appPlay.find("CHttpSourceMemory::FindByOrigin(path");
     const size_t mimePos = appPlay.find("!IsGenericDownloadMimeType(mime)");
-    const size_t probePos = appPlay.find("CTargetProbe probe{path}");
+    const size_t probePos = appPlay.find("CTargetProbe probe{path");
     Check(findPos != std::string::npos, "DetectDiscImage checks CHttpSourceMemory::FindByOrigin");
     Check(mimePos != std::string::npos, "DetectDiscImage uses IsGenericDownloadMimeType");
     Check(probePos != std::string::npos, "DetectDiscImage keeps CTargetProbe fallback");
     Check(findPos < mimePos && mimePos < probePos,
           "FindByOrigin runs before MIME guard and CTargetProbe fallback");
+    Check(appPlay.find("MUSIC::IsAudio(item) && !VIDEO::IsVideo(item)") != std::string::npos,
+          "DetectDiscImage avoids mistaking video strm for pure audio");
     Check(appPlay.find("application/force-download") != std::string::npos &&
               appPlay.find("application/x-download") != std::string::npos,
           "IsGenericDownloadMimeType covers download MIME types");
@@ -103,9 +105,17 @@ int main(int argc, char** argv)
     Check(curlFile.find("const std::string& origin = cachedOrigin.empty() ? m_url : cachedOrigin;") !=
               std::string::npos,
           "CCurlFile::Stat compares efurl against cachedOrigin when reusing redirects");
+    Check(curlFile.find("!url2.IsLocalHost()") != std::string::npos,
+          "CCurlFile::Stat skips RememberDirect for localhost");
     Check(curlFile.find("CHttpSourceMemory::RememberDirect(asked, mimeType, fileName);") !=
               std::string::npos,
           "CCurlFile::ProbeTarget remembers direct responses with fileName");
+    Check(curlFile.find("GetRedirectURL()") != std::string::npos,
+          "CCurlFile::ProbeTarget checks hop-by-hop redirects");
+
+    const std::string bluray = ReadFile(kodiDir + "/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp");
+    Check(bluray.find("XFILE::CUDFContext::SuspendIdle();") != std::string::npos,
+          "DVDInputStreamBluray::OpenStream suspends idle UDF connection");
   }
 
   if (g_failures > 0)

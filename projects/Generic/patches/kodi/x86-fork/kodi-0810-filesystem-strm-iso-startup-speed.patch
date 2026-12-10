@@ -7,23 +7,27 @@ Skip HEAD MIME lookups in CPlayListFactory and CFileItem::FillInMimeType
 for HTTP URLs with explicit disc-image extensions (.iso/.img/.nrg/.udf),
 enlarge CUDFBlockInput::PIECES_KEPT from 8 to 64 (8 MiB), reuse recent
 seekable/disc-image HTTP redirects from CHttpSourceMemory in CCurlFile,
-reuse cached redirects/Content-Disposition metadata and tolerate generic
-download MIME types in CApplicationPlay::DetectDiscImage(), and delay
+reuse cached redirects/Content-Disposition metadata, probe hop-by-hop
+redirects before touching CDNs, avoid mistaking video .strm for pure
+audio, tolerate generic download MIME types in DetectDiscImage(), suspend
+idle UDF connections in DVDInputStreamBluray::OpenStream(), and delay
 CUDFContext::Suspend() for 5s so consecutive disc probes and player
 startup reuse one live HTTP connection (closing immediately on image
 switch, Libdvd fallback, or shutdown).
 ---
- xbmc/FileItem.cpp                             |   7 +
- xbmc/application/Application.cpp              |  12 +-
- xbmc/application/ApplicationPlay.cpp          | 103 ++++++++---
- .../DVDInputStreams/DVDFactoryInputStream.cpp |  10 ++
- xbmc/filesystem/CurlFile.cpp                  | 113 ++++++++++--
- xbmc/filesystem/HttpSourceMemory.cpp          |  14 +-
- xbmc/filesystem/HttpSourceMemory.h            |  10 +-
- xbmc/filesystem/UDFBlockInput.h               |   2 +-
- xbmc/filesystem/UDFContext.cpp                | 169 +++++++++++++++---
- xbmc/filesystem/UDFContext.h                  |  12 ++
- 10 files changed, 376 insertions(+), 76 deletions(-)
+ xbmc/FileItem.cpp                                  |   7 +
+ xbmc/application/Application.cpp                   |  12 +-
+ xbmc/application/ApplicationPlay.cpp               | 125 +++++++---
+ .../DVDInputStreams/DVDFactoryInputStream.cpp      |  10 +
+ .../DVDInputStreams/DVDInputStreamBluray.cpp       |   7 +
+ xbmc/filesystem/CurlFile.cpp                       | 258 +++++++++++++++++----
+ xbmc/filesystem/CurlFile.h                         |   3 +-
+ xbmc/filesystem/HttpSourceMemory.cpp               |  14 +-
+ xbmc/filesystem/HttpSourceMemory.h                 |  10 +-
+ xbmc/filesystem/UDFBlockInput.h                    |   2 +-
+ xbmc/filesystem/UDFContext.cpp                     | 169 ++++++++++++--
+ xbmc/filesystem/UDFContext.h                       |  12 +
+ 12 files changed, 519 insertions(+), 110 deletions(-)
 
 diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
 index e0081cd..a9c3c40 100644
@@ -88,7 +92,7 @@ index f81e83d..9c48092 100644
    CServiceBroker::GetGUI()->GetLargeTextureManager().CleanupUnusedImages();
  
 diff --git a/xbmc/application/ApplicationPlay.cpp b/xbmc/application/ApplicationPlay.cpp
-index ba2aa54..64e380f 100644
+index ba2aa54..12eea37 100644
 --- a/xbmc/application/ApplicationPlay.cpp
 +++ b/xbmc/application/ApplicationPlay.cpp
 @@ -33,6 +33,7 @@
@@ -99,7 +103,28 @@ index ba2aa54..64e380f 100644
  #include "utils/URIUtils.h"
  #include "utils/log.h"
  #include "video/Bookmark.h"
-@@ -555,6 +556,52 @@ public:
+@@ -524,14 +525,18 @@ void FillInMimeTypeKeepingGuiAlive(CFileItem& item)
+ class CTargetProbe : public IRunnable
+ {
+ public:
+-  explicit CTargetProbe(std::string url) : m_url(std::move(url)) {}
++  explicit CTargetProbe(std::string url, bool preferGet = false)
++    : m_url(std::move(url)), m_preferGet(preferGet)
++  {
++  }
+   void Run() override
+   {
+     XFILE::CCurlFile file;
+-    m_ok = file.ProbeTarget(CURL(m_url), m_target, m_mimeType, m_fileName);
++    m_ok = file.ProbeTarget(CURL(m_url), m_target, m_mimeType, m_fileName, m_preferGet);
+   }
+ 
+   const std::string m_url;
++  const bool m_preferGet{false};
+   bool m_ok{false};
+   std::string m_target;
+   std::string m_mimeType;
+@@ -555,26 +560,102 @@ public:
   * before; the stream factory takes what was asked here instead of asking again
   * (CDVDFactoryInputStream).
   */
@@ -138,6 +163,9 @@ index ba2aa54..64e380f 100644
 +  item.SetDynPath(target.Get());
 +  if (!mimeType.empty())
 +    item.SetMimeType(mimeType);
++  else if (byAddress)
++    item.SetMimeType(target.HasExtension(".udf") ? "application/x-udf-image"
++                                                 : "application/x-iso9660-image");
 +  CLog::Log(
 +      LOGINFO,
 +      "CApplicationPlay: {} leads to a disc image, as {} says: {} ({}); it plays as a disc",
@@ -152,10 +180,20 @@ index ba2aa54..64e380f 100644
  void DetectDiscImage(CFileItem& item)
  {
    const std::string path{item.GetDynPath()};
-@@ -568,9 +615,29 @@ void DetectDiscImage(CFileItem& item)
+   if (!URIUtils::IsProtocol(path, "http") && !URIUtils::IsProtocol(path, "https"))
+     return;
+   if (item.IsDiscImage() || !item.ContentLookup() || item.IsPVR() || item.IsLiveTV() ||
+-      MUSIC::IsAudio(item) || !item.GetProperty("inputstream").asString().empty())
++      (MUSIC::IsAudio(item) && !VIDEO::IsVideo(item)) ||
++      !item.GetProperty("inputstream").asString().empty())
+     return;
+   const auto& extensions = CServiceBroker::GetFileExtensionProvider();
+   if (URIUtils::HasExtension(path, extensions.GetVideoExtensions() + "|" +
                                         extensions.GetMusicExtensions() +
                                         "|.m3u8|.mpd|.ism|.strm|.m3u|.pls"))
      return;
++
++  const bool isLocalProxy{CURL(path).IsLocalHost()};
 +
 +  // Reuse the redirect and metadata just learned by FillInMimeTypeKeepingGuiAlive() before
 +  // checking the MIME filter, so a CDN returning a download MIME type (e.g. force-download)
@@ -169,22 +207,31 @@ index ba2aa54..64e380f 100644
 +      return;
 +    const std::string& knownMime =
 +        !resolved->mimeType.empty() ? resolved->mimeType : item.GetMimeType();
-+    if (IsGenericDownloadMimeType(knownMime))
-+      CLog::Log(LOGINFO, "CApplicationPlay: {} leads to {} ({}; asked a moment ago): not a disc image",
-+                XFILE::CHttpSourceMemory::ShortForLog(path),
-+                XFILE::CHttpSourceMemory::ShortForLog(resolved->target),
-+                knownMime.empty() ? "no type" : knownMime);
-+    return;
++    const bool isDirect = resolved->target == resolved->origin;
++    if (!isLocalProxy && (!isDirect || (!IsGenericDownloadMimeType(knownMime) && !URIUtils::IsOnLAN(path))))
++    {
++      if (IsGenericDownloadMimeType(knownMime))
++        CLog::Log(LOGINFO, "CApplicationPlay: {} leads to {} ({}; asked a moment ago): not a disc image",
++                  XFILE::CHttpSourceMemory::ShortForLog(path),
++                  XFILE::CHttpSourceMemory::ShortForLog(resolved->target),
++                  knownMime.empty() ? "no type" : knownMime);
++      return;
++    }
 +  }
 +
    if (const std::string mime{item.GetMimeType()};
 -      !mime.empty() && mime != "application/octet-stream" && mime != "binary/octet-stream" &&
 -      !XFILE::CHttpSourceMemory::IsDiscImageMimeType(mime))
-+      !IsGenericDownloadMimeType(mime) && !XFILE::CHttpSourceMemory::IsDiscImageMimeType(mime))
++      !isLocalProxy && !IsGenericDownloadMimeType(mime) && !XFILE::CHttpSourceMemory::IsDiscImageMimeType(mime))
      return;
  
    const auto start = std::chrono::steady_clock::now();
-@@ -591,34 +658,14 @@ void DetectDiscImage(CFileItem& item)
+-  CTargetProbe probe{path};
++  CTargetProbe probe{path, isLocalProxy};
+   if (CServiceBroker::GetAppMessenger()->IsProcessThread())
+     CGUIDialogBusy::Wait(&probe, 100, false);
+   else
+@@ -591,34 +672,14 @@ void DetectDiscImage(CFileItem& item)
      return;
    }
  
@@ -260,11 +307,44 @@ index 4448f94..24dea6c 100644
  #endif
        return std::make_shared<CDVDInputStreamNavigator>(pPlayer, finalFileitem);
      }
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index e2cfdf8..ec9a772 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -26,6 +26,9 @@
+ #include "filesystem/BlurayCallback.h"
+ #include "filesystem/BlurayJava.h"
+ #include "filesystem/SpecialProtocol.h"
++#ifdef HAS_UDFREAD
++#include "filesystem/UDFContext.h"
++#endif
+ #include "filesystem/bluray/MPLSParser.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -2856,6 +2859,10 @@ void CDVDInputStreamBluray::SetupPlayerSettings()
+ 
+ bool CDVDInputStreamBluray::OpenStream(CFileItem &item)
+ {
++#ifdef HAS_UDFREAD
++  // Close any kept-open UDF probe connection before Libbluray opens the image stream directly.
++  XFILE::CUDFContext::SuspendIdle();
++#endif
+   m_pstream = std::make_unique<CDVDInputStreamFile>(
+       item, XFILE::READ_TRUNCATED | XFILE::READ_BITRATE | XFILE::READ_NO_CACHE);
+   // Hades: for a player, a read of the image that fails with an I/O error is tried again, and
 diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
-index f8c1124..62adcaf 100644
+index f8c1124..365875e 100644
 --- a/xbmc/filesystem/CurlFile.cpp
 +++ b/xbmc/filesystem/CurlFile.cpp
-@@ -47,6 +47,9 @@ namespace
+@@ -19,6 +19,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "threads/SystemClock.h"
+ #include "utils/Base64.h"
++#include "utils/FileExtensionProvider.h"
+ #include "utils/Map.h"
+ #include "utils/URIUtils.h"
+ #include "utils/XTimeUtils.h"
+@@ -47,6 +48,9 @@ namespace
  {
  // Hades: how long the type of an address that a request gave is taken for it (GetMimeType())
  constexpr std::chrono::seconds MIME_TYPE_KEPT{10};
@@ -274,7 +354,7 @@ index f8c1124..62adcaf 100644
  } // namespace
  using namespace XCURL;
  
-@@ -91,6 +94,36 @@ std::string HostOf(const std::string& url)
+@@ -91,6 +95,36 @@ std::string HostOf(const std::string& url)
    return CURL(url).GetHostName();
  }
  
@@ -311,7 +391,7 @@ index f8c1124..62adcaf 100644
  } // unnamed namespace
  
  #define FILLBUFFER_OK         0
-@@ -1217,10 +1250,13 @@ bool CCurlFile::Open(const CURL& url)
+@@ -1217,10 +1251,13 @@ bool CCurlFile::Open(const CURL& url)
    m_seekable = true;
  
    CURL url2(url);
@@ -326,7 +406,7 @@ index f8c1124..62adcaf 100644
  
    std::string redactPath = CURL::GetRedacted(m_url);
    CLog::Log(LOGDEBUG, "CurlFile::{} - <{}>", __FUNCTION__, redactPath);
-@@ -1245,19 +1281,34 @@ bool CCurlFile::Open(const CURL& url)
+@@ -1245,19 +1282,34 @@ bool CCurlFile::Open(const CURL& url)
    // its stream factory resolved; an add-on's resolver sends to its CDN with a token), refused
    // as a CDN refuses it once the token ran out or was used: the address it came from is asked
    // again, once, and sends to a new one
@@ -368,7 +448,7 @@ index f8c1124..62adcaf 100644
        SetCommonOptions(m_state,
                         m_failOnError && !CServiceBroker::GetLogging().CanLogComponent(LOGCURL));
        SetRequestHeaders(m_state);
-@@ -1265,7 +1316,7 @@ bool CCurlFile::Open(const CURL& url)
+@@ -1265,7 +1317,7 @@ bool CCurlFile::Open(const CURL& url)
        m_state->m_bRetry = m_allowRetry;
        m_httpresponse = m_state->Connect(m_bufferSize);
        CLog::Log(LOGINFO, "CCurlFile::Open - {} answered HTTP {}{}",
@@ -377,7 +457,7 @@ index f8c1124..62adcaf 100644
                  RefusesTheAddress(m_httpresponse) || m_httpresponse < 0
                      ? ": the file cannot be opened"
                      : ": the file is opened");
-@@ -1364,7 +1415,8 @@ bool CCurlFile::Open(const CURL& url)
+@@ -1364,7 +1416,8 @@ bool CCurlFile::Open(const CURL& url)
        // Hades: kept, for a refusal of the address it sent to (Seek()), and for the other files
        if (m_origUrl.empty())
          m_origUrl = m_url;
@@ -387,7 +467,7 @@ index f8c1124..62adcaf 100644
      }
      m_url = efurl;
    }
-@@ -1471,7 +1523,8 @@ long CCurlFile::AfterRefusal(long response, int64_t position, int64_t knownSize)
+@@ -1471,7 +1524,8 @@ long CCurlFile::AfterRefusal(long response, int64_t position, int64_t knownSize)
          m_url = efurl;
        if (response >= 200 && response < 300)
        {
@@ -397,7 +477,7 @@ index f8c1124..62adcaf 100644
          CLog::Log(LOGINFO,
                    "CCurlFile::Seek - {} sent to a new address, {}: the file goes on "
                    "from byte {}",
-@@ -1655,6 +1708,8 @@ bool CCurlFile::Exists(const CURL& url)
+@@ -1655,6 +1709,8 @@ bool CCurlFile::Exists(const CURL& url)
    }
  
    CURL url2(url);
@@ -406,7 +486,7 @@ index f8c1124..62adcaf 100644
    ParseAndCorrectUrl(url2);
  
    assert(m_state->m_easyHandle == NULL);
-@@ -1878,6 +1933,8 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
+@@ -1878,6 +1934,8 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
    }
  
    CURL url2(url);
@@ -415,7 +495,7 @@ index f8c1124..62adcaf 100644
    ParseAndCorrectUrl(url2);
  
    assert(m_state->m_easyHandle == NULL);
-@@ -1902,6 +1959,25 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
+@@ -1902,6 +1960,25 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
  
    CURLcode result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
  
@@ -441,36 +521,211 @@ index f8c1124..62adcaf 100644
    if(result == CURLE_HTTP_RETURNED_ERROR)
    {
      long code;
-@@ -1974,10 +2050,15 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
+@@ -1974,10 +2051,15 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
    {
      if (const std::string efurl = GetInfoString(CURLINFO_EFFECTIVE_URL); !efurl.empty())
      {
 -      if (CHttpSourceMemory::Key(efurl) != CHttpSourceMemory::Key(m_url))
 -        CHttpSourceMemory::RememberRedirect(m_url, efurl, m_state->m_httpheader.GetMimeType());
+-      else
+-        CHttpSourceMemory::RememberDirect(m_url, m_state->m_httpheader.GetMimeType());
 +      std::string fileName =
 +          FileNameOfDisposition(m_state->m_httpheader.GetValue("content-disposition"));
 +      const std::string& origin = cachedOrigin.empty() ? m_url : cachedOrigin;
 +      if (CHttpSourceMemory::Key(efurl) != CHttpSourceMemory::Key(origin))
 +        CHttpSourceMemory::RememberRedirect(origin, efurl, m_state->m_httpheader.GetMimeType(),
 +                                            length > 0.0, std::move(fileName));
-       else
--        CHttpSourceMemory::RememberDirect(m_url, m_state->m_httpheader.GetMimeType());
++      else if (!url2.IsLocalHost())
 +        CHttpSourceMemory::RememberDirect(m_url, m_state->m_httpheader.GetMimeType(),
 +                                          std::move(fileName));
      }
    }
  
-@@ -2062,7 +2143,9 @@ bool CCurlFile::ProbeTarget(const CURL& url,
-     mimeType = m_state->m_httpheader.GetMimeType();
-     fileName = FileNameOfDisposition(m_state->m_httpheader.GetValue("content-disposition"));
+@@ -2018,53 +2100,141 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
+ bool CCurlFile::ProbeTarget(const CURL& url,
+                             std::string& target,
+                             std::string& mimeType,
+-                            std::string& fileName)
++                            std::string& fileName,
++                            bool preferGet /*= false*/)
+ {
+   if (m_opened)
+     return false;
+ 
+-  CURL url2(url);
+-  ParseAndCorrectUrl(url2);
++  CURL currentUrl(url);
++  ParseAndCorrectUrl(currentUrl);
+   const std::string asked{m_url};
+ 
+-  assert(m_state->m_easyHandle == NULL);
+-  g_curlInterface.easy_acquire(url2.GetProtocol().c_str(), url2.GetHostName().c_str(),
+-                               &m_state->m_easyHandle, NULL);
+-
+   const long timeout =
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_curlconnecttimeout;
+-  SetCommonOptions(m_state);
+-  SetRequestHeaders(m_state);
+-  g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_TIMEOUT, timeout);
+-  g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 1);
+-  CURLcode result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
++  const auto& extensions = CServiceBroker::GetFileExtensionProvider();
++  const std::string knownMediaExts = ".img|.iso|.nrg|.udf|" +
++                                     extensions.GetVideoExtensions() + "|" +
++                                     extensions.GetMusicExtensions();
+ 
+-  // A server that answers HEAD with nothing or an error (an address signed for GET only): a GET
+-  // that stops at its first data, as Stat() does
+-  if (result == CURLE_GOT_NOTHING || result == CURLE_HTTP_RETURNED_ERROR ||
+-      result == CURLE_RECV_ERROR)
++  bool ok = false;
++  bool seekable = false;
++  int hops = 0;
++  constexpr int MAX_HOPS = 8;
++
++  while (hops++ < MAX_HOPS)
+   {
++    assert(m_state->m_easyHandle == NULL);
++    g_curlInterface.easy_acquire(currentUrl.GetProtocol().c_str(), currentUrl.GetHostName().c_str(),
++                                 &m_state->m_easyHandle, NULL);
++
+     SetCommonOptions(m_state);
+     SetRequestHeaders(m_state);
+     g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_TIMEOUT, timeout);
+-    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_XFERINFOFUNCTION,
+-                                transfer_abort_callback);
+-    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOPROGRESS, 0);
+-    result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
++    g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FOLLOWLOCATION, 0);
++
++    bool useGet = (hops == 1 && preferGet);
++    if (useGet)
++    {
++      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 0);
++      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_RANGE, "0-0");
++      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_XFERINFOFUNCTION,
++                                  transfer_abort_callback);
++      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOPROGRESS, 0);
++    }
++    else
++    {
++      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 1);
++    }
++
++    m_state->m_httpheader.Clear();
++    CURLcode result = PerformWithTransientRetries(m_state->m_easyHandle, currentUrl, __FUNCTION__);
++
++    // A server that answers HEAD with nothing or an error (an address signed for GET only): a GET
++    // that stops at its first data, as Stat() does
++    if (!useGet && (result == CURLE_GOT_NOTHING || result == CURLE_HTTP_RETURNED_ERROR ||
++                    result == CURLE_RECV_ERROR))
++    {
++      useGet = true;
++      SetCommonOptions(m_state);
++      SetRequestHeaders(m_state);
++      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_TIMEOUT, timeout);
++      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_FOLLOWLOCATION, 0);
++      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOBODY, 0);
++      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_RANGE, "0-0");
++      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_XFERINFOFUNCTION,
++                                  transfer_abort_callback);
++      g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_NOPROGRESS, 0);
++      m_state->m_httpheader.Clear();
++      result = PerformWithTransientRetries(m_state->m_easyHandle, currentUrl, __FUNCTION__);
++    }
++
++    long responseCode = 0;
++    g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_RESPONSE_CODE, &responseCode);
++
++    if (responseCode >= 300 && responseCode < 400)
++    {
++      std::string redirectUrl = GetRedirectURL();
++      g_curlInterface.easy_release(&m_state->m_easyHandle, NULL);
++
++      if (redirectUrl.empty())
++        break;
++
++      if (!StringUtils::StartsWithNoCase(redirectUrl, "http://") &&
++          !StringUtils::StartsWithNoCase(redirectUrl, "https://"))
++      {
++        if (redirectUrl.front() == '/')
++        {
++          const std::string hostPort =
++              currentUrl.GetProtocol() + "://" + currentUrl.GetHostName() +
++              (currentUrl.GetPort() > 0 ? ":" + std::to_string(currentUrl.GetPort()) : "");
++          redirectUrl = hostPort + redirectUrl;
++        }
++        else
++        {
++          redirectUrl = URIUtils::AddFileToFolder(currentUrl.GetWithoutFilename(), redirectUrl);
++        }
++      }
++
++      target = redirectUrl;
++      // If the redirect URL already has a disc-image or known media extension, stop immediately!
++      // Do not connect to single-connection CDNs (e.g. 115) during probe.
++      if (URIUtils::HasExtension(redirectUrl, knownMediaExts))
++      {
++        ok = true;
++        seekable = true;
++        break;
++      }
++
++      currentUrl = CURL(redirectUrl);
++      ParseAndCorrectUrl(currentUrl);
++      continue;
++    }
++
++    ok = result == CURLE_OK || result == CURLE_ABORTED_BY_CALLBACK;
++    if (ok)
++    {
++      target = GetInfoString(CURLINFO_EFFECTIVE_URL);
++      if (target.empty())
++        target = currentUrl.Get();
++      mimeType = m_state->m_httpheader.GetMimeType();
++      fileName = FileNameOfDisposition(m_state->m_httpheader.GetValue("content-disposition"));
++      curl_off_t length = 0;
++      g_curlInterface.easy_getinfo(m_state->m_easyHandle, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &length);
++      seekable = (responseCode == 206 || length > 0 ||
++                  StringUtils::EqualsNoCase(m_state->m_httpheader.GetValue("Accept-Ranges"), "bytes"));
++    }
++    g_curlInterface.easy_release(&m_state->m_easyHandle, NULL);
++    break;
+   }
+ 
+-  const bool ok = result == CURLE_OK || result == CURLE_ABORTED_BY_CALLBACK;
+-  if (ok)
++  if (ok && !target.empty())
+   {
+-    target = GetInfoString(CURLINFO_EFFECTIVE_URL);
+-    if (target.empty())
+-      target = asked;
+-    mimeType = m_state->m_httpheader.GetMimeType();
+-    fileName = FileNameOfDisposition(m_state->m_httpheader.GetValue("content-disposition"));
      if (CHttpSourceMemory::Key(target) != CHttpSourceMemory::Key(asked))
 -      CHttpSourceMemory::RememberRedirect(asked, target, mimeType);
-+      CHttpSourceMemory::RememberRedirect(asked, target, mimeType, false, fileName);
-+    else
++      CHttpSourceMemory::RememberRedirect(asked, target, mimeType, seekable, fileName);
++    else if (!url.IsLocalHost())
 +      CHttpSourceMemory::RememberDirect(asked, mimeType, fileName);
    }
-   g_curlInterface.easy_release(&m_state->m_easyHandle, NULL);
+-  g_curlInterface.easy_release(&m_state->m_easyHandle, NULL);
    return ok;
+ }
+ 
+diff --git a/xbmc/filesystem/CurlFile.h b/xbmc/filesystem/CurlFile.h
+index d10e828..eabe92d 100644
+--- a/xbmc/filesystem/CurlFile.h
++++ b/xbmc/filesystem/CurlFile.h
+@@ -99,7 +99,8 @@ namespace XFILE
+       bool ProbeTarget(const CURL& url,
+                        std::string& target,
+                        std::string& mimeType,
+-                       std::string& fileName);
++                       std::string& fileName,
++                       bool preferGet = false);
+ 
+       //! Hades: the file name of a Content-Disposition header ("" if it names none)
+       static std::string FileNameOfDisposition(const std::string& disposition);
 diff --git a/xbmc/filesystem/HttpSourceMemory.cpp b/xbmc/filesystem/HttpSourceMemory.cpp
 index f804f23..8d06715 100644
 --- a/xbmc/filesystem/HttpSourceMemory.cpp
@@ -819,4 +1074,3 @@ index 1fd4890..7d44317 100644
    udfread* m_udf{nullptr};
 -- 
 2.43.0
-
