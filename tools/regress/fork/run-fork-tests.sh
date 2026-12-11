@@ -72,3 +72,31 @@ if [ -n "$DAVS2_DIR" ]; then
 else
   echo "SKIP: davs2 not unpacked/configured (need build/linux/config.h)"
 fi
+
+LINUX_DIR="$(find "$ROOT"/build.*/build -maxdepth 1 -type d -name 'linux-*' | head -n 1 || true)"
+if [ -n "$LINUX_DIR" ]; then
+  echo "=== Running AMD + Intel DP PCON policy host tests ==="
+  mkdir -p "$TMP/linux-stubs/linux"
+  cat > "$TMP/linux-stubs/linux/types.h" << 'EOF'
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef uint8_t u8;
+EOF
+  cat > "$TMP/linux-stubs/linux/string.h" << 'EOF'
+#pragma once
+#include <string.h>
+EOF
+  gcc -std=gnu11 -O2 -Wall -Wextra -Werror \
+    -I"$LINUX_DIR/drivers/gpu/drm/amd/display/amdgpu_dm" \
+    "$SELF_DIR/amdgpu_dv_pcon_policy_test.c" -o "$TMP/amdgpu_dv_pcon_policy_test"
+  "$TMP/amdgpu_dv_pcon_policy_test"
+
+  gcc -std=gnu11 -O2 -Wall -Wextra -Werror \
+    -I"$TMP/linux-stubs" -I"$LINUX_DIR/drivers/gpu/drm/i915/display" \
+    "$SELF_DIR/intel_dv_pcon_policy_test.c" -o "$TMP/intel_dv_pcon_policy_test"
+  "$TMP/intel_dv_pcon_policy_test"
+else
+  echo "SKIP: linux not unpacked (run ./scripts/unpack linux)"
+fi
