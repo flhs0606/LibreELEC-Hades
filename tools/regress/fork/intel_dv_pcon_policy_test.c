@@ -39,6 +39,7 @@ int main(void)
 		{ .seen = NULL },
 	};
 	const u8 zero_oui[3] = { 0x00, 0x00, 0x00 };
+	const u8 ff_oui[3] = { 0xff, 0xff, 0xff };
 	const u8 ch7218_oui[3] = { 0x2b, 0x02, 0xf0 };
 	const u8 ch7218_id[6] = { 'C', 'H', '7', '2', '1', '8' };
 
@@ -55,6 +56,8 @@ int main(void)
 	CHECK(!intel_dv_pcon_route_admit(false, false, false, ch7218_oui, true));
 	/* HDMI EDID without standard HDMI branch, branch OUI, or CEC tunnel */
 	CHECK(!intel_dv_pcon_route_admit(false, true, false, zero_oui, false));
+	/* All-0xff DPCD branch OUI read must not be treated as a valid OUI */
+	CHECK(!intel_dv_pcon_route_admit(false, true, false, ff_oui, false));
 
 	/* 2. Converter allowlist matching (all 5 fields required, zero OUI rejected) */
 	CHECK(intel_dv_pcon_converter_in(sample_converters, ch7218_oui, ch7218_id,

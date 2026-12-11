@@ -42,6 +42,12 @@ EOF
     "$SELF_DIR/http_disc_probe_test.cpp" "$KODI_DIR/xbmc/filesystem/HttpSourceMemory.cpp" \
     -o "$TMP/http_disc_probe_test"
   "$TMP/http_disc_probe_test" "$KODI_DIR"
+
+  echo "=== Running DV converter + dual-mode coexistence host tests ==="
+  g++ -std=c++20 -O2 -Wall -Wextra -Wshadow \
+    -I"$KODI_DIR/xbmc/windowing/gbm/drm" \
+    "$SELF_DIR/dv_pcon_dual_mode_test.cpp" -o "$TMP/dv_pcon_dual_mode_test"
+  "$TMP/dv_pcon_dual_mode_test"
 else
   echo "SKIP: kodi not unpacked (run ./scripts/unpack kodi)"
 fi
@@ -73,8 +79,8 @@ else
   echo "SKIP: davs2 not unpacked/configured (need build/linux/config.h)"
 fi
 
-LINUX_DIR="$(find "$ROOT"/build.*/build -maxdepth 1 -type d -name 'linux-*' | head -n 1 || true)"
-if [ -n "$LINUX_DIR" ]; then
+LINUX_DIR="$(find "$ROOT"/build.*/build -maxdepth 1 -type d -name 'linux-*' ! -name 'linux-firmware-*' ! -name 'linux-headers-*' | head -n 1 || true)"
+if [ -n "$LINUX_DIR" ] && [ -d "$LINUX_DIR/drivers/gpu/drm" ]; then
   echo "=== Running AMD + Intel DP PCON policy host tests ==="
   mkdir -p "$TMP/linux-stubs/linux"
   cat > "$TMP/linux-stubs/linux/types.h" << 'EOF'

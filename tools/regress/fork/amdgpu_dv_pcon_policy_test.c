@@ -49,6 +49,7 @@ int main(void)
 		{ NULL, NULL, NULL },
 	};
 	const u8 zero_oui[3] = { 0x00, 0x00, 0x00 };
+	const u8 ff_oui[3] = { 0xff, 0xff, 0xff };
 	const u8 ch7218_oui[3] = { 0x2b, 0x02, 0xf0 };
 	const u8 ch7218_id[6] = { 'C', 'H', '7', '2', '1', '8' };
 
@@ -106,6 +107,8 @@ int main(void)
 	CHECK(!amdgpu_dv_pcon_route(false, false, true, true, ch7218_oui, true));
 	/* HDMI EDID without any active PCON signature at all */
 	CHECK(!amdgpu_dv_pcon_route(true, false, true, false, zero_oui, false));
+	/* All-0xff DPCD branch OUI read must not be treated as a valid OUI */
+	CHECK(!amdgpu_dv_pcon_route(true, false, true, false, ff_oui, false));
 
 	/* 5. Verdict & signalling policy */
 	CHECK(amdgpu_dv_pcon_verdict(-1, false, true) == AMDGPU_DV_PCON_NONE);
