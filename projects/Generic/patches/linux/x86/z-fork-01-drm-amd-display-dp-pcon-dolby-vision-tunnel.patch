@@ -1,0 +1,946 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Thu, 10 Dec 2026 23:15:00 +0800
+Subject: [PATCH] drm/amd/display: Dolby Vision Standard tunnel through an
+ active DP-to-HDMI converter
+
+Expose DVBRIDGE_DV_CONVERTER and amdgpu.dv_pcon on DCN SST DisplayPort
+connectors (matching i915/xe's contract for Kodi), detect active
+DisplayPort-to-HDMI protocol converters via DPCD branch identity
+(0x0500..0x050b) and CEC tunneling capability (0x3000) in addition to
+standard DPCD dongle type, and transmit the tunnel's AVI and Dolby
+vendor InfoFrames as DP 1.4 InfoFrame SDPs via VPG GSP3 and GSP6 while
+suppressing DSC and VSC SDP colorimetry.
+
+Also ensure same-timing tunnel transitions reprogram the stream encoder
+(dc_is_stream_unchanged(), resource_is_pipe_type_changed(), and
+connectors_changed), match PCON AVI underscan / full-range framing, and
+allowlist the hardware-verified Chrontel CH7218 converter (USB-C to
+HDMI, AMD Radeon 680M / DCN 3.1.2, Xiaomi Mi TV, 4K23.976 and 4K60,
+including Kodi DV menus and HEVC Profile 7 FEL playback).
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
+@@ -1525,6 +1525,14 @@
+ 	{ AMDGPU_DVBRIDGE_DUAL_MODE_OTHER, "other adaptor" },
+ };
+ 
++/* Hades: DVBRIDGE_DV_CONVERTER (enum amdgpu_dv_pcon_verdict, matching i915/xe) */
++static const struct drm_prop_enum_list amdgpu_dvbridge_dv_converter_enum_list[] = {
++	{ 0, "none" },
++	{ 1, "unlisted" },
++	{ 2, "listed" },
++	{ 3, "forced" },
++};
++
+ /**
+  * DOC: property for adaptive backlight modulation
+  *
+@@ -1671,6 +1679,14 @@
+ 					 ARRAY_SIZE(amdgpu_dvbridge_dual_mode_enum_list));
+ 	if (!adev->mode_info.dvbridge_dual_mode_property)
+ 		return -ENOMEM;
++	/* Hades: active DisplayPort to HDMI converter verdict (amdgpu_dm_dv_pcon_policy.h) */
++	adev->mode_info.dvbridge_dv_converter_property =
++		drm_property_create_enum(adev_to_drm(adev), DRM_MODE_PROP_IMMUTABLE,
++					 "DVBRIDGE_DV_CONVERTER",
++					 amdgpu_dvbridge_dv_converter_enum_list,
++					 ARRAY_SIZE(amdgpu_dvbridge_dv_converter_enum_list));
++	if (!adev->mode_info.dvbridge_dv_converter_property)
++		return -ENOMEM;
+ 
+ 	/* Hades: the same names and meanings as the i915 ones (drm_dvbridge_refused.h) */
+ 	adev->mode_info.dvbridge_hdr10_property =
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h
+@@ -345,6 +345,11 @@
+ 	 */
+ 	struct drm_property *dvbridge_dual_mode_property;
+ 	/*
++	 * Hades: what is behind a DisplayPort connector (SST) of DCN for an active DisplayPort to
++	 * HDMI protocol converter (DVBRIDGE_DV_CONVERTER, read only; amdgpu_dm_dv_pcon_policy.h)
++	 */
++	struct drm_property *dvbridge_dv_converter_property;
++	/*
+ 	 * Hades: the HDR10 depth guard (DVBRIDGE_HDR10_DEEP_COLOR), and why a request of the
+ 	 * tunnel or of the guard was refused (DVBRIDGE_REFUSED, read only)
+ 	 */
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -4229,6 +4229,7 @@
+ 		if (amdgpu_dm_dvbridge_toggled(state, pcrtc)) {
+ 			bundle->stream_update.avi_infopacket = &acrtc_state->stream->avi_infopacket;
+ 			bundle->stream_update.vsp_infopacket = &acrtc_state->stream->vsp_infopacket;
++			bundle->stream_update.vsc_infopacket = &acrtc_state->stream->vsc_infopacket;
+ 			/* explicit, not a side effect of the planes being enabled again */
+ 			bundle->stream_update.dither_option = &acrtc_state->stream->dither_option;
+ 		}
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -955,6 +955,17 @@
+ 	u8 dvbridge_dual_mode_logged;
+ 	/* Hades: and whether it said that no EDID came from the display (amdgpu_dm_dual_mode_no_edid()) */
+ 	bool dvbridge_dual_mode_logged_no_edid;
++	/*
++	 * Hades: DVBRIDGE_DV_CONVERTER on an SST DisplayPort connector of DCN (NULL elsewhere),
++	 * with the active converter identity cached per dc_sink at detect
++	 */
++	struct drm_property *dvbridge_dv_converter_property;
++	const struct dc_sink *dvbridge_dv_converter_sink;
++	struct drm_dp_dpcd_ident dvbridge_dv_converter_ident;
++	struct drm_dp_dpcd_ident dvbridge_dv_converter_told_ident;
++	u8 dvbridge_dv_converter;
++	u8 dvbridge_dv_converter_told;
++	bool dvbridge_dv_converter_cec;
+ };
+ 
+ static inline void amdgpu_dm_set_mst_status(uint8_t *status,
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -70,11 +70,14 @@
+ #include <drm/display/drm_dp_mst_helper.h>
+ #include <drm/display/drm_hdmi_helper.h>
+ #include "amdgpu_dm_dvbridge.h"
++#include "amdgpu_dm_dv_pcon_policy.h"
+ #include "amdgpu_dm_hdr10plus.h"
+ #include <drm/drm_privacy_screen_consumer.h>
+ #include <drm/display/drm_hdcp_helper.h>
+ 
+ #include <linux/backlight.h>
++#include <linux/dmi.h>
++#include <linux/ratelimit.h>
+ 
+ #include <media/cec-notifier.h>
+ 
+@@ -712,8 +715,10 @@
+ 	}
+ 
+ 	update_subconnector_property(aconnector);
+-	/* Hades: and what passive adaptor is behind a DisplayPort connector */
++	/* Hades: and what passive adaptor or active PCON is behind a DisplayPort connector */
+ 	amdgpu_dm_update_dual_mode(aconnector);
++	aconnector->dvbridge_dv_converter_sink = NULL;
++	amdgpu_dm_update_dv_pcon(aconnector);
+ 
+ 	/* When polling, the mutex will be unlocked for us by DRM. */
+ 	if (!drm_kms_helper_is_poll_worker())
+@@ -1783,6 +1788,19 @@
+ 		 "Offer DVBRIDGE_DV_STANDARD_LAB, the byte exact RGB 8 bpc Dolby Vision Standard tunnel, and DVBRIDGE_DV_LOW_LATENCY_LAB, Low-Latency over it, on HDMI connectors (default: true)");
+ 
+ /*
++ * Hades: Standard Dolby Vision through an active DisplayPort to HDMI protocol
++ * converter (PCON), matching i915.dv_pcon: -1 uses allowlisted boards/converters
++ * automatically and exposes others as "unlisted" for user space opt-in, 0 turns
++ * it off, 1 treats every detected converter as verified.
++ */
++static int amdgpu_dm_dv_pcon = -1;
++module_param_named(dv_pcon, amdgpu_dm_dv_pcon, int, 0444);
++MODULE_PARM_DESC(dv_pcon,
++		 "Standard Dolby Vision through a DisplayPort to HDMI converter on DCN (onboard, adapter, or USB-C hub): "
++		 "-1=allowlisted boards/converters by default, others when user space asks [default], "
++		 "0=off, 1=every converter (experimental)");
++
++/*
+  * Hades: the tunnel on DCE 11.2 and 12 (Polaris, Vega) is reviewed in the code (the comment of
+  * amdgpu_dm_dvbridge_reviewed()) and its pipe reads back as the tunnel needs it, but the one display
+  * that was tried with it, an LG G3 on an RX 550 (DCE 11.2), shows its Dolby Vision logo and a black
+@@ -1845,9 +1863,63 @@
+ 	return 0;
+ }
+ 
++/*
++ * Hades: HDMI InfoFrame packed as a DisplayPort 1.4 Non-Audio InfoFrame SDP for
++ * an active DisplayPort to HDMI converter (amdgpu_dm_dv_pcon_policy.h).
++ */
++static int amdgpu_dm_dvbridge_dp_sdp_infopacket(const u8 *buf, ssize_t len,
++						struct dc_info_packet *out)
++{
++	u8 hb[4];
++	int ret;
++
++	memset(out, 0, sizeof(*out));
++	ret = amdgpu_dv_pcon_sdp_pack(buf, len, hb, out->sb, sizeof(out->sb));
++	if (ret)
++		return ret;
++	out->hb0 = hb[0];
++	out->hb1 = hb[1];
++	out->hb2 = hb[2];
++	out->hb3 = hb[3];
++	out->valid = true;
++	return 0;
++}
++
++/* Hades: DP 1.4 InfoFrame SDP carrying the Standard Dolby VSIF for a PCON */
++static bool amdgpu_dm_dvbridge_stream_pcon_dolby(const struct dc_stream_state *stream)
++{
++	return stream && stream->vsp_infopacket.valid &&
++	       stream->vsp_infopacket.hb0 == 0x00 &&
++	       stream->vsp_infopacket.hb1 == HDMI_INFOFRAME_TYPE_VENDOR &&
++	       stream->vsp_infopacket.hb2 == AMDGPU_DV_PCON_SDP_HB2 &&
++	       stream->vsp_infopacket.hb3 == AMDGPU_DV_PCON_SDP_HB3 &&
++	       stream->vsp_infopacket.sb[0] == 0x01 &&
++	       stream->vsp_infopacket.sb[1] == HDMI_DOLBY_VENDOR_INFOFRAME_SIZE &&
++	       stream->vsp_infopacket.sb[2] == 0x46 &&
++	       stream->vsp_infopacket.sb[3] == 0xd0 &&
++	       stream->vsp_infopacket.sb[4] == 0x00;
++}
++
++/* Hades: whether an SST DisplayPort stream carries a valid PCON DV tunnel */
++static bool amdgpu_dm_dvbridge_stream_pcon_valid(const struct dc_stream_state *stream)
++{
++	return stream && stream->signal == SIGNAL_TYPE_DISPLAY_PORT &&
++	       stream->ctx && stream->ctx->dce_version >= DCN_VERSION_1_0 &&
++	       amdgpu_dm_dvbridge_stream_pcon_dolby(stream) &&
++	       stream->avi_infopacket.valid &&
++	       stream->avi_infopacket.hb0 == 0x00 &&
++	       stream->avi_infopacket.hb1 == HDMI_INFOFRAME_TYPE_AVI &&
++	       stream->avi_infopacket.hb2 == AMDGPU_DV_PCON_SDP_HB2 &&
++	       stream->avi_infopacket.hb3 == AMDGPU_DV_PCON_SDP_HB3 &&
++	       !stream->use_vsc_sdp_for_colorimetry &&
++	       !stream->vsc_infopacket.valid;
++}
++
+ /* Hades: the vendor packet of the stream is the Dolby VSIF of the tunnel */
+ static bool amdgpu_dm_dvbridge_stream_dolby(const struct dc_stream_state *stream)
+ {
++	if (amdgpu_dm_dvbridge_stream_pcon_dolby(stream))
++		return true;
+ 	return stream && stream->vsp_infopacket.valid &&
+ 	       stream->vsp_infopacket.hb0 == HDMI_INFOFRAME_TYPE_VENDOR &&
+ 	       ((stream->vsp_infopacket.hb2 == HDMI_DOLBY_VENDOR_INFOFRAME_SIZE &&
+@@ -1913,6 +1985,10 @@
+ 		return 0; /* no display (a fake sink): nothing receives it, no tunnel is built */
+ 	if (!stream->sink)
+ 		return -EOPNOTSUPP;
++	if (dc_is_dp_signal(stream->signal) &&
++	    (stream->signal != SIGNAL_TYPE_DISPLAY_PORT ||
++	     !amdgpu_dv_pcon_signalling_ok(low_latency, hdmi14b, hdr10t)))
++		return -EOPNOTSUPP;
+ 	/* (Hades: the rule of drm_dvbridge.h, read once) */
+ 	drm_dvbridge_edid_read(stream->sink->dc_edid.raw_edid, stream->sink->dc_edid.length, &sink);
+ 	if (hdr10t) {
+@@ -1949,10 +2025,18 @@
+ 	/* Hades: with the HDMI 1.4b signal, VIC 0 where its vendor InfoFrame has the HDMI VIC */
+ 	if (hdmi14b)
+ 		drm_dvbridge_hdmi14b_avi(&avi, vic);
++	/* Match DP->HDMI PCON AVI framing: explicit underscan and full-range YCC field */
++	if (dc_is_dp_signal(stream->signal)) {
++		avi.scan_mode = HDMI_SCAN_MODE_UNDERSCAN;
++		avi.ycc_quantization_range = HDMI_YCC_QUANTIZATION_RANGE_FULL;
++	}
+ 	len = hdmi_avi_infoframe_pack(&avi, buf, sizeof(buf));
+ 	if (len < 0)
+ 		return len;
+-	ret = amdgpu_dm_dvbridge_infopacket(buf, len, &stream->avi_infopacket);
++	if (dc_is_dp_signal(stream->signal))
++		ret = amdgpu_dm_dvbridge_dp_sdp_infopacket(buf, len, &stream->avi_infopacket);
++	else
++		ret = amdgpu_dm_dvbridge_infopacket(buf, len, &stream->avi_infopacket);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1975,7 +2059,11 @@
+ 		}
+ 		if (len < 0)
+ 			return len;
+-		ret = amdgpu_dm_dvbridge_infopacket(buf, len, &stream->vsp_infopacket);
++		if (dc_is_dp_signal(stream->signal))
++			ret = amdgpu_dm_dvbridge_dp_sdp_infopacket(buf, len,
++								   &stream->vsp_infopacket);
++		else
++			ret = amdgpu_dm_dvbridge_infopacket(buf, len, &stream->vsp_infopacket);
+ 		if (ret)
+ 			return ret;
+ 	} else {
+@@ -1998,6 +2086,24 @@
+ 	stream->byte_tunnel_no_expansion = !amdgpu_dm_dvbridge_dce_expansion;
+ 	/* Hades: ... and its CRC taken after the formatter (amdgpu.dvbridge_dce_crc) */
+ 	stream->byte_tunnel_crc_fmt = amdgpu_dm_dvbridge_dce_crc;
++	if (dc_is_dp_signal(stream->signal)) {
++		static DEFINE_RATELIMIT_STATE(pcon_warn_limit, 30 * HZ, 2);
++		const struct amdgpu_dm_connector *aconn = to_amdgpu_dm_connector(connector);
++
++		/*
++		 * Keep DP MSA in RGB 8-bit full range without VSC SDP so the AVI InfoFrame
++		 * SDP governs the converter's downstream HDMI AVI InfoFrame, matching i915.
++		 */
++		stream->use_vsc_sdp_for_colorimetry = false;
++		memset(&stream->vsc_infopacket, 0, sizeof(stream->vsc_infopacket));
++
++		if (aconn->dvbridge_dv_converter != AMDGPU_DV_PCON_LISTED &&
++		    __ratelimit(&pcon_warn_limit))
++			drm_warn(connector->dev,
++				 "[CONNECTOR:%d:%s] DVBRIDGE: the tunnel goes through a DisplayPort to HDMI converter that nobody has seen carry it (%s)\n",
++				 connector->base.id, connector->name,
++				 amdgpu_dv_pcon_verdict_name(aconn->dvbridge_dv_converter));
++	}
+ 	return 0;
+ }
+ 
+@@ -2019,6 +2125,148 @@
+ }
+ EXPORT_IF_KUNIT(amdgpu_dm_dvbridge_tmds_hdmi);
+ 
++static void amdgpu_dm_dv_pcon_probe_dpcd(struct amdgpu_dm_connector *aconnector)
++{
++	const struct dc_link *link = aconnector->dc_link;
++	struct drm_dp_dpcd_ident ident = {};
++	bool cec_tunnel = false;
++
++	if (aconnector->dc_sink == aconnector->dvbridge_dv_converter_sink)
++		return;
++	aconnector->dvbridge_dv_converter_sink = aconnector->dc_sink;
++
++	if (aconnector->dc_sink && link) {
++		ident.oui[0] = (link->dpcd_caps.branch_dev_id >> 16) & 0xff;
++		ident.oui[1] = (link->dpcd_caps.branch_dev_id >> 8) & 0xff;
++		ident.oui[2] = link->dpcd_caps.branch_dev_id & 0xff;
++		memcpy(ident.device_id, link->dpcd_caps.branch_dev_name,
++		       sizeof(ident.device_id));
++		ident.hw_rev = (u8)link->dpcd_caps.branch_hw_revision;
++		ident.sw_major_rev = (u8)link->dpcd_caps.branch_fw_revision[0];
++		ident.sw_minor_rev = (u8)link->dpcd_caps.branch_fw_revision[1];
++
++		if (link->aux_mode && aconnector->dm_dp_aux.aux.transfer) {
++			struct drm_dp_desc desc = {};
++			u8 cec_cap = 0;
++
++			if (!drm_dp_read_desc(&aconnector->dm_dp_aux.aux, &desc, true))
++				ident = desc.ident;
++			if (drm_dp_dpcd_read_byte(&aconnector->dm_dp_aux.aux,
++						  DP_CEC_TUNNELING_CAPABILITY,
++						  &cec_cap) == 0 &&
++			    (cec_cap & DP_CEC_TUNNELING_CAPABLE))
++				cec_tunnel = true;
++		}
++	}
++
++	aconnector->dvbridge_dv_converter_ident = ident;
++	aconnector->dvbridge_dv_converter_cec = cec_tunnel;
++}
++
++/*
++ * Hades: update DVBRIDGE_DV_CONVERTER after display detection on an SST
++ * DisplayPort connector (DCN), logging once per verdict or converter change.
++ */
++void amdgpu_dm_update_dv_pcon(struct amdgpu_dm_connector *aconnector)
++{
++	struct drm_connector *connector = &aconnector->base;
++	const struct drm_dp_dpcd_ident *id;
++	const struct amdgpu_dv_pcon_converter *converter = NULL;
++	const struct amdgpu_dv_pcon_board *board = NULL;
++	enum amdgpu_dv_pcon_verdict verdict = AMDGPU_DV_PCON_NONE;
++	bool route = false, on_board = false, listed = false;
++
++	if (connector->connector_type != DRM_MODE_CONNECTOR_DisplayPort ||
++	    aconnector->mst_root || !aconnector->dvbridge_dv_converter_property)
++		return;
++
++	amdgpu_dm_dv_pcon_probe_dpcd(aconnector);
++	id = &aconnector->dvbridge_dv_converter_ident;
++
++	if (aconnector->dc_sink && aconnector->dc_link) {
++		const struct dc_link *link = aconnector->dc_link;
++		const bool dp_sst = !aconnector->mst_mgr.mst_state &&
++				    aconnector->dc_sink->sink_signal == SIGNAL_TYPE_DISPLAY_PORT;
++		const bool passive_dual_mode =
++			amdgpu_dm_connector_dual_mode(aconnector) != AMDGPU_DVBRIDGE_DUAL_MODE_NONE;
++		const bool hdmi_sink = connector->display_info.is_hdmi &&
++				       connector->display_info.has_hdmi_infoframe;
++		const bool hdmi_converter_dongle =
++			link->dpcd_caps.dongle_type == DISPLAY_DONGLE_DP_HDMI_CONVERTER;
++
++		route = amdgpu_dv_pcon_route(dp_sst, passive_dual_mode, hdmi_sink,
++					     hdmi_converter_dongle, id->oui,
++					     aconnector->dvbridge_dv_converter_cec);
++		if (route) {
++			on_board = link->link_enc &&
++				   !link->link_enc->features.flags.bits.DP_IS_USB_C;
++			if (on_board)
++				board = amdgpu_dv_pcon_board_listed(
++					dmi_get_system_info(DMI_BOARD_VENDOR),
++					dmi_get_system_info(DMI_BOARD_NAME));
++			converter = amdgpu_dv_pcon_converter_listed(id->oui,
++								    (const u8 *)id->device_id,
++								    id->hw_rev,
++								    id->sw_major_rev,
++								    id->sw_minor_rev);
++			listed = amdgpu_dv_pcon_listed(on_board, !!board, !!converter);
++		}
++		verdict = amdgpu_dv_pcon_verdict(amdgpu_dm_dv_pcon, route, listed);
++	}
++
++	if (verdict != aconnector->dvbridge_dv_converter) {
++		drm_object_property_set_value(&connector->base,
++					      aconnector->dvbridge_dv_converter_property,
++					      verdict);
++		aconnector->dvbridge_dv_converter = verdict;
++	}
++
++	if (verdict == AMDGPU_DV_PCON_NONE ||
++	    (verdict == aconnector->dvbridge_dv_converter_told &&
++	     !memcmp(&aconnector->dvbridge_dv_converter_told_ident, id, sizeof(*id))))
++		return;
++
++	aconnector->dvbridge_dv_converter_told = verdict;
++	aconnector->dvbridge_dv_converter_told_ident = *id;
++	drm_info(connector->dev,
++		 "[CONNECTOR:%d:%s] DVBRIDGE: a DisplayPort to HDMI converter is behind this port (branch OUI %*phD, id \"%*pE\", hw %d.%d, sw %d.%d, dongle %d, CEC tunnel %s; DVBRIDGE_DV_CONVERTER %s): %s%s%s%s\n",
++		 connector->base.id, connector->name,
++		 (int)sizeof(id->oui), id->oui,
++		 (int)strnlen(id->device_id, sizeof(id->device_id)), id->device_id,
++		 id->hw_rev >> 4, id->hw_rev & 0xf, id->sw_major_rev, id->sw_minor_rev,
++		 aconnector->dc_link ? aconnector->dc_link->dpcd_caps.dongle_type : 0,
++		 str_yes_no(aconnector->dvbridge_dv_converter_cec),
++		 amdgpu_dv_pcon_verdict_name(verdict), amdgpu_dv_pcon_verdict_why(verdict),
++		 board || converter ? " (" : "",
++		 board ? board->seen : converter ? converter->seen : "",
++		 board || converter ? ")" : "");
++}
++
++/*
++ * Hades: whether an SST DisplayPort connector can carry the Dolby Vision
++ * Standard tunnel through an active DisplayPort to HDMI protocol converter.
++ */
++bool amdgpu_dm_dvbridge_pcon_dp(const struct amdgpu_dm_connector *aconn,
++				const struct dm_connector_state *dm_state)
++{
++	if (!aconn->dc_link ||
++	    aconn->base.connector_type != DRM_MODE_CONNECTOR_DisplayPort ||
++	    !aconn->dvbridge_dv_converter_property ||
++	    !aconn->base.display_info.is_hdmi ||
++	    !aconn->base.display_info.has_hdmi_infoframe)
++		return false;
++	if (amdgpu_dm_connector_dual_mode(aconn) != AMDGPU_DVBRIDGE_DUAL_MODE_NONE)
++		return false;
++	if (!amdgpu_dv_pcon_takes(aconn->dvbridge_dv_converter))
++		return false;
++	if (dm_state &&
++	    !amdgpu_dv_pcon_signalling_ok(dm_state->dvbridge_dv_low_latency,
++					  dm_state->dvbridge_dv_hdmi14b,
++					  dm_state->dvbridge_hdr10t))
++		return false;
++	return true;
++}
++
+ static int amdgpu_dm_dvbridge_check_connector(struct amdgpu_dm_connector *aconn,
+ 					      const struct drm_connector_state *con_state,
+ 					      struct drm_atomic_commit *state)
+@@ -2035,9 +2283,11 @@
+ 
+ 	/*
+ 	 * Native TMDS HDMI (the sink's Dolby Vision support is checked on the stream). (Hades: or
+-	 * HDMI through a passive dual-mode adaptor, amdgpu_dm_dvbridge_tmds_hdmi())
++	 * HDMI through a passive dual-mode adaptor, amdgpu_dm_dvbridge_tmds_hdmi(), or an active
++	 * DisplayPort to HDMI protocol converter, amdgpu_dm_dvbridge_pcon_dp())
+ 	 */
+-	if (!amdgpu_dm_dvbridge_tmds_hdmi(aconn))
++	if (!amdgpu_dm_dvbridge_tmds_hdmi(aconn) &&
++	    !amdgpu_dm_dvbridge_pcon_dp(aconn, dm_state))
+ 		return -EOPNOTSUPP;
+ 	/*
+ 	 * (Hades: HDR over the tunnel is the one that has HDR metadata, and has to: nothing else
+@@ -2236,8 +2486,9 @@
+ 	w = stream->timing.h_addressable;
+ 	h = stream->timing.v_addressable;
+ 
+-	/* RGB 8 bpc full range over TMDS, truncated, without output colour processing. */
+-	if (stream->signal != SIGNAL_TYPE_HDMI_TYPE_A ||
++	/* RGB 8 bpc full range over TMDS or DP PCON, truncated, without output colour processing. */
++	if ((stream->signal != SIGNAL_TYPE_HDMI_TYPE_A &&
++	     !amdgpu_dm_dvbridge_stream_pcon_valid(stream)) ||
+ 	    stream->timing.pixel_encoding != PIXEL_ENCODING_RGB ||
+ 	    stream->timing.display_color_depth != COLOR_DEPTH_888 ||
+ 	    stream->timing.flags.INTERLACE || stream->timing.flags.DSC ||
+@@ -3580,9 +3831,10 @@
+ 	}
+ 
+ #if defined(CONFIG_DRM_AMD_DC_FP)
+-	/* SST DSC determination policy */
++	/* SST DSC determination policy (Hades: never compress a Dolby Vision byte tunnel) */
+ 	update_dsc_caps(aconnector, sink, stream, &dsc_caps);
+-	if (aconnector->dsc_settings.dsc_force_enable != DSC_CLK_FORCE_DISABLE && dsc_caps.is_dsc_supported)
++	if (aconnector->dsc_settings.dsc_force_enable != DSC_CLK_FORCE_DISABLE &&
++	    dsc_caps.is_dsc_supported && !(dm_state && dm_state->dvbridge_dv_standard))
+ 		apply_dsc_policy_for_stream(aconnector, sink, stream, &dsc_caps);
+ #endif
+ 
+@@ -3632,9 +3884,11 @@
+ 
+ 		/*
+ 		 * should decide stream support vsc sdp colorimetry capability
+-		 * before building vsc info packet
++		 * before building vsc info packet (Hades: off on a DP PCON DV tunnel so
++		 * MSA + AVI InfoFrame SDP govern colour space and full range)
+ 		 */
+-		stream->use_vsc_sdp_for_colorimetry = stream->link->dpcd_caps.dpcd_rev.raw >= 0x14 &&
++		stream->use_vsc_sdp_for_colorimetry = !(dm_state && dm_state->dvbridge_dv_standard) &&
++						      stream->link->dpcd_caps.dpcd_rev.raw >= 0x14 &&
+ 						      stream->link->dpcd_caps.dprx_feature.bits.VSC_SDP_COLORIMETRY_SUPPORTED &&
+ 						      !disable_colorimetry;
+ 
+@@ -3780,8 +4034,9 @@
+ 	struct amdgpu_dm_connector *aconnector = to_amdgpu_dm_connector(connector);
+ 
+ 	update_subconnector_property(aconnector);
+-	/* Hades: and what passive adaptor is behind a DisplayPort connector */
++	/* Hades: and what passive adaptor or active PCON is behind a DisplayPort connector */
+ 	amdgpu_dm_update_dual_mode(aconnector);
++	amdgpu_dm_update_dv_pcon(aconnector);
+ 
+ 	if (aconnector->base.force == DRM_FORCE_ON ||
+ 		aconnector->base.force == DRM_FORCE_ON_DIGITAL)
+@@ -4997,6 +5252,9 @@
+ 
+ 		/* The InfoFrames, dither and colour path change only with a full modeset. */
+ 		new_crtc_state->mode_changed = true;
++		if (conn->connector_type == DRM_MODE_CONNECTOR_DisplayPort &&
++		    aconn->dvbridge_dv_converter_property)
++			new_crtc_state->connectors_changed = true;
+ 	}
+ 
+ 	/*
+@@ -5831,11 +6089,25 @@
+ 						   adev->mode_info.dvbridge_hdr10t_property, 0);
+ 		/*
+ 		 * Hades: a DisplayPort connector says why the tunnel is refused (DVBRIDGE_REFUSED; the
+-		 * HDR10 depth guard is for HDMI connectors); what passive adaptor is behind it,
+-		 * below, it says on every display core
++		 * HDR10 depth guard is for HDMI connectors) and, on DCN, what active DisplayPort to
++		 * HDMI converter is behind it (DVBRIDGE_DV_CONVERTER); what passive adaptor is behind
++		 * it, below, it says on every display core
+ 		 */
+-		if (connector_type == DRM_MODE_CONNECTOR_DisplayPort)
++		if (connector_type == DRM_MODE_CONNECTOR_DisplayPort) {
+ 			amdgpu_dm_dvbridge_attach_refused(aconnector);
++			if (adev->dm.dc &&
++			    amdgpu_dv_pcon_candidate(amdgpu_dm_dvbridge,
++						     adev->dm.dc->ctx->dce_version >= DCN_VERSION_1_0,
++						     amdgpu_dm_dv_pcon,
++						     !!aconnector->mst_root) &&
++			    adev->mode_info.dvbridge_dv_converter_property) {
++				drm_object_attach_property(&aconnector->base.base,
++							   adev->mode_info.dvbridge_dv_converter_property,
++							   AMDGPU_DV_PCON_NONE);
++				aconnector->dvbridge_dv_converter_property =
++					adev->mode_info.dvbridge_dv_converter_property;
++			}
++		}
+ 	}
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
+@@ -141,6 +141,10 @@
+ int amdgpu_dm_dual_mode_of(int connector_type, bool mst, enum signal_type sink_signal,
+ 			   enum display_dongle_type dongle_type);
+ int amdgpu_dm_connector_dual_mode(const struct amdgpu_dm_connector *aconnector);
++/* Hades: active DisplayPort to HDMI protocol converter (DVBRIDGE_DV_CONVERTER) */
++void amdgpu_dm_update_dv_pcon(struct amdgpu_dm_connector *aconnector);
++bool amdgpu_dm_dvbridge_pcon_dp(const struct amdgpu_dm_connector *aconn,
++				const struct dm_connector_state *dm_state);
+ 
+ enum dc_color_space
+ amdgpu_dm_get_output_color_space(const struct dc_crtc_timing *dc_crtc_timing,
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dv_pcon_policy.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dv_pcon_policy.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dv_pcon_policy.h
+@@ -0,0 +1,256 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Hades: policy and DisplayPort 1.4 InfoFrame SDP packing for the Dolby Vision
++ * Standard tunnel through an active DisplayPort to HDMI protocol converter
++ * (PCON) on amdgpu DCN connectors.
++ *
++ * Kept free of hardware and DRM object dependencies so host regression tests
++ * compile and exercise it directly.
++ */
++#ifndef __AMDGPU_DM_DV_PCON_POLICY_H__
++#define __AMDGPU_DM_DV_PCON_POLICY_H__
++
++#ifdef __KERNEL__
++#include <linux/errno.h>
++#include <linux/string.h>
++#include <linux/types.h>
++#else
++#include <errno.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/types.h>
++typedef uint8_t u8;
++#endif
++
++/*
++ * Values of the immutable connector property DVBRIDGE_DV_CONVERTER; kept
++ * identical to i915/xe (intel_dv_pcon_policy.h) so user space (Kodi) drives
++ * both drivers through the same contract.
++ */
++enum amdgpu_dv_pcon_verdict {
++	AMDGPU_DV_PCON_NONE = 0,
++	AMDGPU_DV_PCON_UNLISTED = 1,
++	AMDGPU_DV_PCON_LISTED = 2,
++	AMDGPU_DV_PCON_FORCED = 3,
++	AMDGPU_DV_PCON_COUNT
++};
++
++static inline const char *amdgpu_dv_pcon_verdict_name(enum amdgpu_dv_pcon_verdict v)
++{
++	switch (v) {
++	case AMDGPU_DV_PCON_NONE:
++		return "none";
++	case AMDGPU_DV_PCON_UNLISTED:
++		return "unlisted";
++	case AMDGPU_DV_PCON_LISTED:
++		return "listed";
++	case AMDGPU_DV_PCON_FORCED:
++		return "forced";
++	default:
++		return "unknown";
++	}
++}
++
++static inline const char *amdgpu_dv_pcon_verdict_why(enum amdgpu_dv_pcon_verdict v)
++{
++	switch (v) {
++	case AMDGPU_DV_PCON_NONE:
++		return "no DisplayPort to HDMI converter that the tunnel takes behind this port";
++	case AMDGPU_DV_PCON_UNLISTED:
++		return "this converter is not on the lists of those seen carrying it (boards, converters): offered to user space that asks for it (dv_pcon=1 takes every converter as verified)";
++	case AMDGPU_DV_PCON_LISTED:
++		return "this converter is on a list of those seen carrying it (boards, converters)";
++	case AMDGPU_DV_PCON_FORCED:
++		return "dv_pcon=1: every converter is taken as verified (experimental: an unverified converter may show no picture)";
++	default:
++		return "unknown";
++	}
++}
++
++struct amdgpu_dv_pcon_board {
++	const char *vendor;
++	const char *board;
++	const char *seen;
++};
++
++static const struct amdgpu_dv_pcon_board amdgpu_dv_pcon_boards[] = {
++	{ NULL, NULL, NULL },
++};
++
++static inline const struct amdgpu_dv_pcon_board *
++amdgpu_dv_pcon_board_in(const struct amdgpu_dv_pcon_board *list,
++			const char *vendor, const char *board)
++{
++	if (!list || !vendor || !board)
++		return NULL;
++	for (; list->vendor; list++)
++		if (strstr(vendor, list->vendor) && !strcmp(board, list->board))
++			return list;
++	return NULL;
++}
++
++static inline const struct amdgpu_dv_pcon_board *
++amdgpu_dv_pcon_board_listed(const char *vendor, const char *board)
++{
++	return amdgpu_dv_pcon_board_in(amdgpu_dv_pcon_boards, vendor, board);
++}
++
++/*
++ * External adapters and USB-C hubs/docks are matched by their 12-byte DPCD
++ * branch identity (0x0500..0x050b: IEEE OUI, 6-byte device ID, hardware
++ * revision, firmware major/minor revision). Every field must match because
++ * SDP-to-HDMI InfoFrame forwarding is controlled by converter firmware.
++ */
++struct amdgpu_dv_pcon_converter {
++	u8 oui[3];
++	u8 device_id[6];
++	u8 hw_rev, sw_major_rev, sw_minor_rev;
++	const char *seen;
++};
++
++static const struct amdgpu_dv_pcon_converter amdgpu_dv_pcon_converters[] = {
++	{
++		.oui = { 0x2b, 0x02, 0xf0 },
++		.device_id = { 'C', 'H', '7', '2', '1', '8' },
++		.hw_rev = 0x44,
++		.sw_major_rev = 0x88,
++		.sw_minor_rev = 0x0d,
++		.seen = "Chrontel CH7218 USB-C to HDMI, AMD Radeon 680M (DCN 3.1.2), Xiaomi Mi TV, 4K23.976 and 4K60",
++	},
++	{ .seen = NULL },
++};
++
++static inline bool amdgpu_dv_pcon_branch_oui_valid(const u8 *oui)
++{
++	return oui && (oui[0] | oui[1] | oui[2]) != 0;
++}
++
++static inline const struct amdgpu_dv_pcon_converter *
++amdgpu_dv_pcon_converter_in(const struct amdgpu_dv_pcon_converter *list,
++			    const u8 *oui, const u8 *device_id,
++			    u8 hw_rev, u8 sw_major_rev, u8 sw_minor_rev)
++{
++	if (!list || !amdgpu_dv_pcon_branch_oui_valid(oui) || !device_id)
++		return NULL;
++	for (; list->seen; list++)
++		if (!memcmp(list->oui, oui, sizeof(list->oui)) &&
++		    !memcmp(list->device_id, device_id, sizeof(list->device_id)) &&
++		    list->hw_rev == hw_rev &&
++		    list->sw_major_rev == sw_major_rev &&
++		    list->sw_minor_rev == sw_minor_rev)
++			return list;
++	return NULL;
++}
++
++static inline const struct amdgpu_dv_pcon_converter *
++amdgpu_dv_pcon_converter_listed(const u8 *oui, const u8 *device_id,
++				u8 hw_rev, u8 sw_major_rev, u8 sw_minor_rev)
++{
++	return amdgpu_dv_pcon_converter_in(amdgpu_dv_pcon_converters, oui, device_id,
++					   hw_rev, sw_major_rev, sw_minor_rev);
++}
++
++/*
++ * Whether an SST DisplayPort connector on DCN can expose DVBRIDGE_DV_CONVERTER.
++ * Passive DP++ adaptors stay governed by DVBRIDGE_DUAL_MODE.
++ */
++static inline bool amdgpu_dv_pcon_candidate(bool dvbridge, bool dcn, int param, bool mst)
++{
++	return dvbridge && dcn && param != 0 && !mst;
++}
++
++/*
++ * Whether detect found an active DisplayPort-to-HDMI protocol converter with an
++ * HDMI sink behind an SST DisplayPort link.
++ *
++ * Besides standard converters that report DISPLAY_DONGLE_DP_HDMI_CONVERTER in
++ * DPCD 0x0005/0x0080, some USB-C to HDMI 2.1 PCON firmwares (such as Chrontel
++ * CH7218) misreport DPCD 0x0005/0x0080 as a plain DP sink while still exposing
++ * a valid HDMI EDID (CTA HDMI VSDB), a non-zero DPCD 0x0500 branch OUI, and/or
++ * DPCD 0x3000 HDMI-CEC tunneling over AUX. Requiring an HDMI sink plus at least
++ * one of those active PCON signatures admits them while keeping native DP
++ * displays and passive DP++ adaptors excluded.
++ */
++static inline bool amdgpu_dv_pcon_route(bool dp_sst, bool passive_dual_mode,
++					bool hdmi_sink, bool hdmi_converter_dongle,
++					const u8 *branch_oui, bool cec_tunnel)
++{
++	if (!dp_sst || passive_dual_mode || !hdmi_sink)
++		return false;
++	return hdmi_converter_dongle ||
++	       amdgpu_dv_pcon_branch_oui_valid(branch_oui) ||
++	       cec_tunnel;
++}
++
++static inline bool amdgpu_dv_pcon_listed(bool on_board, bool board_listed,
++					 bool converter_listed)
++{
++	return (on_board && board_listed) || converter_listed;
++}
++
++static inline enum amdgpu_dv_pcon_verdict
++amdgpu_dv_pcon_verdict(int param, bool route, bool listed)
++{
++	if (!route || param == 0)
++		return AMDGPU_DV_PCON_NONE;
++	if (listed)
++		return AMDGPU_DV_PCON_LISTED;
++	return param > 0 ? AMDGPU_DV_PCON_FORCED : AMDGPU_DV_PCON_UNLISTED;
++}
++
++static inline bool amdgpu_dv_pcon_takes(enum amdgpu_dv_pcon_verdict v)
++{
++	return v != AMDGPU_DV_PCON_NONE;
++}
++
++/* Only Standard Dolby Vision (with optional BT.2020 in AVI) goes through a PCON. */
++static inline bool amdgpu_dv_pcon_signalling_ok(bool low_latency, bool hdmi14b,
++						bool hdr10t)
++{
++	return !low_latency && !hdmi14b && !hdr10t;
++}
++
++/*
++ * Pack a complete HDMI InfoFrame (4-byte HDMI header [type, version, length,
++ * checksum] followed by @hdmi[2] payload bytes) into a 36-byte DisplayPort 1.4
++ * Non-Audio InfoFrame SDP (4-byte header @hb + up to 32-byte payload @sb),
++ * matching VESA DP 1.4a Table 2-100/2-101 and AMD VPG generic packet layout:
++ *   HB0 = 0x00 (Non-audio InfoFrame SDP)
++ *   HB1 = InfoFrame type (0x82 AVI, 0x81 Vendor-Specific)
++ *   HB2 = 0x1d (30 data bytes - 1)
++ *   HB3 = 0x13 << 2 (SDP revision 1.3)
++ *   SB0 = InfoFrame version
++ *   SB1 = InfoFrame payload length
++ *   SB[2..2+length-1] = InfoFrame payload (without the HDMI checksum byte)
++ */
++#define AMDGPU_DV_PCON_SDP_HB2 0x1d
++#define AMDGPU_DV_PCON_SDP_HB3 (0x13 << 2)
++#define AMDGPU_DV_PCON_SDP_DATA_BYTES 30
++
++static inline int amdgpu_dv_pcon_sdp_pack(const u8 *hdmi, ssize_t len,
++					  u8 hb[4], u8 *sb, size_t sb_size)
++{
++	size_t payload_len;
++
++	if (!hdmi || !hb || !sb || len < 4 || sb_size < AMDGPU_DV_PCON_SDP_DATA_BYTES)
++		return -EINVAL;
++	payload_len = (size_t)(len - 4);
++	if (hdmi[2] != payload_len || payload_len > AMDGPU_DV_PCON_SDP_DATA_BYTES - 2)
++		return -EINVAL;
++
++	hb[0] = 0x00;
++	hb[1] = hdmi[0];
++	hb[2] = AMDGPU_DV_PCON_SDP_HB2;
++	hb[3] = AMDGPU_DV_PCON_SDP_HB3;
++
++	memset(sb, 0, sb_size);
++	sb[0] = hdmi[1];
++	sb[1] = hdmi[2];
++	if (payload_len)
++		memcpy(&sb[2], &hdmi[4], payload_len);
++	return 0;
++}
++
++#endif /* __AMDGPU_DM_DV_PCON_POLICY_H__ */
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
+@@ -28,7 +28,9 @@
+ #include "dc/inc/core_types.h"
+ #include "amdgpu.h"
+ #include "amdgpu_dm.h"
++#include "amdgpu_dm_connector.h"
+ #include "amdgpu_dm_dvbridge.h"
++#include "amdgpu_dm_dv_pcon_policy.h"
+ 
+ #define REFUSED(reason) BIT_ULL(DRM_DVBRIDGE_REFUSED_##reason)
+ 
+@@ -191,22 +193,35 @@
+ 	buf[0] = '\0';
+ 	if (aconn->base.connector_type == DRM_MODE_CONNECTOR_DisplayPort && link) {
+ 		/*
+-		 * Hades: a DisplayPort connector takes the tunnel only through a passive dual-mode
+-		 * adaptor that identifies itself as an HDMI one, to an HDMI display
+-		 * (amdgpu_dm_dual_mode_of())
++		 * Hades: a DisplayPort connector takes the tunnel through a passive dual-mode
++		 * adaptor that identifies itself as an HDMI one (amdgpu_dm_dual_mode_of()), or
++		 * through an active DisplayPort to HDMI converter (amdgpu_dm_dvbridge_pcon_dp())
+ 		 */
+ 		const int dual_mode = amdgpu_dm_connector_dual_mode(aconn);
+ 
+-		if (dual_mode != AMDGPU_DVBRIDGE_DUAL_MODE_HDMI) {
++		if (dual_mode != AMDGPU_DVBRIDGE_DUAL_MODE_HDMI &&
++		    !amdgpu_dm_dvbridge_pcon_dp(aconn, dm_state)) {
+ 			bits |= REFUSED(CONVERTER);
+-			len += scnprintf(buf + len, size - len,
+-					 "%sa DisplayPort connector: %s (adaptor %d, display signal %#x)",
+-					 len ? "; " : "",
+-					 dual_mode == AMDGPU_DVBRIDGE_DUAL_MODE_OTHER ?
+-					 "the passive dual-mode adaptor behind it does not carry HDMI as an HDMI adaptor to an HDMI display" :
+-					 "no passive dual-mode adaptor is behind it (a DisplayPort display, or an active converter)",
+-					 link->dpcd_caps.dongle_type,
+-					 aconn->dc_sink ? aconn->dc_sink->sink_signal : SIGNAL_TYPE_NONE);
++			if (aconn->dvbridge_dv_converter_property &&
++			    amdgpu_dv_pcon_takes(aconn->dvbridge_dv_converter) &&
++			    !amdgpu_dv_pcon_signalling_ok(dm_state->dvbridge_dv_low_latency,
++							  dm_state->dvbridge_dv_hdmi14b,
++							  dm_state->dvbridge_hdr10t)) {
++				len += scnprintf(buf + len, size - len,
++						 "%sa DisplayPort to HDMI converter (%s) takes Standard Dolby Vision only (not Low-Latency, HDMI 1.4b or HDR over the tunnel)",
++						 len ? "; " : "",
++						 amdgpu_dv_pcon_verdict_name(aconn->dvbridge_dv_converter));
++			} else {
++				len += scnprintf(buf + len, size - len,
++						 "%sa DisplayPort connector: %s (adaptor %d, converter %s, display signal %#x)",
++						 len ? "; " : "",
++						 dual_mode == AMDGPU_DVBRIDGE_DUAL_MODE_OTHER ?
++						 "the passive dual-mode adaptor behind it does not carry HDMI as an HDMI adaptor to an HDMI display" :
++						 "neither a passive HDMI dual-mode adaptor nor an active DisplayPort to HDMI converter is behind it",
++						 link->dpcd_caps.dongle_type,
++						 amdgpu_dv_pcon_verdict_name(aconn->dvbridge_dv_converter),
++						 aconn->dc_sink ? aconn->dc_sink->sink_signal : SIGNAL_TYPE_NONE);
++			}
+ 		}
+ 	} else if (aconn->base.connector_type != DRM_MODE_CONNECTOR_HDMIA || !link) {
+ 		bits |= REFUSED(CONVERTER);
+@@ -399,11 +414,24 @@
+ 		   stream->signal == SIGNAL_TYPE_DVI_DUAL_LINK) {
+ 		bits |= REFUSED(SINK);
+ 		len += scnprintf(buf + len, size - len, "%sthe stream is DVI", len ? "; " : "");
+-	} else if (stream->signal != SIGNAL_TYPE_HDMI_TYPE_A) {
++	} else if (stream->signal != SIGNAL_TYPE_HDMI_TYPE_A &&
++		   stream->signal != SIGNAL_TYPE_DISPLAY_PORT) {
+ 		bits |= REFUSED(CONVERTER);
+ 		len += scnprintf(buf + len, size - len, "%sstream signal %#x", len ? "; " : "",
+ 				 stream->signal);
+ 	}
++	if (stream->timing.flags.DSC) {
++		bits |= REFUSED(SCANOUT);
++		len += scnprintf(buf + len, size - len, "%sDSC compression is active",
++				 len ? "; " : "");
++	}
++	if (stream->signal == SIGNAL_TYPE_DISPLAY_PORT &&
++	    (stream->use_vsc_sdp_for_colorimetry || stream->vsc_infopacket.valid)) {
++		bits |= REFUSED(FORMAT);
++		len += scnprintf(buf + len, size - len,
++				 "%sDisplayPort VSC SDP colorimetry is active on the tunnel",
++				 len ? "; " : "");
++	}
+ 	/* DC sends YCbCr when RGB at 8 bpc does not fit the link (or the mode is 4:2:0 only) */
+ 	if (stream->timing.pixel_encoding != PIXEL_ENCODING_RGB ||
+ 	    stream->timing.display_color_depth != COLOR_DEPTH_888) {
+diff --git a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+--- a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
++++ b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+@@ -3951,6 +3951,12 @@
+ 	if (old_stream->ignore_msa_timing_param != stream->ignore_msa_timing_param)
+ 		return false;
+ 
++	if (old_stream->use_vsc_sdp_for_colorimetry != stream->use_vsc_sdp_for_colorimetry)
++		return false;
++
++	if (old_stream->byte_tunnel != stream->byte_tunnel)
++		return false;
++
+ 	/*compare audio info*/
+ 	if (memcmp(&old_stream->audio_info, &stream->audio_info, sizeof(stream->audio_info)) != 0)
+ 		return false;
+@@ -5646,6 +5652,19 @@
+ 		set_spd_info_packet(&info->spd, pipe_ctx->stream);
+ 
+ 		set_hdr_static_info_packet(&info->hdrsmd, pipe_ctx->stream);
++		/*
++		 * Hades: the Dolby Vision Standard tunnel through an active DisplayPort to HDMI
++		 * converter: neither HDR static metadata (GSP3) nor HDR10+ (GSP6) is used on the
++		 * tunnel, so GSP3 carries its AVI InfoFrame SDP and GSP6 its Dolby vendor
++		 * InfoFrame SDP across every DCN DIO and HPO DisplayPort encoder.
++		 */
++		if (pipe_ctx->stream->byte_tunnel &&
++		    !info->hdrsmd.valid && !info->hdr10plus.valid) {
++			if (pipe_ctx->stream->avi_infopacket.valid)
++				info->hdrsmd = pipe_ctx->stream->avi_infopacket;
++			if (pipe_ctx->stream->vsp_infopacket.valid)
++				info->hdr10plus = pipe_ctx->stream->vsp_infopacket;
++		}
+ 		set_adaptive_sync_info_packet(&info->adaptive_sync,
+ 										pipe_ctx->stream,
+ 										info,
+@@ -5818,6 +5837,11 @@
+ 	if (pipe_ctx_old->stream_res.dsc != pipe_ctx->stream_res.dsc)
+ 		return true;
+ 
++	/* Hades: toggling VSC SDP colorimetry (e.g. entering/leaving the DP PCON DV tunnel) must reprogram DP MSA */
++	if (pipe_ctx_old->stream->use_vsc_sdp_for_colorimetry !=
++			pipe_ctx->stream->use_vsc_sdp_for_colorimetry)
++		return true;
++
+ 	if (pipe_ctx_old->stream_res.hpo_frl_stream_enc != pipe_ctx->stream_res.hpo_frl_stream_enc)
+ 		return true;
+ 	if (pipe_ctx_old->stream_res.hpo_dp_stream_enc != pipe_ctx->stream_res.hpo_dp_stream_enc)
