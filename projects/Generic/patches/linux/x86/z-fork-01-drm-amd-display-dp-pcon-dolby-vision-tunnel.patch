@@ -20,9 +20,10 @@ HDMI, AMD Radeon 680M / DCN 3.1.2, Xiaomi Mi TV, 4K23.976 and 4K60,
 including Kodi DV menus and HEVC Profile 7 FEL playback).
 ---
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
+index c6d44a7..b567793 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c
-@@ -1525,6 +1525,14 @@
+@@ -1525,6 +1525,14 @@ static const struct drm_prop_enum_list amdgpu_dvbridge_dual_mode_enum_list[] = {
  	{ AMDGPU_DVBRIDGE_DUAL_MODE_OTHER, "other adaptor" },
  };
  
@@ -37,7 +38,7 @@ diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c b/drivers/gpu/drm/amd/a
  /**
   * DOC: property for adaptive backlight modulation
   *
-@@ -1671,6 +1679,14 @@
+@@ -1671,6 +1679,14 @@ int amdgpu_display_modeset_create_props(struct amdgpu_device *adev)
  					 ARRAY_SIZE(amdgpu_dvbridge_dual_mode_enum_list));
  	if (!adev->mode_info.dvbridge_dual_mode_property)
  		return -ENOMEM;
@@ -53,24 +54,26 @@ diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_display.c b/drivers/gpu/drm/amd/a
  	/* Hades: the same names and meanings as the i915 ones (drm_dvbridge_refused.h) */
  	adev->mode_info.dvbridge_hdr10_property =
 diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h
+index 972e524..917eb5a 100644
 --- a/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h
 +++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_mode.h
-@@ -345,6 +345,11 @@
+@@ -344,6 +344,11 @@ struct amdgpu_mode_info {
+ 	 * read only; amdgpu_dm_dual_mode_of())
  	 */
  	struct drm_property *dvbridge_dual_mode_property;
- 	/*
++	/*
 +	 * Hades: what is behind a DisplayPort connector (SST) of DCN for an active DisplayPort to
 +	 * HDMI protocol converter (DVBRIDGE_DV_CONVERTER, read only; amdgpu_dm_dv_pcon_policy.h)
 +	 */
 +	struct drm_property *dvbridge_dv_converter_property;
-+	/*
+ 	/*
  	 * Hades: the HDR10 depth guard (DVBRIDGE_HDR10_DEEP_COLOR), and why a request of the
  	 * tunnel or of the guard was refused (DVBRIDGE_REFUSED, read only)
- 	 */
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index b69d3ab..9d18e52 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
-@@ -4229,6 +4229,7 @@
+@@ -4229,6 +4229,7 @@ static void amdgpu_dm_commit_planes(struct drm_atomic_commit *state,
  		if (amdgpu_dm_dvbridge_toggled(state, pcrtc)) {
  			bundle->stream_update.avi_infopacket = &acrtc_state->stream->avi_infopacket;
  			bundle->stream_update.vsp_infopacket = &acrtc_state->stream->vsp_infopacket;
@@ -79,9 +82,10 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm
  			bundle->stream_update.dither_option = &acrtc_state->stream->dither_option;
  		}
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index 52fbdf1..52e4f38 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
-@@ -955,6 +955,17 @@
+@@ -955,6 +955,17 @@ struct amdgpu_dm_connector {
  	u8 dvbridge_dual_mode_logged;
  	/* Hades: and whether it said that no EDID came from the display (amdgpu_dm_dual_mode_no_edid()) */
  	bool dvbridge_dual_mode_logged_no_edid;
@@ -100,6 +104,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm
  
  static inline void amdgpu_dm_set_mst_status(uint8_t *status,
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 83d4632..ae4efdf 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
 @@ -70,11 +70,14 @@
@@ -117,7 +122,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  
  #include <media/cec-notifier.h>
  
-@@ -712,8 +715,10 @@
+@@ -712,8 +715,10 @@ void amdgpu_dm_update_connector_after_detect(
  	}
  
  	update_subconnector_property(aconnector);
@@ -129,10 +134,11 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  
  	/* When polling, the mutex will be unlocked for us by DRM. */
  	if (!drm_kms_helper_is_poll_worker())
-@@ -1783,6 +1788,19 @@
+@@ -1782,6 +1787,19 @@ module_param_named(dvbridge, amdgpu_dm_dvbridge, bool, 0444);
+ MODULE_PARM_DESC(dvbridge,
  		 "Offer DVBRIDGE_DV_STANDARD_LAB, the byte exact RGB 8 bpc Dolby Vision Standard tunnel, and DVBRIDGE_DV_LOW_LATENCY_LAB, Low-Latency over it, on HDMI connectors (default: true)");
  
- /*
++/*
 + * Hades: Standard Dolby Vision through an active DisplayPort to HDMI protocol
 + * converter (PCON), matching i915.dv_pcon: -1 uses allowlisted boards/converters
 + * automatically and exposes others as "unlisted" for user space opt-in, 0 turns
@@ -145,11 +151,10 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
 +		 "-1=allowlisted boards/converters by default, others when user space asks [default], "
 +		 "0=off, 1=every converter (experimental)");
 +
-+/*
+ /*
   * Hades: the tunnel on DCE 11.2 and 12 (Polaris, Vega) is reviewed in the code (the comment of
   * amdgpu_dm_dvbridge_reviewed()) and its pipe reads back as the tunnel needs it, but the one display
-  * that was tried with it, an LG G3 on an RX 550 (DCE 11.2), shows its Dolby Vision logo and a black
-@@ -1845,9 +1863,63 @@
+@@ -1845,9 +1863,63 @@ static int amdgpu_dm_dvbridge_infopacket(const u8 *buf, ssize_t len,
  	return 0;
  }
  
@@ -213,7 +218,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  	return stream && stream->vsp_infopacket.valid &&
  	       stream->vsp_infopacket.hb0 == HDMI_INFOFRAME_TYPE_VENDOR &&
  	       ((stream->vsp_infopacket.hb2 == HDMI_DOLBY_VENDOR_INFOFRAME_SIZE &&
-@@ -1913,6 +1985,10 @@
+@@ -1913,6 +1985,10 @@ int amdgpu_dm_dvbridge_fill_stream(struct drm_connector *connector,
  		return 0; /* no display (a fake sink): nothing receives it, no tunnel is built */
  	if (!stream->sink)
  		return -EOPNOTSUPP;
@@ -224,15 +229,18 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  	/* (Hades: the rule of drm_dvbridge.h, read once) */
  	drm_dvbridge_edid_read(stream->sink->dc_edid.raw_edid, stream->sink->dc_edid.length, &sink);
  	if (hdr10t) {
-@@ -1949,10 +2025,18 @@
- 	/* Hades: with the HDMI 1.4b signal, VIC 0 where its vendor InfoFrame has the HDMI VIC */
- 	if (hdmi14b)
- 		drm_dvbridge_hdmi14b_avi(&avi, vic);
-+	/* Match DP->HDMI PCON AVI framing: explicit underscan and full-range YCC field */
-+	if (dc_is_dp_signal(stream->signal)) {
-+		avi.scan_mode = HDMI_SCAN_MODE_UNDERSCAN;
-+		avi.ycc_quantization_range = HDMI_YCC_QUANTIZATION_RANGE_FULL;
-+	}
+@@ -1935,6 +2011,10 @@ int amdgpu_dm_dvbridge_fill_stream(struct drm_connector *connector,
+ 	ret = drm_hdmi_avi_infoframe_from_display_mode(&avi, connector, mode);
+ 	if (ret)
+ 		return ret;
++	/* Match i915 DP PCON AVI quantization framing (full-range YCC only on HDMI 2.0+ sinks) */
++	if (dc_is_dp_signal(stream->signal))
++		drm_hdmi_avi_infoframe_quant_range(&avi, connector, mode,
++						   HDMI_QUANTIZATION_RANGE_FULL);
+ 	drm_hdmi_avi_infoframe_content_type(&avi, con_state);
+ 	drm_dvbridge_tunnel_avi(&avi, vic);
+ 	/* Hades: ... with BT.2020, where asked for (drm_dvbridge.h) */
+@@ -1952,7 +2032,10 @@ int amdgpu_dm_dvbridge_fill_stream(struct drm_connector *connector,
  	len = hdmi_avi_infoframe_pack(&avi, buf, sizeof(buf));
  	if (len < 0)
  		return len;
@@ -244,7 +252,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  	if (ret)
  		return ret;
  
-@@ -1975,7 +2059,11 @@
+@@ -1975,7 +2058,11 @@ int amdgpu_dm_dvbridge_fill_stream(struct drm_connector *connector,
  		}
  		if (len < 0)
  			return len;
@@ -257,7 +265,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  		if (ret)
  			return ret;
  	} else {
-@@ -1998,6 +2086,24 @@
+@@ -1998,6 +2085,24 @@ int amdgpu_dm_dvbridge_fill_stream(struct drm_connector *connector,
  	stream->byte_tunnel_no_expansion = !amdgpu_dm_dvbridge_dce_expansion;
  	/* Hades: ... and its CRC taken after the formatter (amdgpu.dvbridge_dce_crc) */
  	stream->byte_tunnel_crc_fmt = amdgpu_dm_dvbridge_dce_crc;
@@ -282,7 +290,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  	return 0;
  }
  
-@@ -2019,6 +2125,148 @@
+@@ -2019,6 +2124,148 @@ STATIC_IFN_KUNIT bool amdgpu_dm_dvbridge_tmds_hdmi(const struct amdgpu_dm_connec
  }
  EXPORT_IF_KUNIT(amdgpu_dm_dvbridge_tmds_hdmi);
  
@@ -431,7 +439,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  static int amdgpu_dm_dvbridge_check_connector(struct amdgpu_dm_connector *aconn,
  					      const struct drm_connector_state *con_state,
  					      struct drm_atomic_commit *state)
-@@ -2035,9 +2283,11 @@
+@@ -2035,9 +2282,11 @@ static int amdgpu_dm_dvbridge_check_connector(struct amdgpu_dm_connector *aconn,
  
  	/*
  	 * Native TMDS HDMI (the sink's Dolby Vision support is checked on the stream). (Hades: or
@@ -445,7 +453,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  		return -EOPNOTSUPP;
  	/*
  	 * (Hades: HDR over the tunnel is the one that has HDR metadata, and has to: nothing else
-@@ -2236,8 +2486,9 @@
+@@ -2236,8 +2485,9 @@ int amdgpu_dm_dvbridge_check_scanout(struct drm_atomic_commit *state,
  	w = stream->timing.h_addressable;
  	h = stream->timing.v_addressable;
  
@@ -457,7 +465,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  	    stream->timing.pixel_encoding != PIXEL_ENCODING_RGB ||
  	    stream->timing.display_color_depth != COLOR_DEPTH_888 ||
  	    stream->timing.flags.INTERLACE || stream->timing.flags.DSC ||
-@@ -3580,9 +3831,10 @@
+@@ -3580,9 +3830,10 @@ create_stream_for_sink(struct drm_connector *connector,
  	}
  
  #if defined(CONFIG_DRM_AMD_DC_FP)
@@ -470,7 +478,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  		apply_dsc_policy_for_stream(aconnector, sink, stream, &dsc_caps);
  #endif
  
-@@ -3632,9 +3884,11 @@
+@@ -3632,9 +3883,11 @@ create_stream_for_sink(struct drm_connector *connector,
  
  		/*
  		 * should decide stream support vsc sdp colorimetry capability
@@ -484,7 +492,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  						      stream->link->dpcd_caps.dprx_feature.bits.VSC_SDP_COLORIMETRY_SUPPORTED &&
  						      !disable_colorimetry;
  
-@@ -3780,8 +4034,9 @@
+@@ -3780,8 +4033,9 @@ amdgpu_dm_connector_detect(struct drm_connector *connector, bool force)
  	struct amdgpu_dm_connector *aconnector = to_amdgpu_dm_connector(connector);
  
  	update_subconnector_property(aconnector);
@@ -495,7 +503,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  
  	if (aconnector->base.force == DRM_FORCE_ON ||
  		aconnector->base.force == DRM_FORCE_ON_DIGITAL)
-@@ -4997,6 +5252,9 @@
+@@ -4997,6 +5251,9 @@ amdgpu_dm_connector_atomic_check(struct drm_connector *conn,
  
  		/* The InfoFrames, dither and colour path change only with a full modeset. */
  		new_crtc_state->mode_changed = true;
@@ -505,7 +513,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  	}
  
  	/*
-@@ -5831,11 +6089,25 @@
+@@ -5831,11 +6088,25 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
  						   adev->mode_info.dvbridge_hdr10t_property, 0);
  		/*
  		 * Hades: a DisplayPort connector says why the tunnel is refused (DVBRIDGE_REFUSED; the
@@ -535,9 +543,10 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drive
  
  	/*
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
+index 2990552..9d401b4 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h
-@@ -141,6 +141,10 @@
+@@ -141,6 +141,10 @@ enum display_dongle_type;
  int amdgpu_dm_dual_mode_of(int connector_type, bool mst, enum signal_type sink_signal,
  			   enum display_dongle_type dongle_type);
  int amdgpu_dm_connector_dual_mode(const struct amdgpu_dm_connector *aconnector);
@@ -550,9 +559,10 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.h b/drive
  amdgpu_dm_get_output_color_space(const struct dc_crtc_timing *dc_crtc_timing,
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dv_pcon_policy.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dv_pcon_policy.h
 new file mode 100644
+index 0000000..bc47e57
 --- /dev/null
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dv_pcon_policy.h
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,257 @@
 +/* SPDX-License-Identifier: MIT */
 +/*
 + * Hades: policy and DisplayPort 1.4 InfoFrame SDP packing for the Dolby Vision
@@ -679,7 +689,8 @@ new file mode 100644
 +
 +static inline bool amdgpu_dv_pcon_branch_oui_valid(const u8 *oui)
 +{
-+	return oui && (oui[0] | oui[1] | oui[2]) != 0;
++	return oui && (oui[0] | oui[1] | oui[2]) != 0 &&
++	       !(oui[0] == 0xff && oui[1] == 0xff && oui[2] == 0xff);
 +}
 +
 +static inline const struct amdgpu_dv_pcon_converter *
@@ -810,6 +821,7 @@ new file mode 100644
 +
 +#endif /* __AMDGPU_DM_DV_PCON_POLICY_H__ */
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
+index 28b0604..9ad4752 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c
 @@ -28,7 +28,9 @@
@@ -822,7 +834,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c 
  
  #define REFUSED(reason) BIT_ULL(DRM_DVBRIDGE_REFUSED_##reason)
  
-@@ -191,22 +193,35 @@
+@@ -191,22 +193,35 @@ static u64 dvbridge_why_connector(const struct amdgpu_dm_connector *aconn,
  	buf[0] = '\0';
  	if (aconn->base.connector_type == DRM_MODE_CONNECTOR_DisplayPort && link) {
  		/*
@@ -870,7 +882,7 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c 
  		}
  	} else if (aconn->base.connector_type != DRM_MODE_CONNECTOR_HDMIA || !link) {
  		bits |= REFUSED(CONVERTER);
-@@ -399,11 +414,24 @@
+@@ -399,11 +414,24 @@ static u64 dvbridge_why_scanout(struct drm_atomic_commit *state, struct drm_crtc
  		   stream->signal == SIGNAL_TYPE_DVI_DUAL_LINK) {
  		bits |= REFUSED(SINK);
  		len += scnprintf(buf + len, size - len, "%sthe stream is DVI", len ? "; " : "");
@@ -897,9 +909,10 @@ diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dvbridge_refused.c 
  	if (stream->timing.pixel_encoding != PIXEL_ENCODING_RGB ||
  	    stream->timing.display_color_depth != COLOR_DEPTH_888) {
 diff --git a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+index bea515d..cc3aede 100644
 --- a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
 +++ b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
-@@ -3951,6 +3951,12 @@
+@@ -3951,6 +3951,12 @@ bool dc_is_stream_unchanged(
  	if (old_stream->ignore_msa_timing_param != stream->ignore_msa_timing_param)
  		return false;
  
@@ -912,7 +925,7 @@ diff --git a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c b/drivers/gpu/drm
  	/*compare audio info*/
  	if (memcmp(&old_stream->audio_info, &stream->audio_info, sizeof(stream->audio_info)) != 0)
  		return false;
-@@ -5646,6 +5652,19 @@
+@@ -5646,6 +5652,19 @@ void resource_build_info_frame_unlogged(struct pipe_ctx *pipe_ctx)
  		set_spd_info_packet(&info->spd, pipe_ctx->stream);
  
  		set_hdr_static_info_packet(&info->hdrsmd, pipe_ctx->stream);
@@ -932,7 +945,7 @@ diff --git a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c b/drivers/gpu/drm
  		set_adaptive_sync_info_packet(&info->adaptive_sync,
  										pipe_ctx->stream,
  										info,
-@@ -5818,6 +5837,11 @@
+@@ -5818,6 +5837,11 @@ bool pipe_need_reprogram(
  	if (pipe_ctx_old->stream_res.dsc != pipe_ctx->stream_res.dsc)
  		return true;
  

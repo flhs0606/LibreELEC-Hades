@@ -30,9 +30,10 @@ DP link to the PCON can stay locked while the downstream HDMI TMDS/SCDC
 link was reset.
 ---
 diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+index c57012e..bccc22b 100644
 --- a/drivers/gpu/drm/i915/display/intel_ddi.c
 +++ b/drivers/gpu/drm/i915/display/intel_ddi.c
-@@ -5208,7 +5208,22 @@
+@@ -5208,7 +5208,23 @@ intel_ddi_hotplug(struct intel_encoder *encoder,
  				ret = intel_hdmi_reset_link(encoder, &ctx);
  			drm_WARN_ON(encoder->base.dev, ret);
  		} else {
@@ -44,7 +45,8 @@ diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/dis
 +			 * downstream HDMI TMDS/SCDC link was reset. Retrain after a
 +			 * short settle window so the PCON re-establishes HDMI output.
 +			 */
-+			if (connector->base.status == connector_status_connected &&
++			if (!intel_dp_is_edp(intel_dp) &&
++			    connector->base.status == connector_status_connected &&
 +			    !dig_port->dp.is_mst &&
 +			    (state == INTEL_HOTPLUG_CHANGED ||
 +			     connector->hotplug_retries == 0) &&
@@ -57,9 +59,10 @@ diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/dis
  	}
  
 diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index 3bdc884..2a1bb94 100644
 --- a/drivers/gpu/drm/i915/display/intel_display_types.h
 +++ b/drivers/gpu/drm/i915/display/intel_display_types.h
-@@ -553,6 +553,9 @@
+@@ -553,6 +553,9 @@ struct intel_connector {
  	 */
  	struct drm_property *dv_converter_property;
  	u8 dv_converter, dv_converter_told;
@@ -70,9 +73,10 @@ diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/dr
  	struct drm_dp_dpcd_ident dv_converter_told_ident;
  	/* Hades: what i915.pcon_hd_audio last did here, as the kernel log told it (intel_dp.c) */
 diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index 12f3fa0..4220de6 100644
 --- a/drivers/gpu/drm/i915/display/intel_dp.c
 +++ b/drivers/gpu/drm/i915/display/intel_dp.c
-@@ -3707,26 +3707,69 @@
+@@ -3707,26 +3707,69 @@ static bool intel_dp_pcon_dv_on_board(struct intel_dp *intel_dp)
  	return intel_bios_encoder_supports_hdmi(dp_to_dig_port(intel_dp)->base.devdata);
  }
  
@@ -150,7 +154,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/disp
  }
  
  static const struct intel_dv_pcon_board *intel_dp_pcon_dv_board(void)
-@@ -3755,15 +3798,17 @@
+@@ -3755,15 +3798,17 @@ static void intel_dp_pcon_dv_update(struct intel_dp *intel_dp, bool connected)
  {
  	struct intel_display *display = to_intel_display(intel_dp);
  	struct intel_connector *connector = intel_dp->attached_connector;
@@ -172,9 +176,26 @@ diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/disp
  		drm_object_property_set_value(&connector->base.base,
  					      connector->dv_converter_property, verdict);
 diff --git a/drivers/gpu/drm/i915/display/intel_dp_link_training.c b/drivers/gpu/drm/i915/display/intel_dp_link_training.c
+index ac1aff6..b0d3a53 100644
 --- a/drivers/gpu/drm/i915/display/intel_dp_link_training.c
 +++ b/drivers/gpu/drm/i915/display/intel_dp_link_training.c
-@@ -2663,6 +2663,23 @@
+@@ -2468,13 +2468,13 @@ intel_dp_read_link_status(struct intel_dp *intel_dp, u8 link_status[DP_LINK_STAT
+ 
+ bool intel_dp_link_training_get_force_retrain(struct intel_dp_link_training *link_training)
+ {
+-	return link_training->force_retrain;
++	return READ_ONCE(link_training->force_retrain);
+ }
+ 
+ static void intel_dp_link_training_set_force_retrain(struct intel_dp_link_training *link_training,
+ 						     bool forced)
+ {
+-	link_training->force_retrain = forced;
++	WRITE_ONCE(link_training->force_retrain, forced);
+ }
+ 
+ static bool
+@@ -2663,6 +2663,23 @@ void intel_dp_check_link_state(struct intel_dp *intel_dp)
  	intel_encoder_link_check_queue_work(encoder, 0);
  }
  
@@ -199,9 +220,10 @@ diff --git a/drivers/gpu/drm/i915/display/intel_dp_link_training.c b/drivers/gpu
  {
  	struct intel_connector *connector = to_intel_connector(data);
 diff --git a/drivers/gpu/drm/i915/display/intel_dp_link_training.h b/drivers/gpu/drm/i915/display/intel_dp_link_training.h
+index 581f236..0811ad8 100644
 --- a/drivers/gpu/drm/i915/display/intel_dp_link_training.h
 +++ b/drivers/gpu/drm/i915/display/intel_dp_link_training.h
-@@ -65,6 +65,7 @@
+@@ -65,6 +65,7 @@ bool intel_dp_link_training_get_force_retrain(struct intel_dp_link_training *lin
  
  void intel_dp_link_check(struct intel_encoder *encoder);
  void intel_dp_check_link_state(struct intel_dp *intel_dp);
@@ -210,9 +232,10 @@ diff --git a/drivers/gpu/drm/i915/display/intel_dp_link_training.h b/drivers/gpu
  void intel_dp_link_training_debugfs_add(struct intel_connector *connector);
  
 diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+index 0cce1d6..a1e5100 100644
 --- a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
 +++ b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
-@@ -111,6 +111,14 @@
+@@ -111,6 +111,14 @@ struct intel_dv_pcon_converter {
  };
  
  static const struct intel_dv_pcon_converter intel_dv_pcon_converters[] = {
@@ -227,10 +250,11 @@ diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/d
  	{ .seen = NULL },
  };
  
-@@ -181,6 +189,25 @@
+@@ -180,6 +188,26 @@ static inline const char *intel_dv_pcon_where(bool vbt_hdmi)
+ 			  "plugged into the port or not in the VBT (an adapter, a USB-C hub or dock; its branch device says it is an HDMI converter)";
  }
  
- /*
++/*
 + * Admit an SST DP-to-HDMI PCON route on TMDS: besides DPCD branch devices
 + * explicitly declaring DP_DS_PORT_TYPE_HDMI, accept misreporting active PCONs
 + * (e.g. Chrontel CH7218 reporting dongle_type=0) that expose an HDMI EDID with
@@ -242,14 +266,14 @@ diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/d
 +					     const u8 *branch_oui,
 +					     bool cec_tunnel)
 +{
-+	bool has_oui = branch_oui && (branch_oui[0] | branch_oui[1] | branch_oui[2]);
++	bool has_oui = branch_oui && (branch_oui[0] | branch_oui[1] | branch_oui[2]) != 0 &&
++		       !(branch_oui[0] == 0xff && branch_oui[1] == 0xff && branch_oui[2] == 0xff);
 +
 +	if (!hdmi_sink || frl)
 +		return false;
 +	return std_branch_hdmi || has_oui || cec_tunnel;
 +}
 +
-+/*
+ /*
   * What the connector says of the converter behind it, from what detect found. route: the sink is
   * an HDMI sink behind a DisplayPort branch device of the HDMI type, and that converter cannot go
-  * to FRL (what the tunnel was seen through is TMDS). listed: the converter is on a list
