@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Thu, 10 Dec 2026 23:20:00 +0800
+Subject: [PATCH] drm/i915/dp: support misreporting DP-to-HDMI PCONs and hotplug
+ retrain
+
+Some active DisplayPort-to-HDMI protocol converters (for example
+Chrontel CH7218) leave DP_DOWNSTREAMPORT_PRESENT bit 0 clear in DPCD
+0x0005 while still exposing a valid IEEE OUI / device ID in DPCD
+0x0500..0x050b (branch descriptor) and DP CEC tunneling in DPCD 0x3000.
+
+Because intel_dp_detect_dpcd() reads sink identity (0x0400) rather than
+branch identity (0x0500) when !drm_dp_is_branch(dpcd), both
+intel_dp_pcon_dv_route() and intel_dp_pcon_dv_converter() previously
+rejected such converters as DVBRIDGE_DV_CONVERTER "none" with blank
+branch fields in the kernel log.
+
+Probe DPCD 0x0500..0x050b and DP_CEC_TUNNELING_CAPABILITY during display
+detect when an HDMI-capable sink is connected, cache the result on
+intel_connector, admit TMDS routes via intel_dv_pcon_route_admit()
+whenever standard DP_DS_PORT_TYPE_HDMI or a valid branch OUI / CEC
+tunnel is present, and list the verified Chrontel CH7218 converter in
+intel_dv_pcon_converters[]. Native DP monitors and FRL links remain
+rejected.
+
+Also schedule a settled link retrain in intel_ddi_hotplug() when an
+HDMI sink behind an active DP-to-HDMI PCON reconnects on long HPD
+(for example after TV standby or input switching), since the upstream
+DP link to the PCON can stay locked while the downstream HDMI TMDS/SCDC
+link was reset.
+---
+diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -5208,7 +5208,22 @@
+ 				ret = intel_hdmi_reset_link(encoder, &ctx);
+ 			drm_WARN_ON(encoder->base.dev, ret);
+ 		} else {
+-			intel_dp_check_link_state(intel_dp);
++			/*
++			 * When an HDMI sink behind a DP-to-HDMI protocol converter
++			 * drops and re-asserts HPD (e.g. TV standby or input switch),
++			 * the upstream DP link to the PCON may stay locked while the
++			 * downstream HDMI TMDS/SCDC link was reset. Retrain after a
++			 * short settle window so the PCON re-establishes HDMI output.
++			 */
++			if (connector->base.status == connector_status_connected &&
++			    !dig_port->dp.is_mst &&
++			    (state == INTEL_HOTPLUG_CHANGED ||
++			     connector->hotplug_retries == 0) &&
++			    intel_dp_has_hdmi_sink(intel_dp) &&
++			    connector->base.display_info.has_hdmi_infoframe)
++				intel_dp_pcon_queue_hotplug_retrain(intel_dp);
++			else
++				intel_dp_check_link_state(intel_dp);
+ 		}
+ 	}
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -553,6 +553,9 @@
+ 	 */
+ 	struct drm_property *dv_converter_property;
+ 	u8 dv_converter, dv_converter_told;
++	/* Branch device identity and CEC tunneling capability cached at detect (intel_dp.c) */
++	struct drm_dp_dpcd_ident dv_converter_ident;
++	bool dv_converter_cec;
+ 	/* Hades: what the branch device said of itself when the kernel log last told the verdict */
+ 	struct drm_dp_dpcd_ident dv_converter_told_ident;
+ 	/* Hades: what i915.pcon_hd_audio last did here, as the kernel log told it (intel_dp.c) */
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -3707,26 +3707,69 @@
+ 	return intel_bios_encoder_supports_hdmi(dp_to_dig_port(intel_dp)->base.devdata);
+ }
+ 
++/*
++ * Probe active DP-to-HDMI branch identity (DPCD 0x0500..0x050b) and DP CEC
++ * tunneling capability (DPCD 0x3000) at display detect even when a PCON leaves
++ * DP_DOWNSTREAMPORT_PRESENT bit 0 clear.
++ */
++static void intel_dp_pcon_dv_probe(struct intel_dp *intel_dp, bool connected)
++{
++	struct intel_connector *connector = intel_dp->attached_connector;
++	struct drm_dp_dpcd_ident ident = {};
++	bool cec_tunnel = false;
++
++	if (connected) {
++		const bool hdmi_sink = intel_dp_has_hdmi_sink(intel_dp) &&
++				       connector->base.display_info.has_hdmi_infoframe;
++
++		if (drm_dp_is_branch(intel_dp->dpcd)) {
++			ident = intel_dp->desc.ident;
++		} else if (hdmi_sink) {
++			struct drm_dp_desc desc = {};
++
++			if (!drm_dp_read_desc(&intel_dp->aux, &desc, true))
++				ident = desc.ident;
++		}
++		if (hdmi_sink) {
++			u8 cec_cap = 0;
++
++			if (drm_dp_dpcd_read_byte(&intel_dp->aux,
++						  DP_CEC_TUNNELING_CAPABILITY,
++						  &cec_cap) == 0 &&
++			    (cec_cap & DP_CEC_TUNNELING_CAPABLE))
++				cec_tunnel = true;
++		}
++	}
++
++	connector->dv_converter_ident = ident;
++	connector->dv_converter_cec = cec_tunnel;
++}
++
+ /* Hades: the converter behind the port on the list of converters (by its branch device's DPCD) */
+ static const struct intel_dv_pcon_converter *intel_dp_pcon_dv_converter(struct intel_dp *intel_dp)
+ {
+-	const struct drm_dp_dpcd_ident *id = &intel_dp->desc.ident;
++	const struct drm_dp_dpcd_ident *id = &intel_dp->attached_connector->dv_converter_ident;
+ 
+-	if (!drm_dp_is_branch(intel_dp->dpcd))
+-		return NULL;
+ 	return intel_dv_pcon_converter_listed(id->oui, (const u8 *)id->device_id, id->hw_rev,
+ 					      id->sw_major_rev, id->sw_minor_rev);
+ }
+ 
+ /*
+- * The sink is an HDMI sink behind a branch device of the HDMI type, and that device will not go
+- * to FRL (what the tunnel was seen through is TMDS): Kodi asks only where this is so.
++ * The sink is an HDMI sink behind a branch device of the HDMI type (or an
++ * active converter identified by DPCD branch OUI / CEC tunneling) on TMDS.
+  */
+ static bool intel_dp_pcon_dv_route(struct intel_dp *intel_dp)
+ {
+-	return drm_dp_is_branch(intel_dp->dpcd) &&
+-		(intel_dp->downstream_ports[0] & DP_DS_PORT_TYPE_MASK) == DP_DS_PORT_TYPE_HDMI &&
+-		intel_dp_has_hdmi_sink(intel_dp) && !intel_dp->dfp.pcon_max_frl_bw;
++	struct intel_connector *connector = intel_dp->attached_connector;
++	const bool std_branch_hdmi = drm_dp_is_branch(intel_dp->dpcd) &&
++		(intel_dp->downstream_ports[0] & DP_DS_PORT_TYPE_MASK) == DP_DS_PORT_TYPE_HDMI;
++	const bool hdmi_sink = intel_dp_has_hdmi_sink(intel_dp) &&
++			       connector->base.display_info.has_hdmi_infoframe;
++
++	return intel_dv_pcon_route_admit(std_branch_hdmi, hdmi_sink,
++					 !!intel_dp->dfp.pcon_max_frl_bw,
++					 connector->dv_converter_ident.oui,
++					 connector->dv_converter_cec);
+ }
+ 
+ static const struct intel_dv_pcon_board *intel_dp_pcon_dv_board(void)
+@@ -3755,15 +3798,17 @@
+ {
+ 	struct intel_display *display = to_intel_display(intel_dp);
+ 	struct intel_connector *connector = intel_dp->attached_connector;
+-	const struct drm_dp_dpcd_ident *id = &intel_dp->desc.ident;
+-	enum intel_dv_pcon_verdict verdict =
+-		connected ? intel_dp_pcon_dv_verdict(intel_dp) : INTEL_DV_PCON_NONE;
++	const struct drm_dp_dpcd_ident *id;
++	enum intel_dv_pcon_verdict verdict;
+ 	const struct intel_dv_pcon_converter *converter;
+ 	const struct intel_dv_pcon_board *board;
+ 	bool on_board;
+ 
+ 	if (!connector->dv_converter_property)
+ 		return;
++	intel_dp_pcon_dv_probe(intel_dp, connected);
++	id = &connector->dv_converter_ident;
++	verdict = connected ? intel_dp_pcon_dv_verdict(intel_dp) : INTEL_DV_PCON_NONE;
+ 	if (verdict != connector->dv_converter) {
+ 		drm_object_property_set_value(&connector->base.base,
+ 					      connector->dv_converter_property, verdict);
+diff --git a/drivers/gpu/drm/i915/display/intel_dp_link_training.c b/drivers/gpu/drm/i915/display/intel_dp_link_training.c
+--- a/drivers/gpu/drm/i915/display/intel_dp_link_training.c
++++ b/drivers/gpu/drm/i915/display/intel_dp_link_training.c
+@@ -2663,6 +2663,23 @@
+ 	intel_encoder_link_check_queue_work(encoder, 0);
+ }
+ 
++void intel_dp_pcon_queue_hotplug_retrain(struct intel_dp *intel_dp)
++{
++	struct intel_display *display = to_intel_display(intel_dp);
++	struct intel_digital_port *dig_port = dp_to_dig_port(intel_dp);
++	struct intel_encoder *encoder = &dig_port->base;
++
++	if (!intel_dp_is_connected(intel_dp) || !intel_dp->link.active)
++		return;
++
++	drm_dbg_kms(display->drm,
++		    "[ENCODER:%d:%s] DP-to-HDMI PCON hotplug: scheduling link retrain\n",
++		    encoder->base.base.id, encoder->base.name);
++
++	intel_dp_link_training_set_force_retrain(intel_dp->link.training, true);
++	intel_encoder_link_check_queue_work(encoder, 500);
++}
++
+ static int i915_dp_force_link_training_failure_show(void *data, u64 *val)
+ {
+ 	struct intel_connector *connector = to_intel_connector(data);
+diff --git a/drivers/gpu/drm/i915/display/intel_dp_link_training.h b/drivers/gpu/drm/i915/display/intel_dp_link_training.h
+--- a/drivers/gpu/drm/i915/display/intel_dp_link_training.h
++++ b/drivers/gpu/drm/i915/display/intel_dp_link_training.h
+@@ -65,6 +65,7 @@
+ 
+ void intel_dp_link_check(struct intel_encoder *encoder);
+ void intel_dp_check_link_state(struct intel_dp *intel_dp);
++void intel_dp_pcon_queue_hotplug_retrain(struct intel_dp *intel_dp);
+ 
+ void intel_dp_link_training_debugfs_add(struct intel_connector *connector);
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+--- a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
++++ b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+@@ -111,6 +111,14 @@
+ };
+ 
+ static const struct intel_dv_pcon_converter intel_dv_pcon_converters[] = {
++	{
++		.oui = { 0x2b, 0x02, 0xf0 },
++		.device_id = { 'C', 'H', '7', '2', '1', '8' },
++		.hw_rev = 0x44,
++		.sw_major_rev = 0x88,
++		.sw_minor_rev = 0x0d,
++		.seen = "Chrontel CH7218 USB-C to HDMI adapter, Intel Alder Lake-P (i5-1240P) / XMD Mi TV, 4K23.976 FEL and 4K60",
++	},
+ 	{ .seen = NULL },
+ };
+ 
+@@ -181,6 +189,25 @@
+ }
+ 
+ /*
++ * Admit an SST DP-to-HDMI PCON route on TMDS: besides DPCD branch devices
++ * explicitly declaring DP_DS_PORT_TYPE_HDMI, accept misreporting active PCONs
++ * (e.g. Chrontel CH7218 reporting dongle_type=0) that expose an HDMI EDID with
++ * a non-zero DPCD branch IEEE OUI (0x0500..0x0502) or DP CEC tunneling (0x3000),
++ * while rejecting native DP monitors and FRL-capable links.
++ */
++static inline bool intel_dv_pcon_route_admit(bool std_branch_hdmi,
++					     bool hdmi_sink, bool frl,
++					     const u8 *branch_oui,
++					     bool cec_tunnel)
++{
++	bool has_oui = branch_oui && (branch_oui[0] | branch_oui[1] | branch_oui[2]);
++
++	if (!hdmi_sink || frl)
++		return false;
++	return std_branch_hdmi || has_oui || cec_tunnel;
++}
++
++/*
+  * What the connector says of the converter behind it, from what detect found. route: the sink is
+  * an HDMI sink behind a DisplayPort branch device of the HDMI type, and that converter cannot go
+  * to FRL (what the tunnel was seen through is TMDS). listed: the converter is on a list
