@@ -583,7 +583,7 @@ index 6e97fa0..adf23b9 100644
  };
  
  /* first: lines in place of the first line of the source, its #version. quiet: a shader that does
-@@ -91,6 +96,97 @@ static bool make_objects(GLuint *vao, GLuint *sampler)
+@@ -91,6 +96,101 @@ static bool make_objects(GLuint *vao, GLuint *sampler)
      return made;
  }
  
@@ -652,14 +652,16 @@ index 6e97fa0..adf23b9 100644
 +        const float u2 = u * u;
 +        rows[2][k] = gui_forward_pq((u2 * u2) * peak);
 +    }
-+    GLint unpack_pbo = 0, row_len = 0, skip_pixels = 0, skip_rows = 0;
++    GLint unpack_pbo = 0, unpack_align = 4, row_len = 0, skip_pixels = 0, skip_rows = 0;
 +    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_pbo);
++    glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack_align);
 +    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_len);
 +    glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
 +    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
 +    if (unpack_pbo)
 +        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++    if (unpack_align != 4)
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 +    if (row_len)
 +        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 +    if (skip_pixels)
@@ -668,6 +670,8 @@ index 6e97fa0..adf23b9 100644
 +        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
 +    glBindTexture(GL_TEXTURE_2D, tex);
 +    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1024, 3, GL_RED, GL_FLOAT, rows);
++    if (unpack_align != 4)
++        glPixelStorei(GL_UNPACK_ALIGNMENT, unpack_align);
 +    if (row_len)
 +        glPixelStorei(GL_UNPACK_ROW_LENGTH, row_len);
 +    if (skip_pixels)
@@ -681,7 +685,7 @@ index 6e97fa0..adf23b9 100644
  /* Hades: whether fragment shaders have the quad operations of GL_KHR_shader_subgroup, asked as
   * dvbridge_render.c asks it for the direct way. */
  bool dvbridge_gl_fragment_quad(void)
-@@ -156,8 +252,11 @@ static bool build_program(struct pack_program *p, const char *vertex, const char
+@@ -156,8 +256,11 @@ static bool build_program(struct pack_program *p, const char *vertex, const char
      p->gui = gui ? glGetUniformLocation(p->program, "gui") : -1;
      p->peak = gui ? glGetUniformLocation(p->program, "gui_peak") : -1;
      p->gamma = gui ? glGetUniformLocation(p->program, "gui_gamma") : -1;
@@ -694,7 +698,7 @@ index 6e97fa0..adf23b9 100644
          glDeleteProgram(p->program);
          p->program = 0;
          return false;
-@@ -194,6 +293,13 @@ static struct dvbridge_gl_packer *create_packer(const char *vertex, const char *
+@@ -194,6 +297,13 @@ static struct dvbridge_gl_packer *create_packer(const char *vertex, const char *
       * libplacebo. */
      if (gui && p->quad && !build_program(&p->gui, vertex, fragment, true, true))
          p->gui.program = 0;
@@ -708,7 +712,7 @@ index 6e97fa0..adf23b9 100644
      dvbridge_gl_drain_errors();
      return p;
  }
-@@ -214,6 +320,7 @@ void dvbridge_gl_packer_destroy(struct dvbridge_gl_packer *p)
+@@ -214,6 +324,7 @@ void dvbridge_gl_packer_destroy(struct dvbridge_gl_packer *p)
  {
      if (!p)
          return;
@@ -716,7 +720,7 @@ index 6e97fa0..adf23b9 100644
      glDeleteVertexArrays(1, &p->vao);
      glDeleteSamplers(1, &p->sampler);
      glDeleteProgram(p->main.program);
-@@ -645,13 +752,27 @@ static bool pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned frameb
+@@ -645,13 +756,27 @@ static bool pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned frameb
                   const struct pack_program *program, unsigned gui, float peak, float gamma);
  
  bool dvbridge_gl_pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned framebuffer,
@@ -747,7 +751,7 @@ index 6e97fa0..adf23b9 100644
  }
  
  bool dvbridge_gl_pack_no_metadata(struct dvbridge_gl_packer *p, unsigned texture,
-@@ -679,8 +800,8 @@ bool dvbridge_gl_pack_no_metadata_gui(struct dvbridge_gl_packer *p, unsigned tex
+@@ -679,8 +804,8 @@ bool dvbridge_gl_pack_no_metadata_gui(struct dvbridge_gl_packer *p, unsigned tex
      if (!dvbridge_gl_packer_gui(p) || !texture || !gui || width != 3840 || height != 2160 ||
          !dvbridge_gl_pack_gui_curve(peak, gamma))
          return false;
@@ -758,7 +762,7 @@ index 6e97fa0..adf23b9 100644
      /* (a GPU that cannot draw it once is not asked again: the GUI is composited over the picture
       * first, as before, from the next frame on) */
      if (!ok) {
-@@ -733,18 +854,29 @@ static bool pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned frameb
+@@ -733,18 +858,29 @@ static bool pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned frameb
      glBindSampler(0, p->sampler);
      glBindTexture(GL_TEXTURE_2D, texture);
      glUniform1i(program->input, 0);

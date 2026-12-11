@@ -1,0 +1,108 @@
+From 0dc14f709d5fef2f092a855e01e9eecd78a99192 Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Fri, 11 Dec 2026 20:18:06 +0800
+Subject: [PATCH] windowing/gbm: support DVBRIDGE_DV_CONVERTER and
+ DVBRIDGE_DUAL_MODE coexistence
+
+When amdgpu DCN exposes both DVBRIDGE_DV_CONVERTER and DVBRIDGE_DUAL_MODE
+on SST DisplayPort connectors, passive DP++ adaptors keep working via
+DVBRIDGE_DUAL_MODE, passive non-HDMI adaptors report their dual-mode
+refusal instead of being shadowed by DVBRIDGE_DV_CONVERTER, and active
+DP-to-HDMI PCONs do not advertise Low-Latency, HDMI 1.4b, or HDR10-tunnel.
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp       |  7 +++++-
+ xbmc/windowing/gbm/drm/DVDualMode.h       | 26 ++++++++++++++++++++++-
+ xbmc/windowing/gbm/drm/OutputHandover.cpp |  9 ++++++--
+ 3 files changed, 38 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index ebb7d4f..5ba33fa 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -2100,7 +2100,12 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+     const auto offer = COutputHandover::ConverterOffer(*connector);
+     // Hades: ... or (amdgpu) no passive dual-mode adaptor that says it is an HDMI one is behind it
+     const auto dual = COutputHandover::DualModeOffer(*connector);
+-    if (offer.applies)
++    if (DV_DUAL_MODE::HasPassiveAdaptor(dual, COutputHandover::DualModeVerdict(*connector)))
++    {
++      code = dual.code;
++      reason = dual.reason;
++    }
++    else if (offer.applies)
+     {
+       code = offer.code;
+       reason = offer.reason;
+diff --git a/xbmc/windowing/gbm/drm/DVDualMode.h b/xbmc/windowing/gbm/drm/DVDualMode.h
+index 4c09724..8b0c81a 100644
+--- a/xbmc/windowing/gbm/drm/DVDualMode.h
++++ b/xbmc/windowing/gbm/drm/DVDualMode.h
+@@ -100,9 +100,33 @@ inline Offer Decide(bool displayPort, const std::optional<uint64_t>& value)
+  */
+ inline bool KernelOffered(bool converterApplies, bool converterOffered, const Offer& dual)
+ {
++  if (dual.applies && dual.offered)
++    return true;
+   if (converterApplies)
+     return converterOffered;
+-  return !dual.applies || dual.offered;
++  return !dual.applies;
++}
++
++/*!
++ * \brief Whether a DisplayPort connector carries an active PCON rather than a passive HDMI adaptor
++ *        (when both DVBRIDGE_DUAL_MODE and DVBRIDGE_DV_CONVERTER exist on amdgpu DCN)
++ */
++inline bool IsActivePcon(const std::optional<uint64_t>& dualMode,
++                         const std::optional<uint64_t>& converterVerdict)
++{
++  if (dualMode && *dualMode == static_cast<uint64_t>(Adaptor::HDMI))
++    return false;
++  return converterVerdict.has_value() && *converterVerdict != 0;
++}
++
++/*!
++ * \brief Whether DVBRIDGE_DUAL_MODE reports a non-NONE passive adaptor whose verdict overrides
++ *        DVBRIDGE_DV_CONVERTER refusal text when both properties coexist on a connector
++ */
++inline bool HasPassiveAdaptor(const Offer& dual, const std::optional<uint64_t>& dualMode)
++{
++  return dual.applies && dualMode.has_value() &&
++         *dualMode != static_cast<uint64_t>(Adaptor::NONE);
+ }
+ 
+ /*!
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.cpp b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+index da8c425..f6167ea 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.cpp
++++ b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+@@ -229,7 +229,9 @@ bool COutputHandover::SupportsLowLatency(CDRMConnector& connector)
+   switch (DriverOf(connector))
+   {
+     case Driver::KMS_PROPERTIES:
+-      return connector.SupportsProperty(KERNEL_LOW_LATENCY);
++      return !DV_DUAL_MODE::IsActivePcon(DualModeVerdict(connector),
++                                         ConverterVerdict(connector)) &&
++             connector.SupportsProperty(KERNEL_LOW_LATENCY);
+     case Driver::NVIDIA_DRM:
+       return connector.SupportsProperty(NVIDIA_LOW_LATENCY);
+     default:
+@@ -240,6 +242,7 @@ bool COutputHandover::SupportsLowLatency(CDRMConnector& connector)
+ bool COutputHandover::SupportsHdr10Tunnel(CDRMConnector& connector)
+ {
+   return DriverOf(connector) == Driver::KMS_PROPERTIES &&
++         !DV_DUAL_MODE::IsActivePcon(DualModeVerdict(connector), ConverterVerdict(connector)) &&
+          connector.SupportsProperty(KERNEL_HDR_TUNNEL);
+ }
+ 
+@@ -248,7 +251,9 @@ bool COutputHandover::SupportsHdmi14b(CDRMConnector& connector)
+   switch (DriverOf(connector))
+   {
+     case Driver::KMS_PROPERTIES:
+-      return connector.SupportsProperty(KERNEL_HDMI14B);
++      return !DV_DUAL_MODE::IsActivePcon(DualModeVerdict(connector),
++                                         ConverterVerdict(connector)) &&
++             connector.SupportsProperty(KERNEL_HDMI14B);
+     case Driver::NVIDIA_DRM:
+       return connector.SupportsProperty(NVIDIA_HDMI14B);
+     default:
