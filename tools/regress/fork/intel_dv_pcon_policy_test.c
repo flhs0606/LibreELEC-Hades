@@ -66,6 +66,10 @@ int main(void)
 					     0x44, 0x88, 0x0d) != NULL);
 	CHECK(intel_dv_pcon_converter_listed(ch7218_oui, ch7218_id,
 					     0x44, 0x88, 0x0e) == NULL);
+	CHECK(intel_dv_pcon_converter_listed(ch7218_oui, ch7218_id,
+					     0x44, 0x70, 0x34) != NULL);
+	CHECK(intel_dv_pcon_converter_listed(ch7218_oui, ch7218_id,
+					     0x44, 0x70, 0x35) == NULL);
 	CHECK(intel_dv_pcon_converter_in(sample_converters, zero_oui, ch7218_id,
 					 0x44, 0x88, 0x0d) == NULL);
 	CHECK(intel_dv_pcon_converter_in(sample_converters, ch7218_oui, ch7218_id,

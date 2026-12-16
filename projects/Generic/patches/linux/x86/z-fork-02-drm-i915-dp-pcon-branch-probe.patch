@@ -299,7 +299,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/d
 index 0cce1d6..a1e5100 100644
 --- a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
 +++ b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
-@@ -111,6 +111,14 @@ struct intel_dv_pcon_converter {
+@@ -111,6 +111,22 @@ struct intel_dv_pcon_converter {
  };
  
  static const struct intel_dv_pcon_converter intel_dv_pcon_converters[] = {
@@ -311,10 +311,18 @@ index 0cce1d6..a1e5100 100644
 +		.sw_minor_rev = 0x0d,
 +		.seen = "Chrontel CH7218 USB-C to HDMI adapter, Intel Alder Lake-P (i5-1240P) / XMD Mi TV, 4K23.976 FEL and 4K60",
 +	},
++	{
++		.oui = { 0x2b, 0x02, 0xf0 },
++		.device_id = { 'C', 'H', '7', '2', '1', '8' },
++		.hw_rev = 0x44,
++		.sw_major_rev = 0x70,
++		.sw_minor_rev = 0x34,
++		.seen = "Chrontel CH7218 DP to HDMI adapter, AMD Radeon 780M (DCN 3.1.4), 4K23.976",
++	},
  	{ .seen = NULL },
  };
  
-@@ -180,6 +188,26 @@ static inline const char *intel_dv_pcon_where(bool vbt_hdmi)
+@@ -180,6 +196,26 @@ static inline const char *intel_dv_pcon_where(bool vbt_hdmi)
  			  "plugged into the port or not in the VBT (an adapter, a USB-C hub or dock; its branch device says it is an HDMI converter)";
  }
  
@@ -341,7 +349,7 @@ index 0cce1d6..a1e5100 100644
  /*
   * What the connector says of the converter behind it, from what detect found. route: the sink is
   * an HDMI sink behind a DisplayPort branch device of the HDMI type, and that converter cannot go
-@@ -222,10 +250,11 @@ static inline bool intel_dv_pcon_takes(enum intel_dv_pcon_verdict v)
+@@ -222,10 +258,11 @@ static inline bool intel_dv_pcon_takes(enum intel_dv_pcon_verdict v)
  	return v != INTEL_DV_PCON_NONE;
  }
  

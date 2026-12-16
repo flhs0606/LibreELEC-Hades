@@ -565,7 +565,7 @@ new file mode 100644
 index 0000000..bc47e57
 --- /dev/null
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_dv_pcon_policy.h
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,266 @@
 +/* SPDX-License-Identifier: MIT */
 +/*
 + * Hades: policy and DisplayPort 1.4 InfoFrame SDP packing for the Dolby Vision
@@ -686,6 +686,14 @@ index 0000000..bc47e57
 +		.sw_major_rev = 0x88,
 +		.sw_minor_rev = 0x0d,
 +		.seen = "Chrontel CH7218 USB-C to HDMI, AMD Radeon 680M (DCN 3.1.2), Xiaomi Mi TV, 4K23.976 and 4K60",
++	},
++	{
++		.oui = { 0x2b, 0x02, 0xf0 },
++		.device_id = { 'C', 'H', '7', '2', '1', '8' },
++		.hw_rev = 0x44,
++		.sw_major_rev = 0x70,
++		.sw_minor_rev = 0x34,
++		.seen = "Chrontel CH7218 DP to HDMI adapter, AMD Radeon 780M (DCN 3.1.4), 4K23.976",
 +	},
 +	{ .seen = NULL },
 +};
