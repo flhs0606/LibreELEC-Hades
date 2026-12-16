@@ -1,0 +1,11 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: avs3a
+Description: Audio Vivid (AVS3-P3) floating-point decoder and ITU-R BS.2051 3D renderer
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lavs3a
+Libs.private: -lm -lstdc++
+Cflags: -I${includedir}

@@ -1,0 +1,4 @@
+#pragma once
+#define RENDER_VERSION_MAJOR 0
+#define RENDER_VERSION_MINOR 1
+#define RENDER_VERSION_PATCH 0
