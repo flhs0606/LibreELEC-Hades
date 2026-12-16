@@ -1,0 +1,15 @@
+[Unit]
+Description=DTS:X Profile 2 & Lossless DTS-HD MA / DTS:X XLL Transcode Bridge
+After=storage.mount
+Before=kodi.service
+ConditionPathExists=/storage/.config/dtsx/libHwAudio_dtsx.so
+
+[Service]
+Type=simple
+Environment=LD_LIBRARY_PATH=/usr/lib/dtsx-bridge/arm64/lib
+ExecStart=/usr/bin/qemu-aarch64 -L /usr/lib/dtsx-bridge/arm64 /usr/lib/dtsx-bridge/arm64/bin/dtsx_worker64 /storage/.config/dtsx/libHwAudio_dtsx.so
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

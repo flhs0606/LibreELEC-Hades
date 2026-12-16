@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch for user-supplied libHwAudio_dtsx.so (64-bit AArch64)
+After=storage.mount
+
+[Path]
+PathExists=/storage/.config/dtsx/libHwAudio_dtsx.so
+PathChanged=/storage/.config/dtsx/libHwAudio_dtsx.so
+Unit=dtsx-bridge.service
+
+[Install]
+WantedBy=multi-user.target
