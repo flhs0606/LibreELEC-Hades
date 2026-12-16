@@ -126,6 +126,11 @@ if [ "${TARGET_ARCH}" = "x86_64" -o "${TARGET_ARCH}" = "aarch64" ]; then
   PKG_DEPENDS_TARGET+=" davs2 uavs3d"
   PKG_NEED_UNPACK+=" $(get_pkg_directory davs2) $(get_pkg_directory uavs3d)"
   PKG_FFMPEG_AVS="--enable-libdavs2 --enable-libuavs3d"
+  if [ "${PROJECT}" = "Generic" -a "${TARGET_ARCH}" = "x86_64" ]; then
+    PKG_DEPENDS_TARGET+=" libavs3a"
+    PKG_NEED_UNPACK+=" $(get_pkg_directory libavs3a)"
+    PKG_FFMPEG_AVS+=" --enable-libavs3a"
+  fi
 else
   PKG_FFMPEG_AVS="--disable-libdavs2 --disable-libuavs3d"
 fi
