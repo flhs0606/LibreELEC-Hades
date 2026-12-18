@@ -45,7 +45,7 @@ configure_package() {
   get_graphicdrivers
 
   if [ "${TARGET_ARCH}" = "x86_64" ]; then
-    PKG_DEPENDS_TARGET+=" pciutils"
+    PKG_DEPENDS_TARGET+=" pciutils dtsx-bridge"
   fi
 
   PKG_DEPENDS_TARGET+=" dbus"

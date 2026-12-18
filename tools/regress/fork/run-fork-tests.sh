@@ -48,6 +48,14 @@ EOF
     -I"$KODI_DIR/xbmc/windowing/gbm/drm" \
     "$SELF_DIR/dv_pcon_dual_mode_test.cpp" -o "$TMP/dv_pcon_dual_mode_test"
   "$TMP/dv_pcon_dual_mode_test"
+
+  echo "=== Running DTS:X & DTS-HD MA transcode policy host tests ==="
+  g++ -std=c++20 -O2 -Wall -Wextra -Wshadow -Werror -DKODI_DTSX_STANDALONE_TEST \
+    -I"$KODI_DIR/xbmc/cores/AudioEngine/Utils" \
+    "$SELF_DIR/dtsx_transcode_policy_test.cpp" \
+    "$KODI_DIR/xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.cpp" \
+    -o "$TMP/dtsx_transcode_policy_test"
+  "$TMP/dtsx_transcode_policy_test"
 else
   echo "SKIP: kodi not unpacked (run ./scripts/unpack kodi)"
 fi
