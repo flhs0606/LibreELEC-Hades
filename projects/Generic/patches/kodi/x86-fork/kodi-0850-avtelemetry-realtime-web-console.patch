@@ -17,23 +17,23 @@ Zero-idle-cost telemetry probe for x86_64 (Intel/AMD/NVIDIA) with dual-track vid
  .../VideoRenderers/LinuxRendererGLES.cpp      |   61 +
  .../VideoRenderers/LinuxRendererGLES.h        |    3 +
  xbmc/utils/CMakeLists.txt                     |   15 +
- .../utils/avtelemetry/AVTelemetryAudioDSP.cpp |  771 ++++++++
- xbmc/utils/avtelemetry/AVTelemetryAudioDSP.h  |  141 ++
- .../avtelemetry/AVTelemetryHttpServer.cpp     |  391 ++++
- .../utils/avtelemetry/AVTelemetryHttpServer.h |   59 +
- xbmc/utils/avtelemetry/AVTelemetryMath.cpp    | 1651 +++++++++++++++++
- xbmc/utils/avtelemetry/AVTelemetryMath.h      |  203 ++
- xbmc/utils/avtelemetry/AVTelemetryService.cpp |  954 ++++++++++
- xbmc/utils/avtelemetry/AVTelemetryService.h   |  209 +++
+ .../utils/avtelemetry/AVTelemetryAudioDSP.cpp |  784 ++++++++
+ xbmc/utils/avtelemetry/AVTelemetryAudioDSP.h  |  142 ++
+ .../avtelemetry/AVTelemetryHttpServer.cpp     |  512 ++++
+ .../utils/avtelemetry/AVTelemetryHttpServer.h |   73 +
+ xbmc/utils/avtelemetry/AVTelemetryMath.cpp    | 1766 +++++++++++++++++
+ xbmc/utils/avtelemetry/AVTelemetryMath.h      |  215 ++
+ xbmc/utils/avtelemetry/AVTelemetryService.cpp |  966 ++++++++++
+ xbmc/utils/avtelemetry/AVTelemetryService.h   |  211 +++
  xbmc/utils/avtelemetry/AVTelemetrySystem.cpp  |  466 +++++
  xbmc/utils/avtelemetry/AVTelemetrySystem.h    |   62 +
- xbmc/utils/avtelemetry/AVTelemetryTypes.h     |  266 +++
+ xbmc/utils/avtelemetry/AVTelemetryTypes.h     |  267 +++
  xbmc/utils/avtelemetry/AVTelemetryVideoGL.cpp |  918 +++++++++
  xbmc/utils/avtelemetry/AVTelemetryVideoGL.h   |  184 ++
- xbmc/utils/avtelemetry/AVTelemetryWebUI.h     | 1242 +++++++++++++
+ xbmc/utils/avtelemetry/AVTelemetryWebUI.h     | 1313 +++++++++++++
  .../windowing/gbm/WinSystemGbmGLESContext.cpp |  146 ++
  xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   12 +
- 27 files changed, 7935 insertions(+)
+ 27 files changed, 8297 insertions(+)
  create mode 100644 xbmc/utils/avtelemetry/AVTelemetryAudioDSP.cpp
  create mode 100644 xbmc/utils/avtelemetry/AVTelemetryAudioDSP.h
  create mode 100644 xbmc/utils/avtelemetry/AVTelemetryHttpServer.cpp
@@ -581,10 +581,10 @@ index 3e1ac8b..461f4da 100644
                        BufferObjectFactory.cpp)
 diff --git a/xbmc/utils/avtelemetry/AVTelemetryAudioDSP.cpp b/xbmc/utils/avtelemetry/AVTelemetryAudioDSP.cpp
 new file mode 100644
-index 0000000..60ed468
+index 0000000..a10bcb1
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryAudioDSP.cpp
-@@ -0,0 +1,771 @@
+@@ -0,0 +1,784 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -1181,8 +1181,10 @@ index 0000000..60ed468
 +                                                int& outLfeIndex,
 +                                                std::array<std::string, kMaxChannels>& outNames,
 +                                                std::array<float, kMaxChannels>& outWeights,
-+                                                double& outPtsSec)
++                                                double& outPtsSec,
++                                                int& outFilledSamples)
 +{
++  outFilledSamples = 0;
 +  if (m_ring.empty())
 +    return false;
 +
@@ -1227,7 +1229,8 @@ index 0000000..60ed468
 +    remaining -= take;
 +  }
 +
-+  return (windowSamples - remaining) >= 512;
++  outFilledSamples = windowSamples - remaining;
++  return outFilledSamples >= 512;
 +}
 +
 +void CAVTelemetryAudioDSP::WorkerLoop()
@@ -1334,20 +1337,30 @@ index 0000000..60ed468
 +      int nCh = 0;
 +      int sr = 0;
 +      int lfeIdx = -1;
++      int filledSamples = 0;
 +      double slicePts = -1.0;
 +      std::array<std::string, kMaxChannels> names;
 +      std::array<float, kMaxChannels> weights;
 +      const double targetPts = m_streamClockSec.load(std::memory_order_relaxed);
-+      if (ExtractWindowAtPts(targetPts, MATH::CAudioFrameAnalyzer::kFftSize, winBuf, nCh, sr,
-+                               lfeIdx, names, weights, slicePts))
++      if (ExtractWindowAtPts(targetPts, MATH::CAudioFrameAnalyzer::kSubBassFftSize, winBuf, nCh, sr,
++                               lfeIdx, names, weights, slicePts, filledSamples))
 +      {
 +        const float* ptrs[kMaxChannels]{};
++        int winSamples = MATH::CAudioFrameAnalyzer::kSubBassFftSize;
++        int ptrOffset = 0;
++        if (filledSamples < MATH::CAudioFrameAnalyzer::kSubBassFftSize)
++        {
++          // Before 0.34s of audio is buffered, analyze the newest 4096-sample tail so
++          // Hann windowing is never weighted across leading zero-padding.
++          winSamples = MATH::CAudioFrameAnalyzer::kFftSize;
++          ptrOffset = MATH::CAudioFrameAnalyzer::kSubBassFftSize - winSamples;
++        }
 +        for (int c = 0; c < nCh; ++c)
-+          ptrs[c] = winBuf[c].data();
++          ptrs[c] = winBuf[c].data() + ptrOffset;
 +
 +        AudioFrameMetrics metrics;
-+        m_analyzer.AnalyzeWindow(ptrs, nCh, MATH::CAudioFrameAnalyzer::kFftSize, sr, lfeIdx, names,
-+                                 weights, slicePts, passthrough ? "Shadow" : "PCM", metrics);
++        m_analyzer.AnalyzeWindow(ptrs, nCh, winSamples, sr, lfeIdx, names, weights, slicePts,
++                                 passthrough ? "Shadow" : "PCM", metrics);
 +        if (metrics.valid && m_onFrame)
 +          m_onFrame(metrics, m_movieTimeSec.load(std::memory_order_relaxed));
 +      }
@@ -1358,10 +1371,10 @@ index 0000000..60ed468
 +} // namespace KODI::UTILS::AVTELEMETRY
 diff --git a/xbmc/utils/avtelemetry/AVTelemetryAudioDSP.h b/xbmc/utils/avtelemetry/AVTelemetryAudioDSP.h
 new file mode 100644
-index 0000000..5da040a
+index 0000000..8bb59fb
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryAudioDSP.h
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,142 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -1458,7 +1471,8 @@ index 0000000..5da040a
 +                          int& outLfeIndex,
 +                          std::array<std::string, kMaxChannels>& outNames,
 +                          std::array<float, kMaxChannels>& outWeights,
-+                          double& outPtsSec);
++                          double& outPtsSec,
++                          int& outFilledSamples);
 +
 +  FrameCallback m_onFrame;
 +  std::thread m_worker;
@@ -1505,10 +1519,10 @@ index 0000000..5da040a
 +} // namespace KODI::UTILS::AVTELEMETRY
 diff --git a/xbmc/utils/avtelemetry/AVTelemetryHttpServer.cpp b/xbmc/utils/avtelemetry/AVTelemetryHttpServer.cpp
 new file mode 100644
-index 0000000..a3f11b5
+index 0000000..4b5ef3c
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryHttpServer.cpp
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,512 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -1526,6 +1540,7 @@ index 0000000..a3f11b5
 +#include <arpa/inet.h>
 +#include <cerrno>
 +#include <chrono>
++#include <cstddef>
 +#include <cstring>
 +#include <fcntl.h>
 +#include <netinet/in.h>
@@ -1619,7 +1634,7 @@ index 0000000..a3f11b5
 +  if (m_thread.joinable())
 +    m_thread.join();
 +
-+  CloseAllSseClients();
++  CloseAllClients();
 +  if (m_listenFd >= 0)
 +  {
 +    close(m_listenFd);
@@ -1635,8 +1650,14 @@ index 0000000..a3f11b5
 +  }
 +}
 +
-+void CAVTelemetryHttpServer::CloseAllSseClients()
++void CAVTelemetryHttpServer::CloseAllClients()
 +{
++  for (auto& c : m_httpClients)
++  {
++    if (c.fd >= 0)
++      close(c.fd);
++  }
++  m_httpClients.clear();
 +  for (auto& c : m_sseClients)
 +  {
 +    if (c.fd >= 0)
@@ -1648,38 +1669,11 @@ index 0000000..a3f11b5
 +  m_sseClients.clear();
 +}
 +
-+bool CAVTelemetryHttpServer::SendAll(int fd, const char* data, size_t len)
-+{
-+  size_t sent = 0;
-+  int retries = 0;
-+  while (sent < len)
-+  {
-+    const ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-+    if (n > 0)
-+    {
-+      sent += static_cast<size_t>(n);
-+      retries = 0;
-+      continue;
-+    }
-+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-+    {
-+      if (++retries > 25)
-+        return false;
-+      pollfd pfd{fd, POLLOUT, 0};
-+      poll(&pfd, 1, 10);
-+      continue;
-+    }
-+    return false;
-+  }
-+  return true;
-+}
-+
-+void CAVTelemetryHttpServer::SendResponse(int fd,
-+                                          int statusCode,
-+                                          const char* statusText,
-+                                          const char* contentType,
-+                                          const std::string& body,
-+                                          const char* extraHeaders)
++std::string CAVTelemetryHttpServer::BuildHttpResponse(int statusCode,
++                                                      const char* statusText,
++                                                      const char* contentType,
++                                                      const std::string& body,
++                                                      const char* extraHeaders) const
 +{
 +  std::string hdr = "HTTP/1.1 " + std::to_string(statusCode) + " " + statusText + "\r\n";
 +  hdr += "Content-Type: " + std::string(contentType) + "\r\n";
@@ -1690,131 +1684,148 @@ index 0000000..a3f11b5
 +  if (extraHeaders)
 +    hdr += extraHeaders;
 +  hdr += "\r\n";
-+
-+  if (SendAll(fd, hdr.data(), hdr.size()) && !body.empty())
-+    SendAll(fd, body.data(), body.size());
++  if (!body.empty())
++    hdr += body;
++  return hdr;
 +}
 +
-+void CAVTelemetryHttpServer::HandleHttpRequest(int clientFd)
++bool CAVTelemetryHttpServer::FlushNonBlocking(int fd, std::string& buf, size_t& offset)
 +{
-+  // Wait briefly for HTTP request headers
-+  pollfd pfd{clientFd, POLLIN, 0};
-+  if (poll(&pfd, 1, 200) <= 0)
++  while (offset < buf.size())
 +  {
-+    close(clientFd);
-+    return;
++    const ssize_t n = send(fd, buf.data() + offset, buf.size() - offset, MSG_NOSIGNAL | MSG_DONTWAIT);
++    if (n > 0)
++    {
++      offset += static_cast<size_t>(n);
++      continue;
++    }
++    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
++      return true;
++    return false;
++  }
++  buf.clear();
++  offset = 0;
++  return true;
++}
++
++bool CAVTelemetryHttpServer::ProcessHttpClient(PendingHttpClient& client)
++{
++  char tmp[2048];
++  for (;;)
++  {
++    const ssize_t n = recv(client.fd, tmp, sizeof(tmp), MSG_DONTWAIT);
++    if (n > 0)
++    {
++      if (client.reqBuf.size() + static_cast<size_t>(n) > 8192)
++        return false;
++      client.reqBuf.append(tmp, static_cast<size_t>(n));
++      client.lastActivity = std::chrono::steady_clock::now();
++      continue;
++    }
++    if (n == 0)
++      return false;
++    if (errno == EAGAIN || errno == EWOULDBLOCK)
++      break;
++    return false;
 +  }
 +
-+  char buf[2048];
-+  const ssize_t n = recv(clientFd, buf, sizeof(buf) - 1, 0);
-+  if (n <= 0)
++  // Wait until full HTTP request headers arrive (or request line + LF for minimal clients)
++  if (client.reqBuf.find("\r\n\r\n") == std::string::npos &&
++      client.reqBuf.find("\n\n") == std::string::npos)
 +  {
-+    close(clientFd);
-+    return;
++    return true;
 +  }
-+  buf[n] = '\0';
 +
-+  std::string req(buf, static_cast<size_t>(n));
-+  const size_t sp1 = req.find(' ');
-+  const size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
++  const size_t sp1 = client.reqBuf.find(' ');
++  const size_t sp2 = (sp1 != std::string::npos) ? client.reqBuf.find(' ', sp1 + 1) : std::string::npos;
 +  if (sp1 == std::string::npos || sp2 == std::string::npos)
-+  {
-+    close(clientFd);
-+    return;
-+  }
++    return false;
 +
-+  const std::string method = req.substr(0, sp1);
-+  std::string path = req.substr(sp1 + 1, sp2 - sp1 - 1);
++  const std::string method = client.reqBuf.substr(0, sp1);
++  std::string path = client.reqBuf.substr(sp1 + 1, sp2 - sp1 - 1);
 +  const size_t q = path.find('?');
 +  if (q != std::string::npos)
 +    path = path.substr(0, q);
-+
-+  if (method == "OPTIONS")
-+  {
-+    SendResponse(clientFd, 204, "No Content", "text/plain", "",
-+                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-+    close(clientFd);
-+    return;
-+  }
-+
-+  if (method == "GET" && (path == "/" || path == "/index.html"))
-+  {
-+    SendResponse(clientFd, 200, "OK", "text/html; charset=utf-8",
-+                 std::string(kWebUiHtml, sizeof(kWebUiHtml) - 1));
-+    close(clientFd);
-+    return;
-+  }
-+
-+  if (method == "GET" && path == "/api/snapshot")
-+  {
-+    SendResponse(clientFd, 200, "OK", "application/json; charset=utf-8",
-+                 m_service.GetSnapshotJson());
-+    close(clientFd);
-+    return;
-+  }
-+
-+  if (method == "GET" && path == "/api/timeline")
-+  {
-+    SendResponse(clientFd, 200, "OK", "application/json; charset=utf-8",
-+                 m_service.GetTimelineJson(720));
-+    close(clientFd);
-+    return;
-+  }
-+
-+  if (method == "GET" && path == "/api/export")
-+  {
-+    SendResponse(clientFd, 200, "OK", "application/json; charset=utf-8",
-+                 m_service.GetExportReportJson(),
-+                 "Content-Disposition: attachment; filename=\"hades-av-report.json\"\r\n");
-+    close(clientFd);
-+    return;
-+  }
-+
-+  if (method == "POST" && path == "/api/reset")
-+  {
-+    m_service.ResetMovieStats();
-+    SendResponse(clientFd, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true}");
-+    close(clientFd);
-+    return;
-+  }
++  client.reqBuf.clear();
 +
 +  if (method == "GET" && path == "/api/stream")
 +  {
-+    SetNoDelay(clientFd);
-+    const char* sseHdr =
++    if (m_sseClients.size() >= 16)
++    {
++      client.respBuf = BuildHttpResponse(503, "Service Unavailable", "text/plain", "Too many clients");
++      client.respOffset = 0;
++      if (!FlushNonBlocking(client.fd, client.respBuf, client.respOffset))
++        return false;
++      return client.respOffset < client.respBuf.size();
++    }
++
++    SetNoDelay(client.fd);
++    static constexpr const char kSseHdr[] =
 +        "HTTP/1.1 200 OK\r\n"
 +        "Content-Type: text/event-stream; charset=utf-8\r\n"
 +        "Cache-Control: no-cache, no-store\r\n"
 +        "Access-Control-Allow-Origin: *\r\n"
 +        "X-Accel-Buffering: no\r\n"
 +        "Connection: keep-alive\r\n\r\n";
-+    if (!SendAll(clientFd, sseHdr, std::strlen(sseHdr)))
-+    {
-+      close(clientFd);
-+      return;
-+    }
 +
-+    // Cap concurrent SSE clients to prevent runaway fan-out
-+    if (m_sseClients.size() >= 16)
-+    {
-+      close(clientFd);
-+      return;
-+    }
++    SseClient sse;
++    sse.fd = client.fd;
++    sse.lastSendOk = std::chrono::steady_clock::now();
++    sse.outBuf = kSseHdr;
++    sse.outBuf += "data: ";
++    sse.outBuf += m_service.GetSnapshotJson();
++    sse.outBuf += "\n\n";
++    if (!FlushNonBlocking(sse.fd, sse.outBuf, sse.outOffset))
++      return false;
 +
++    // Ownership of client.fd transferred to m_sseClients
++    client.fd = -1;
 +    m_service.AddClient();
-+    m_sseClients.push_back(SseClient{clientFd});
-+    const std::string initMsg = "data: " + m_service.GetSnapshotJson() + "\n\n";
-+    if (!SendAll(clientFd, initMsg.data(), initMsg.size()))
-+    {
-+      close(clientFd);
-+      m_sseClients.pop_back();
-+      m_service.RemoveClient();
-+    }
-+    return;
++    m_sseClients.push_back(std::move(sse));
++    return false;
 +  }
 +
-+  SendResponse(clientFd, 404, "Not Found", "text/plain", "Not Found");
-+  close(clientFd);
++  if (method == "OPTIONS")
++  {
++    client.respBuf = BuildHttpResponse(204, "No Content", "text/plain", "",
++                                       "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
++  }
++  else if (method == "GET" && (path == "/" || path == "/index.html"))
++  {
++    client.respBuf = BuildHttpResponse(200, "OK", "text/html; charset=utf-8",
++                                       std::string(kWebUiHtml, sizeof(kWebUiHtml) - 1));
++  }
++  else if (method == "GET" && path == "/api/snapshot")
++  {
++    client.respBuf = BuildHttpResponse(200, "OK", "application/json; charset=utf-8",
++                                       m_service.GetSnapshotJson());
++  }
++  else if (method == "GET" && path == "/api/timeline")
++  {
++    client.respBuf = BuildHttpResponse(200, "OK", "application/json; charset=utf-8",
++                                       m_service.GetTimelineJson(720));
++  }
++  else if (method == "GET" && path == "/api/export")
++  {
++    client.respBuf = BuildHttpResponse(
++        200, "OK", "application/json; charset=utf-8", m_service.GetExportReportJson(),
++        "Content-Disposition: attachment; filename=\"hades-av-report.json\"\r\n");
++  }
++  else if (method == "POST" && path == "/api/reset")
++  {
++    m_service.ResetMovieStats();
++    client.respBuf = BuildHttpResponse(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}");
++  }
++  else
++  {
++    client.respBuf = BuildHttpResponse(404, "Not Found", "text/plain", "Not Found");
++  }
++
++  client.respOffset = 0;
++  if (!FlushNonBlocking(client.fd, client.respBuf, client.respOffset))
++    return false;
++  // Return true only if partial response still awaits POLLOUT
++  return client.respOffset < client.respBuf.size();
 +}
 +
 +void CAVTelemetryHttpServer::ServerLoop()
@@ -1824,23 +1835,88 @@ index 0000000..a3f11b5
 +  while (m_running.load(std::memory_order_relaxed))
 +  {
 +    std::vector<pollfd> pfds;
-+    pfds.reserve(2 + m_sseClients.size());
++    pfds.reserve(2 + m_httpClients.size() + m_sseClients.size());
 +    pfds.push_back(pollfd{m_listenFd, POLLIN, 0});
 +    if (m_wakePipe[0] >= 0)
 +      pfds.push_back(pollfd{m_wakePipe[0], POLLIN, 0});
-+    const size_t sseOffset = pfds.size();
-+    for (const auto& c : m_sseClients)
-+      pfds.push_back(pollfd{c.fd, POLLIN | POLLERR | POLLHUP, 0});
 +
-+    // Block indefinitely in poll() using wakePipe when no SSE clients are connected.
-+    const int timeoutMs =
-+        m_sseClients.empty() ? (m_wakePipe[0] >= 0 ? -1 : 250) : 45;
++    const size_t httpOffset = pfds.size();
++    for (const auto& hc : m_httpClients)
++    {
++      const short want = hc.respBuf.empty() ? POLLIN : POLLOUT;
++      pfds.push_back(pollfd{hc.fd, static_cast<short>(want | POLLERR | POLLHUP), 0});
++    }
++
++    const size_t sseOffset = pfds.size();
++    const size_t polledSseCount = m_sseClients.size();
++    for (const auto& sc : m_sseClients)
++    {
++      const short want = (sc.outOffset < sc.outBuf.size()) ? (POLLIN | POLLOUT) : POLLIN;
++      pfds.push_back(pollfd{sc.fd, static_cast<short>(want | POLLERR | POLLHUP), 0});
++    }
++
++    int timeoutMs = -1;
++    if (!m_sseClients.empty())
++    {
++      const auto now = std::chrono::steady_clock::now();
++      const auto elapsedMs =
++          std::chrono::duration_cast<std::chrono::milliseconds>(now - lastPush).count();
++      timeoutMs = (elapsedMs >= 45) ? 0 : static_cast<int>(45 - elapsedMs);
++    }
++    else if (!m_httpClients.empty())
++    {
++      timeoutMs = 200;
++    }
++    else if (m_wakePipe[0] < 0)
++    {
++      timeoutMs = 250;
++    }
++
 +    const int rc = poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeoutMs);
 +    if (!m_running.load(std::memory_order_relaxed))
 +      break;
 +
++    const auto now = std::chrono::steady_clock::now();
++
 +    if (rc > 0)
 +    {
++      // Process existing pending HTTP clients first
++      for (size_t i = m_httpClients.size(); i > 0; --i)
++      {
++        const size_t idx = i - 1;
++        const short rev = pfds[httpOffset + idx].revents;
++        if (!rev)
++          continue;
++
++        auto& hc = m_httpClients[idx];
++        bool keep = true;
++        if (rev & (POLLERR | POLLHUP | POLLNVAL))
++        {
++          keep = false;
++        }
++        else if (!hc.respBuf.empty())
++        {
++          if (rev & POLLOUT)
++          {
++            hc.lastActivity = now;
++            keep = FlushNonBlocking(hc.fd, hc.respBuf, hc.respOffset) &&
++                   (hc.respOffset < hc.respBuf.size());
++          }
++        }
++        else if (rev & POLLIN)
++        {
++          keep = ProcessHttpClient(hc);
++        }
++
++        if (!keep)
++        {
++          if (hc.fd >= 0)
++            close(hc.fd);
++          m_httpClients.erase(m_httpClients.begin() + static_cast<ptrdiff_t>(idx));
++        }
++      }
++
++      // Accept newly arrived connections without blocking the event loop
 +      if (pfds[0].revents & POLLIN)
 +      {
 +        for (;;)
@@ -1851,48 +1927,107 @@ index 0000000..a3f11b5
 +          if (cfd < 0)
 +            break;
 +          SetNonBlocking(cfd);
-+          HandleHttpRequest(cfd);
++          if (m_httpClients.size() >= 64)
++          {
++            close(cfd);
++            continue;
++          }
++          PendingHttpClient hc;
++          hc.fd = cfd;
++          hc.lastActivity = now;
++          if (ProcessHttpClient(hc))
++            m_httpClients.push_back(std::move(hc));
++          else if (hc.fd >= 0)
++            close(hc.fd);
 +        }
 +      }
 +
-+      // Prune disconnected SSE clients
-+      for (size_t i = m_sseClients.size(); i > 0; --i)
++      // Service SSE client disconnects & non-blocking pending writes (only those present in pfds)
++      for (size_t i = polledSseCount; i > 0; --i)
 +      {
 +        const size_t idx = i - 1;
-+        if (sseOffset + idx < pfds.size())
++        const short rev = pfds[sseOffset + idx].revents;
++        if (!rev)
++          continue;
++
++        bool alive = true;
++        if (rev & (POLLERR | POLLHUP | POLLNVAL))
 +        {
-+          const short rev = pfds[sseOffset + idx].revents;
-+          if (rev & (POLLERR | POLLHUP | POLLNVAL | POLLIN))
-+          {
-+            char tmp[32];
-+            if ((rev & (POLLERR | POLLHUP | POLLNVAL)) ||
-+                recv(m_sseClients[idx].fd, tmp, sizeof(tmp), MSG_PEEK | MSG_DONTWAIT) == 0)
-+            {
-+              close(m_sseClients[idx].fd);
-+              m_sseClients.erase(m_sseClients.begin() + static_cast<ptrdiff_t>(idx));
-+              m_service.RemoveClient();
-+            }
-+          }
++          alive = false;
++        }
++        else if (rev & POLLIN)
++        {
++          char tmp[32];
++          if (recv(m_sseClients[idx].fd, tmp, sizeof(tmp), MSG_PEEK | MSG_DONTWAIT) == 0)
++            alive = false;
++        }
++        if (alive && (rev & POLLOUT) && m_sseClients[idx].outOffset < m_sseClients[idx].outBuf.size())
++        {
++          auto& sc = m_sseClients[idx];
++          if (!FlushNonBlocking(sc.fd, sc.outBuf, sc.outOffset))
++            alive = false;
++          else if (sc.outOffset >= sc.outBuf.size())
++            sc.lastSendOk = now;
++        }
++
++        if (!alive)
++        {
++          close(m_sseClients[idx].fd);
++          m_sseClients.erase(m_sseClients.begin() + static_cast<ptrdiff_t>(idx));
++          m_service.RemoveClient();
 +        }
 +      }
 +    }
 +
-+    if (!m_sseClients.empty())
++    // Drop idle preconnect/speculative TCP sockets so they cannot accumulate
++    for (size_t i = m_httpClients.size(); i > 0; --i)
 +    {
-+      const auto now = std::chrono::steady_clock::now();
-+      if (now - lastPush >= std::chrono::milliseconds(45))
++      const size_t idx = i - 1;
++      if (now - m_httpClients[idx].lastActivity > std::chrono::milliseconds(1000))
 +      {
-+        lastPush = now;
-+        const std::string payload = "data: " + m_service.GetSnapshotJson() + "\n\n";
-+        for (size_t i = m_sseClients.size(); i > 0; --i)
++        if (m_httpClients[idx].fd >= 0)
++          close(m_httpClients[idx].fd);
++        m_httpClients.erase(m_httpClients.begin() + static_cast<ptrdiff_t>(idx));
++      }
++    }
++
++    if (!m_sseClients.empty() && now - lastPush >= std::chrono::milliseconds(45))
++    {
++      lastPush = now;
++      const std::string payload = "data: " + m_service.GetSnapshotJson() + "\n\n";
++      for (size_t i = m_sseClients.size(); i > 0; --i)
++      {
++        const size_t idx = i - 1;
++        auto& sc = m_sseClients[idx];
++        // Skip queuing duplicate frame if TCP buffer is backed up, kick out dead clients > 2.5s
++        if (sc.outOffset < sc.outBuf.size())
 +        {
-+          const size_t idx = i - 1;
-+          if (!SendAll(m_sseClients[idx].fd, payload.data(), payload.size()))
++          if (!FlushNonBlocking(sc.fd, sc.outBuf, sc.outOffset) ||
++              (sc.outOffset < sc.outBuf.size() &&
++               now - sc.lastSendOk > std::chrono::milliseconds(2500)))
 +          {
-+            close(m_sseClients[idx].fd);
++            close(sc.fd);
 +            m_sseClients.erase(m_sseClients.begin() + static_cast<ptrdiff_t>(idx));
 +            m_service.RemoveClient();
 +          }
++          else if (sc.outOffset >= sc.outBuf.size())
++          {
++            sc.lastSendOk = now;
++          }
++          continue;
++        }
++
++        sc.outBuf = payload;
++        sc.outOffset = 0;
++        if (!FlushNonBlocking(sc.fd, sc.outBuf, sc.outOffset))
++        {
++          close(sc.fd);
++          m_sseClients.erase(m_sseClients.begin() + static_cast<ptrdiff_t>(idx));
++          m_service.RemoveClient();
++        }
++        else if (sc.outOffset >= sc.outBuf.size())
++        {
++          sc.lastSendOk = now;
 +        }
 +      }
 +    }
@@ -1902,10 +2037,10 @@ index 0000000..a3f11b5
 +} // namespace KODI::UTILS::AVTELEMETRY
 diff --git a/xbmc/utils/avtelemetry/AVTelemetryHttpServer.h b/xbmc/utils/avtelemetry/AVTelemetryHttpServer.h
 new file mode 100644
-index 0000000..86f4a69
+index 0000000..922a2e5
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryHttpServer.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,73 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -1917,6 +2052,8 @@ index 0000000..86f4a69
 +#pragma once
 +
 +#include <atomic>
++#include <chrono>
++#include <string>
 +#include <thread>
 +#include <vector>
 +
@@ -1939,21 +2076,32 @@ index 0000000..86f4a69
 +  void Stop();
 +
 +private:
++  struct PendingHttpClient
++  {
++    int fd = -1;
++    std::string reqBuf;
++    std::string respBuf;
++    size_t respOffset = 0;
++    std::chrono::steady_clock::time_point lastActivity;
++  };
++
 +  struct SseClient
 +  {
 +    int fd = -1;
++    std::string outBuf;
++    size_t outOffset = 0;
++    std::chrono::steady_clock::time_point lastSendOk;
 +  };
 +
 +  void ServerLoop();
-+  void HandleHttpRequest(int clientFd);
-+  bool SendAll(int fd, const char* data, size_t len);
-+  void SendResponse(int fd,
-+                    int statusCode,
-+                    const char* statusText,
-+                    const char* contentType,
-+                    const std::string& body,
-+                    const char* extraHeaders = nullptr);
-+  void CloseAllSseClients();
++  bool ProcessHttpClient(PendingHttpClient& client);
++  std::string BuildHttpResponse(int statusCode,
++                                const char* statusText,
++                                const char* contentType,
++                                const std::string& body,
++                                const char* extraHeaders = nullptr) const;
++  bool FlushNonBlocking(int fd, std::string& buf, size_t& offset);
++  void CloseAllClients();
 +
 +  CAVTelemetryService& m_service;
 +  int m_port = 9095;
@@ -1961,16 +2109,17 @@ index 0000000..86f4a69
 +  int m_wakePipe[2]{-1, -1};
 +  std::atomic<bool> m_running{false};
 +  std::thread m_thread;
++  std::vector<PendingHttpClient> m_httpClients;
 +  std::vector<SseClient> m_sseClients;
 +};
 +
 +} // namespace KODI::UTILS::AVTELEMETRY
 diff --git a/xbmc/utils/avtelemetry/AVTelemetryMath.cpp b/xbmc/utils/avtelemetry/AVTelemetryMath.cpp
 new file mode 100644
-index 0000000..f4f6ea3
+index 0000000..8c29e71
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryMath.cpp
-@@ -0,0 +1,1651 @@
+@@ -0,0 +1,1766 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -2677,6 +2826,8 @@ index 0000000..f4f6ea3
 +#ifndef AVTELEMETRY_NO_FFMPEG_TX
 +  if (m_txCtx)
 +    av_tx_uninit(&m_txCtx);
++  if (m_subBassTxCtx)
++    av_tx_uninit(&m_subBassTxCtx);
 +#endif
 +}
 +
@@ -2696,6 +2847,36 @@ index 0000000..f4f6ea3
 +  }
 +#endif
 +  m_useFallbackFft = true;
++}
++
++void CAudioFrameAnalyzer::EnsureSubBassFft()
++{
++  if (m_subBassHann.empty())
++  {
++    m_subBassHann.resize(kSubBassFftSize);
++    for (int i = 0; i < kSubBassFftSize; ++i)
++    {
++      m_subBassHann[i] = 0.5f * (1.0f - std::cos(2.0f * std::numbers::pi_v<float> * i /
++                                                  static_cast<float>(kSubBassFftSize)));
++    }
++    m_subBassIn.assign(kSubBassFftSize + 4, 0.0f);
++    m_subBassOut.assign(kSubBassFftSize + 4, 0.0f);
++    m_subBassMagSq.assign(kSubBassFftSize / 2 + 1, 0.0f);
++  }
++#ifndef AVTELEMETRY_NO_FFMPEG_TX
++  if (m_subBassTxCtx || m_useSubBassFallbackFft)
++    return;
++  float scale = 1.0f;
++  AVTXContext* ctx = nullptr;
++  av_tx_fn fn = nullptr;
++  if (av_tx_init(&ctx, &fn, AV_TX_FLOAT_RDFT, 0, kSubBassFftSize, &scale, 0) >= 0 && ctx && fn)
++  {
++    m_subBassTxCtx = ctx;
++    m_subBassTxFn = fn;
++    return;
++  }
++#endif
++  m_useSubBassFallbackFft = true;
 +}
 +
 +void CAudioFrameAnalyzer::Reset()
@@ -2724,6 +2905,10 @@ index 0000000..f4f6ea3
 +
 +  const int chCount = std::min(numChannels, kMaxChannels);
 +  const int n = std::min(numSamples, kFftSize);
++  const int mainOffset = (numSamples > kFftSize) ? (numSamples - kFftSize) : 0;
++  const float* mainChannels[kMaxChannels]{};
++  for (int c = 0; c < chCount; ++c)
++    mainChannels[c] = channels[c] ? (channels[c] + mainOffset) : nullptr;
 +  out.activeChannels = chCount;
 +
 +  // 1. Per-channel Peak, True-Peak (4-point cubic inter-sample interpolation), and RMS
@@ -2737,7 +2922,7 @@ index 0000000..f4f6ea3
 +  for (int c = 0; c < chCount; ++c)
 +  {
 +    out.channelNames[c] = channelNames[c];
-+    const float* buf = channels[c];
++    const float* buf = mainChannels[c];
 +    if (!buf)
 +    {
 +      out.channelPeakDbfs[c] = -120.0f;
@@ -2815,7 +3000,7 @@ index 0000000..f4f6ea3
 +  // Use up to one hop (e.g. ~42ms = sampleRate/24 or n samples) for continuous integration
 +  const int hopSamples = std::min(n, std::max(256, sampleRate / 24));
 +  const float kMeanSq = m_kFilter.ProcessBlockAndComputeMeanSquare(
-+      channels, chCount, hopSamples, channelBsWeights.data());
++      mainChannels, chCount, hopSamples, channelBsWeights.data());
 +  if (ptsSec >= 0.0)
 +  {
 +    m_loudnessHistory.push_back(LoudnessSlice{ptsSec, kMeanSq});
@@ -2886,13 +3071,72 @@ index 0000000..f4f6ea3
 +
 +  runRealFft(m_fftIn.data(), m_magSq);
 +
-+  // Dedicated LFE FFT (if LFE channel exists) so sub-bass extension is isolated from mains
-+  bool hasDedicatedLfe = (lfeChannelIndex >= 0 && lfeChannelIndex < chCount && channels[lfeChannelIndex]);
-+  if (hasDedicatedLfe)
++  // High-resolution 16384-pt LFE / sub-bass FFT when >= 16384 samples are supplied (~2.93 Hz/bin
++  // at 48 kHz), preventing Hann main-lobe leakage from collapsing sub-bass extension to bin 1.
++  const bool hasDedicatedLfe =
++      (lfeChannelIndex >= 0 && lfeChannelIndex < chCount && channels[lfeChannelIndex]);
++  out.hasLfe = hasDedicatedLfe;
++  const bool useSubBassFft = (numSamples >= kSubBassFftSize);
++  if (useSubBassFft)
++  {
++    EnsureSubBassFft();
++    std::fill(m_subBassIn.begin(), m_subBassIn.end(), 0.0f);
++    if (hasDedicatedLfe)
++    {
++      const float* lfeSrc = channels[lfeChannelIndex] + (numSamples - kSubBassFftSize);
++      for (int i = 0; i < kSubBassFftSize; ++i)
++        m_subBassIn[i] = lfeSrc[i] * m_subBassHann[i];
++    }
++    else
++    {
++      const int subOffset = numSamples - kSubBassFftSize;
++      for (int c = 0; c < chCount; ++c)
++      {
++        if (c == lfeChannelIndex || !channels[c])
++          continue;
++        const float* src = channels[c] + subOffset;
++        for (int i = 0; i < kSubBassFftSize; ++i)
++          m_subBassIn[i] += src[i];
++      }
++      for (int i = 0; i < kSubBassFftSize; ++i)
++        m_subBassIn[i] *= mixScale * m_subBassHann[i];
++    }
++
++    const float subAmpNorm = 4.0f / static_cast<float>(kSubBassFftSize);
++    const int subNeedBins = std::min(
++        kSubBassFftSize / 2,
++        static_cast<int>(std::floor(125.0f * static_cast<float>(kSubBassFftSize) /
++                                    static_cast<float>(sampleRate))) +
++            2);
++    if (m_subBassTxCtx && m_subBassTxFn)
++    {
++      m_subBassTxFn(m_subBassTxCtx, m_subBassOut.data(), m_subBassIn.data(), sizeof(float));
++      for (int k = 0; k <= subNeedBins; ++k)
++      {
++        const float re = m_subBassOut[2 * k] * subAmpNorm;
++        const float im = m_subBassOut[2 * k + 1] * subAmpNorm;
++        m_subBassMagSq[k] = re * re + im * im;
++      }
++    }
++    else
++    {
++      std::vector<std::pair<float, float>> cbuf(kSubBassFftSize);
++      for (int i = 0; i < kSubBassFftSize; ++i)
++        cbuf[i] = {m_subBassIn[i], 0.0f};
++      Radix2Fft(cbuf);
++      for (int k = 0; k <= subNeedBins; ++k)
++      {
++        const float re = cbuf[k].first * subAmpNorm;
++        const float im = cbuf[k].second * subAmpNorm;
++        m_subBassMagSq[k] = re * re + im * im;
++      }
++    }
++  }
++  else if (hasDedicatedLfe)
 +  {
 +    m_fftIn.fill(0.0f);
 +    for (int i = 0; i < n; ++i)
-+      m_fftIn[i] = channels[lfeChannelIndex][i] * m_hann[i];
++      m_fftIn[i] = mainChannels[lfeChannelIndex][i] * m_hann[i];
 +    runRealFft(m_fftIn.data(), m_lfeMagSq);
 +  }
 +
@@ -2956,18 +3200,23 @@ index 0000000..f4f6ea3
 +    }
 +  }
 +
-+  // LFE sub-bass peak & lowest extension (8 Hz - 120 Hz)
-+  const auto& lfeSpec = hasDedicatedLfe ? m_lfeMagSq : m_magSq;
-+  const int lfeMaxBin = std::min(maxBin, static_cast<int>(std::floor(120.0f / binHz)));
++  // LFE sub-bass peak (parabolic interpolation) & lowest extension (8 Hz - 120 Hz)
++  const float* lfeSpecPtr =
++      useSubBassFft ? m_subBassMagSq.data() : (hasDedicatedLfe ? m_lfeMagSq.data() : m_magSq.data());
++  const int lfeFftSize = useSubBassFft ? kSubBassFftSize : kFftSize;
++  const float lfeBinHz = static_cast<float>(sampleRate) / static_cast<float>(lfeFftSize);
++  const int lfeMinBin = std::max(1, static_cast<int>(std::ceil(8.0f / lfeBinHz)));
++  const int lfeMaxBin =
++      std::min(lfeFftSize / 2 - 1, static_cast<int>(std::floor(120.0f / lfeBinHz)));
 +  int lfePeakBin = -1;
 +  float lfePeakPow = 0.0f;
 +  double lfeBandPow = 0.0;
-+  for (int k = minBin; k <= lfeMaxBin; ++k)
++  for (int k = lfeMinBin; k <= lfeMaxBin; ++k)
 +  {
-+    lfeBandPow += static_cast<double>(lfeSpec[k]);
-+    if (lfeSpec[k] > lfePeakPow)
++    lfeBandPow += static_cast<double>(lfeSpecPtr[k]);
++    if (lfeSpecPtr[k] > lfePeakPow)
 +    {
-+      lfePeakPow = lfeSpec[k];
++      lfePeakPow = lfeSpecPtr[k];
 +      lfePeakBin = k;
 +    }
 +  }
@@ -2977,15 +3226,29 @@ index 0000000..f4f6ea3
 +    out.lfePeakDbfs = lfeSpecPeakDb;
 +    out.lfeRmsDbfs = PowerToDbfs(lfeBandPow * 0.5);
 +  }
-+  if (lfePeakBin >= minBin && lfeSpecPeakDb > -65.0f)
++  if (lfePeakBin >= lfeMinBin && lfeSpecPeakDb > -65.0f)
 +  {
-+    out.lfePeakHz = static_cast<float>(lfePeakBin) * binHz;
-+    const float lfeGatePow = std::pow(10.0f, std::max(-65.0f, lfeSpecPeakDb - 30.0f) / 10.0f);
-+    for (int k = minBin; k <= lfeMaxBin; ++k)
++    if (lfePeakBin > lfeMinBin && lfePeakBin < lfeMaxBin)
 +    {
-+      if (lfeSpec[k] >= lfeGatePow)
++      const float y0 = PowerToDbfs(lfeSpecPtr[lfePeakBin - 1]);
++      const float y1 = lfeSpecPeakDb;
++      const float y2 = PowerToDbfs(lfeSpecPtr[lfePeakBin + 1]);
++      const float denom = (y0 - 2.0f * y1 + y2);
++      float delta = 0.0f;
++      if (std::fabs(denom) > 1e-6f)
++        delta = std::clamp(0.5f * (y0 - y2) / denom, -0.5f, 0.5f);
++      out.lfePeakHz = (static_cast<float>(lfePeakBin) + delta) * lfeBinHz;
++    }
++    else
++    {
++      out.lfePeakHz = static_cast<float>(lfePeakBin) * lfeBinHz;
++    }
++    const float lfeGatePow = std::pow(10.0f, std::max(-65.0f, lfeSpecPeakDb - 30.0f) / 10.0f);
++    for (int k = lfeMinBin; k <= lfeMaxBin; ++k)
++    {
++      if (lfeSpecPtr[k] >= lfeGatePow)
 +      {
-+        out.lfeBandwidthHz = static_cast<float>(k) * binHz;
++        out.lfeBandwidthHz = static_cast<float>(k) * lfeBinHz;
 +        break;
 +      }
 +    }
@@ -3508,6 +3771,7 @@ index 0000000..f4f6ea3
 +  const auto& af = snap.audioFrame;
 +  j += ",\"af\":{\"valid\":";
 +  j += af.valid ? "true" : "false";
++  j += af.hasLfe ? ",\"hasLfe\":true" : ",\"hasLfe\":false";
 +  appendf(",\"pts\":%.3f,\"peakHz\":%.1f,\"centHz\":%.1f,\"minHz\":%.1f,\"maxHz\":%.1f,"
 +          "\"lfeHz\":%.1f,\"lfeBwHz\":%.1f,\"peakDb\":%.2f,\"tpDb\":%.2f,\"rmsDb\":%.2f,"
 +          "\"lfePeakDb\":%.2f,\"lfeRmsDb\":%.2f,\"mLufs\":%.2f,\"sLufs\":%.2f,\"chN\":%d,"
@@ -3624,10 +3888,10 @@ index 0000000..f4f6ea3
 +} // namespace KODI::UTILS::AVTELEMETRY::MATH
 diff --git a/xbmc/utils/avtelemetry/AVTelemetryMath.h b/xbmc/utils/avtelemetry/AVTelemetryMath.h
 new file mode 100644
-index 0000000..25a6c89
+index 0000000..4295843
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryMath.h
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,215 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -3727,6 +3991,7 @@ index 0000000..25a6c89
 +{
 +public:
 +  static constexpr int kFftSize = 4096;
++  static constexpr int kSubBassFftSize = 16384;
 +
 +  CAudioFrameAnalyzer();
 +  ~CAudioFrameAnalyzer();
@@ -3736,7 +4001,7 @@ index 0000000..25a6c89
 +
 +  void Reset();
 +
-+  // Analyze one window of planar float channels (`numSamples` <= kFftSize, ideally kFftSize)
++  // Analyze one window of planar float channels (`numSamples` ideally kSubBassFftSize or kFftSize)
 +  // lfeChannelIndex: index of LFE channel or -1 if absent.
 +  // channelNames: up to `numChannels` short labels (e.g. "L", "R", "C", "LFE", ...).
 +  // channelBsWeights: BS.1770 weights per channel (1.0 front, 1.4125 surround, 0.0 LFE).
@@ -3753,16 +4018,27 @@ index 0000000..25a6c89
 +
 +private:
 +  void EnsureFft();
++  void EnsureSubBassFft();
 +
 +  AVTXContext* m_txCtx = nullptr;
 +  void (*m_txFn)(AVTXContext*, void*, void*, ptrdiff_t) = nullptr;
 +  bool m_useFallbackFft = false;
++
++  AVTXContext* m_subBassTxCtx = nullptr;
++  void (*m_subBassTxFn)(AVTXContext*, void*, void*, ptrdiff_t) = nullptr;
++  bool m_useSubBassFallbackFft = false;
 +
 +  alignas(64) std::array<float, kFftSize> m_hann{};
 +  alignas(64) std::array<float, kFftSize + 4> m_fftIn{};
 +  alignas(64) std::array<float, kFftSize + 4> m_fftOut{};
 +  alignas(64) std::array<float, kFftSize / 2 + 1> m_magSq{};
 +  alignas(64) std::array<float, kFftSize / 2 + 1> m_lfeMagSq{};
++
++  // Lazily allocated 16384-pt workspace for high-resolution sub-bass (8-120 Hz) analysis
++  std::vector<float> m_subBassHann;
++  std::vector<float> m_subBassIn;
++  std::vector<float> m_subBassOut;
++  std::vector<float> m_subBassMagSq;
 +
 +  CKWeightFilter m_kFilter;
 +  struct LoudnessSlice
@@ -3833,10 +4109,10 @@ index 0000000..25a6c89
 +} // namespace KODI::UTILS::AVTELEMETRY::MATH
 diff --git a/xbmc/utils/avtelemetry/AVTelemetryService.cpp b/xbmc/utils/avtelemetry/AVTelemetryService.cpp
 new file mode 100644
-index 0000000..82ec7f7
+index 0000000..4bc0bd5
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryService.cpp
-@@ -0,0 +1,954 @@
+@@ -0,0 +1,966 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -4737,10 +5013,6 @@ index 0000000..82ec7f7
 +    m_audioInfo.dialnormSent = std::to_string(*sent);
 +  else
 +    m_audioInfo.dialnormSent.clear();
-+
-+  m_sysStats = m_sysSampler.Sample(now);
-+  m_sysStats.gpuFrameMs = hget("hades.dv.gpu");
-+  m_sysStats.gpuHeadroomMs = hget("hades.dv.headroom");
 +}
 +
 +void CAVTelemetryService::ResetMovieStats()
@@ -4751,7 +5023,18 @@ index 0000000..82ec7f7
 +
 +std::string CAVTelemetryService::GetSnapshotJson()
 +{
++  const uint64_t now = NowMs();
 +  TelemetrySnapshot snap;
++  {
++    // Sample /proc & DRM fdinfo outside m_stateMutex so slow sysfs reads never block video/audio hooks.
++    std::lock_guard sysLock(m_sysMutex);
++    if (now - m_lastSysSampleMs >= 250)
++    {
++      m_lastSysSampleMs = now;
++      m_sysStats = m_sysSampler.Sample(now);
++    }
++    snap.sys = m_sysStats;
++  }
 +  {
 +    std::lock_guard lock(m_stateMutex);
 +    RefreshKodiMetadataLocked();
@@ -4766,7 +5049,12 @@ index 0000000..82ec7f7
 +    snap.audioFrame = m_latestAudioFrame;
 +    snap.audioMovie = m_timeline.ComputeAudioStats();
 +    snap.audioInfo = m_audioInfo;
-+    snap.sys = m_sysStats;
++    const auto itGpu = m_hadesMap.find("hades.dv.gpu");
++    if (itGpu != m_hadesMap.end())
++      snap.sys.gpuFrameMs = itGpu->second;
++    const auto itHr = m_hadesMap.find("hades.dv.headroom");
++    if (itHr != m_hadesMap.end())
++      snap.sys.gpuHeadroomMs = itHr->second;
 +  }
 +  return MATH::SerializeSnapshotJson(snap);
 +}
@@ -4793,10 +5081,10 @@ index 0000000..82ec7f7
 +} // namespace KODI::UTILS::AVTELEMETRY
 diff --git a/xbmc/utils/avtelemetry/AVTelemetryService.h b/xbmc/utils/avtelemetry/AVTelemetryService.h
 new file mode 100644
-index 0000000..1aa8374
+index 0000000..0134474
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryService.h
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,211 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -4999,6 +5287,8 @@ index 0000000..1aa8374
 +  AudioFrameMetrics m_latestAudioFrame;
 +  VideoStreamInfo m_videoInfo;
 +  AudioStreamInfo m_audioInfo;
++  mutable std::mutex m_sysMutex;
++  uint64_t m_lastSysSampleMs = 0;
 +  SystemStats m_sysStats;
 +  CAVTelemetrySystem m_sysSampler;
 +  MATH::CTelemetryTimeline m_timeline;
@@ -5548,10 +5838,10 @@ index 0000000..19c94cd
 +} // namespace KODI::UTILS::AVTELEMETRY
 diff --git a/xbmc/utils/avtelemetry/AVTelemetryTypes.h b/xbmc/utils/avtelemetry/AVTelemetryTypes.h
 new file mode 100644
-index 0000000..9074b26
+index 0000000..b7dd124
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryTypes.h
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,267 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -5708,6 +5998,7 @@ index 0000000..9074b26
 +  std::array<float, kMaxChannels> channelRmsDbfs{};
 +  std::array<float, kRtaBands> rtaBands{}; // dBFS for 20Hz..20kHz 1/3-octave ISO bands
 +  std::string dspMode = "None";           // "PCM", "Shadow", "None"
++  bool hasLfe = false;
 +  bool valid = false;
 +};
 +
@@ -6934,10 +7225,10 @@ index 0000000..090c484
 +} // namespace KODI::UTILS::AVTELEMETRY
 diff --git a/xbmc/utils/avtelemetry/AVTelemetryWebUI.h b/xbmc/utils/avtelemetry/AVTelemetryWebUI.h
 new file mode 100644
-index 0000000..e5d3726
+index 0000000..47138fe
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryWebUI.h
-@@ -0,0 +1,1242 @@
+@@ -0,0 +1,1313 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -7461,10 +7752,10 @@ index 0000000..e5d3726
 +
 +        <div class="lfe-card">
 +          <div class="lfe-head">
-+            <span>LFE 超低音监控 (8–120 Hz)</span>
++            <span id="lfeHeadTitle">LFE 独立声道 (8–120 Hz)</span>
 +            <span id="afLfeDbTag">-- dBFS</span>
 +          </div>
-+          <div class="lfe-big"><span id="afLfeHz">--</span> <span style="font-size:12px;font-weight:500">Hz 主炮频</span></div>
++          <div class="lfe-big"><span id="afLfeHz">--</span> <span style="font-size:12px;font-weight:500">Hz 主频</span></div>
 +          <div class="bar-track" style="height:8px;background:rgba(0,0,0,.35)">
 +            <div class="bar-fill" id="lfeBar" style="width:0%;background:linear-gradient(90deg,#7c3aed,#ec4899)"></div>
 +          </div>
@@ -7583,7 +7874,7 @@ index 0000000..e5d3726
 +  const chNodes = [];
 +  for (let i = 0; i < 8; i++) {
 +    const col = document.createElement('div');
-+    col.className = 'ch-col' + (i === 3 ? ' lfe' : '');
++    col.className = 'ch-col' + (CH_ORDER[i] === 'LFE' ? ' lfe' : '');
 +    col.innerHTML = `<div class="ch-db">--</div><div class="ch-track"><div class="ch-rms"></div><div class="ch-peak"></div></div><div class="ch-name">${CH_ORDER[i]}</div>`;
 +    chGrid.appendChild(col);
 +    chNodes.push({
@@ -7608,6 +7899,8 @@ index 0000000..e5d3726
 +  let timelineData = { durationSec: 0, buckets: [] };
 +  let lastSnap = null;
 +  let hoverBucket = null;
++  let lastBadgesHtml = '';
++  let lastPeakTagHtml = '';
 +
 +  function fmtTime(sec) {
 +    sec = Math.max(0, Math.floor(sec || 0));
@@ -7651,9 +7944,66 @@ index 0000000..e5d3726
 +    ['vWaveCanvas','vHistCanvas','aRtaCanvas','timelineCanvas'].forEach(id => resizeCanvas($(id)));
 +  }
 +
++  const DV_LEVEL_MAP = {
++    1: '720p24', 2: '720p30',
++    3: '1080p24', 4: '1080p30', 5: '1080p60',
++    6: '4K24', 7: '4K30', 8: '4K48', 9: '4K60', 10: '4K120'
++  };
++  function parseDvInfo(vi) {
++    const raw = (vi.dvProf || '').trim();
++    const cm = vi.dvCm ? `CM v${vi.dvCm}` : '';
++    if (!raw) return { badge: '', spec: cm || '--', tip: cm || '--' };
++    const parts = raw.split(/\s+/).map(Number);
++    if (parts.length < 2 || parts.some(n => !Number.isFinite(n))) {
++      const spec = [raw, cm].filter(Boolean).join(' · ');
++      return { badge: `DV ${raw}`, spec, tip: spec };
++    }
++    const [prof, level, compat = 0, , , rpu = 0, el = 0, bl = 0] = parts;
++    const lvStr = DV_LEVEL_MAP[level] || `L${level}`;
++    let profShort = `P${prof}`;
++    let profDesc = profShort;
++    if (prof === 5) {
++      profDesc = 'P5 (IPTPQc2)';
++    } else if (prof === 7) {
++      profDesc = vi.dvLayers ? `P7 ${vi.dvLayers}` : 'P7';
++    } else if (prof === 8) {
++      const sub = compat === 1 ? 'P8.1 (HDR10)' : (compat === 2 ? 'P8.2 (SDR)' : (compat === 4 ? 'P8.4 (HLG)' : `P8.${compat}`));
++      profShort = `P8.${compat}`;
++      profDesc = sub;
++    } else {
++      if (compat > 0) { profShort = `P${prof}.${compat}`; profDesc = profShort; }
++      if (vi.dvLayers) profDesc += ` ${vi.dvLayers}`;
++    }
++    let layerStr = '';
++    if (parts.length >= 8) {
++      const lp = [];
++      if (bl) lp.push('BL');
++      if (el) lp.push('EL');
++      if (rpu) lp.push('RPU');
++      layerStr = lp.join('+');
++    }
++    const badge = `DV ${profShort} · ${lvStr}`;
++    const spec = [profDesc, lvStr, layerStr, cm].filter(Boolean).join(' · ');
++    const tip = `原始 DV 配置: ${raw}${cm ? ' · ' + cm : ''}`;
++    return { badge, spec, tip };
++  }
++
 +  function renderSpecs(elId, pairs) {
 +    const el = $(elId);
-+    el.innerHTML = pairs.map(([k, v]) => `<div class="spec-item"><div class="spec-k">${k}</div><div class="spec-v" title="${v}">${v || '--'}</div></div>`).join('');
++    if (el.children.length !== pairs.length) {
++      el.innerHTML = pairs.map(() => '<div class="spec-item"><div class="spec-k"></div><div class="spec-v"></div></div>').join('');
++    }
++    for (let i = 0; i < pairs.length; i++) {
++      const item = el.children[i];
++      const kEl = item.firstElementChild;
++      const vEl = item.lastElementChild;
++      const kTxt = pairs[i][0] || '';
++      const vTxt = pairs[i][1] || '--';
++      const tipTxt = String(pairs[i][2] || vTxt);
++      if (kEl.textContent !== kTxt) kEl.textContent = kTxt;
++      if (vEl.textContent !== vTxt) vEl.textContent = vTxt;
++      if (vEl.title !== tipTxt) vEl.title = tipTxt;
++    }
 +  }
 +
 +  function updateDom(s) {
@@ -7675,15 +8025,21 @@ index 0000000..e5d3726
 +    if (vi.w && vi.h) badges.push(`<span class="badge">${vi.w}×${vi.h} ${vi.fps ? vi.fps.toFixed(2)+'p' : ''}</span>`);
 +    const hdrText = (vi.outHdr || vi.hdr || 'SDR').toUpperCase();
 +    const isDv = hdrText.includes('DOLBY') || !!vi.dvProf;
-+    badges.push(`<span class="badge ${isDv ? 'dv' : (hdrText !== 'SDR' ? 'hdr' : '')}">${vi.dvProf ? ('DV ' + vi.dvProf) : hdrText}</span>`);
++    const dvInfo = parseDvInfo(vi);
++    const dvTipAttr = dvInfo.tip ? ` title="${dvInfo.tip.replace(/"/g, '&quot;')}"` : '';
++    badges.push(`<span class="badge ${isDv ? 'dv' : (hdrText !== 'SDR' ? 'hdr' : '')}"${dvTipAttr}>${dvInfo.badge || hdrText}</span>`);
 +    if (vi.dvLayers) badges.push(`<span class="badge dv">${vi.dvLayers}</span>`);
 +    if (ai.codec) {
 +      const ac = (ai.codec + (ai.obj ? ` · ${ai.obj} Obj` : '')).toUpperCase();
 +      const cls = ac.includes('TRUEHD') || ac.includes('ATMOS') || ai.obj ? 'atmos' : (ac.includes('DTS') ? 'dts' : '');
 +      badges.push(`<span class="badge ${cls}">${ac}${ai.pt ? ' (直通)' : ''}</span>`);
 +    }
-+    $('badges').innerHTML = badges.join('');
-+    $('badgesMobile').innerHTML = badges.slice(0, 3).join('');
++    const badgesHtml = badges.join('');
++    if (badgesHtml !== lastBadgesHtml) {
++      lastBadgesHtml = badgesHtml;
++      $('badges').innerHTML = badgesHtml;
++      $('badgesMobile').innerHTML = badges.slice(0, 3).join('');
++    }
 +
 +    // System & GPU Engine Strip
 +    const sys = s.sys || {};
@@ -7778,7 +8134,7 @@ index 0000000..e5d3726
 +      ['像素格式 / 位深', `${vi.pixfmt || '--'} · ${vi.bits || 8}-bit`],
 +      ['色彩原色 / 范围', `${vi.primaries || '--'} · ${vi.range || '--'}`],
 +      ['传输曲线 / 输出', `${vi.transfer || '--'} → ${outEotfLabel}`],
-+      ['DV 配置 / CM', `${vi.dvProf || '--'} · ${vi.dvCm ? 'CM v'+vi.dvCm : '--'}`],
++      ['DV 配置 / CM', dvInfo.spec, dvInfo.tip],
 +      ['母版亮度 / CLL', `${vi.mdlMax ? vi.mdlMax.toFixed(0)+' nit' : '--'} · ${cllStr}`],
 +      ['DV L2 / L6', `${vi.dvL2 || '0'} trims · ${vi.dvL6 || '--'}`],
 +      ['实时码率 / 队列', `${(vi.mbps || 0).toFixed(2)} Mbps · Q ${vi.q || 0}%`],
@@ -7801,6 +8157,7 @@ index 0000000..e5d3726
 +      $('afCentroidText').textContent = `质心 ${fmtHz(af.centHz)} Hz`;
 +      $('afLufsText').textContent = `M:${af.mLufs.toFixed(1)} · S:${af.sLufs.toFixed(1)} LUFS`;
 +      $('afRmsText').textContent = `RMS ${fmtDb(af.rmsDb)} dBFS`;
++      $('lfeHeadTitle').textContent = af.hasLfe ? 'LFE 独立声道 (8–120 Hz)' : '主声道低频 (8–120 Hz · 无 LFE)';
 +      $('afLfeDbTag').textContent = `${fmtDb(af.lfePeakDb)} dBFS`;
 +      $('afLfeHz').textContent = af.lfeHz > 0 ? Math.round(af.lfeHz) : '--';
 +      $('afLfeBw').textContent = af.lfeBwHz > 0 ? Math.round(af.lfeBwHz) + ' Hz' : '--';
@@ -7812,8 +8169,10 @@ index 0000000..e5d3726
 +      for (let i = 0; i < 8; i++) {
 +        const node = chNodes[i];
 +        if (i < chArr.length) {
++          const chName = chArr[i].n || CH_ORDER[i];
 +          node.col.classList.remove('off');
-+          node.name.textContent = chArr[i].n || CH_ORDER[i];
++          node.col.classList.toggle('lfe', chName === 'LFE');
++          node.name.textContent = chName;
 +          const p = chArr[i].p, r = chArr[i].r;
 +          node.db.textContent = p > -119 ? p.toFixed(0) : '--';
 +          const rmsPct = dbToPct(r);
@@ -7836,6 +8195,7 @@ index 0000000..e5d3726
 +          }
 +        } else {
 +          node.col.classList.add('off');
++          node.col.classList.remove('lfe');
 +          node.db.textContent = '--';
 +          node.rms.style.height = '0%';
 +          node.rms.style.width = '0%';
@@ -7855,7 +8215,11 @@ index 0000000..e5d3726
 +    const clips = am.clips || 0;
 +    const peakTimePart = (am.maxDbSec >= 0) ? ` · @${fmtTime(am.maxDbSec)}` : '';
 +    const clipPart = clips > 0 ? ` · <span style="color:var(--red);font-weight:700">削波${clips}</span>` : ` · 削波0`;
-+    $('amPeakTag').innerHTML = peakTimePart + clipPart;
++    const peakTagHtml = peakTimePart + clipPart;
++    if (peakTagHtml !== lastPeakTagHtml) {
++      lastPeakTagHtml = peakTagHtml;
++      $('amPeakTag').innerHTML = peakTagHtml;
++    }
 +    $('amLfeMax').textContent = fmtDb(am.maxLfeDb) + ' dBFS';
 +    $('amLfeTime').textContent = (am.maxLfeSec >= 0) ? `@${fmtTime(am.maxLfeSec)}` : '';
 +    $('amLfeDeep').textContent = am.lfeMinHz > 0 ? Math.round(am.lfeMinHz) + ' Hz' : '-- Hz';
@@ -8024,6 +8388,14 @@ index 0000000..e5d3726
 +    }
 +
 +    const bw = pw / 31;
++    const gradSub = ctx.createLinearGradient(0, padT, 0, padT + ph);
++    gradSub.addColorStop(0, '#f43f5e');
++    gradSub.addColorStop(0.25, '#d946ef');
++    gradSub.addColorStop(1, '#6d28d9');
++    const gradMain = ctx.createLinearGradient(0, padT, 0, padT + ph);
++    gradMain.addColorStop(0, '#f59e0b');
++    gradMain.addColorStop(0.25, '#06b6d4');
++    gradMain.addColorStop(1, '#1d4ed8');
 +    for (let i = 0; i < 31; i++) {
 +      rtaSmooth[i] += (rtaTarget[i] - rtaSmooth[i]) * 0.35;
 +      if (rtaSmooth[i] >= rtaHold[i]) rtaHold[i] = rtaSmooth[i];
@@ -8036,17 +8408,7 @@ index 0000000..e5d3726
 +      const barH = pct * ph;
 +      const y = padT + ph - barH;
 +
-+      const grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
-+      if (i <= 7) { // <=100Hz sub/bass violet-cyan
-+        grad.addColorStop(0, '#f43f5e');
-+        grad.addColorStop(0.25, '#d946ef');
-+        grad.addColorStop(1, '#6d28d9');
-+      } else {
-+        grad.addColorStop(0, '#f59e0b');
-+        grad.addColorStop(0.25, '#06b6d4');
-+        grad.addColorStop(1, '#1d4ed8');
-+      }
-+      ctx.fillStyle = grad;
++      ctx.fillStyle = (i <= 7) ? gradSub : gradMain;
 +      ctx.fillRect(x, y, barW, barH);
 +
 +      if (holdPct > 0.01) {
@@ -8181,7 +8543,7 @@ index 0000000..e5d3726
 +
 +} // namespace KODI::UTILS::AVTELEMETRY
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index a422172..ce9f503 100644
+index a422172..d24e4d5 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 @@ -93,6 +93,7 @@ extern "C"
@@ -8204,7 +8566,7 @@ index a422172..ce9f503 100644
    // Hades: GL_GPU_DISJOINT_EXT is read again by the first reader of GPU times after this (CGpuDisjoint)
    m_gpuDisjoint.Frame();
    // Hades: a picture of Kodi's renderer in this pass whose refresh is counted (KodiPictureDrawn()); -1: none
-@@ -647,11 +653,13 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -647,6 +653,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
    {
      // Hades: the picture on the screen is the one this frame would draw (RenderDVBridge())
      m_dvRepeat = false;
@@ -8212,13 +8574,7 @@ index a422172..ce9f503 100644
      KeepDVBridgeFrame();
      SendDisplayReset();
      return;
-   }
-   m_dvRepeat = false;
-+  m_dvTelemetryPending = {};
-   if (m_outputHandover.HoldsOutput())
-   {
-     m_videoLagPendingNs = 0; // (Hades: the ordinary output has no commit whose flip is to come)
-@@ -696,6 +704,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -696,6 +703,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
      // pack, which blends it over the picture itself
      const unsigned foldGuiTexture = m_dvFoldGuiTexture;
      const float foldGuiPeak = m_dvFoldGuiPeak;
@@ -8227,7 +8583,7 @@ index a422172..ce9f503 100644
      m_dvDrawnOver = false;
      m_dvGuiOver = false;
      m_dvOverlaysOver = false;
-@@ -733,6 +743,58 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -733,6 +742,58 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
        }
        else if (m_dvPrepared.clean && m_dvVerify.WantsCopy())
          copied = m_dvBridge->VerifyKeep();
@@ -8286,7 +8642,7 @@ index a422172..ce9f503 100644
        // The way that waits: for the GPU here, and then for the flip in the commit. A frame
        // ahead (see CDVAhead): the kernel waits for the GPU, by the fence of the frame, and
        // the commit returns at once.
-@@ -896,6 +958,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -896,6 +957,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
        }
      }
      // Hades: (a check whose frame was not packed: nothing to compare)
@@ -8294,7 +8650,23 @@ index a422172..ce9f503 100644
      if (m_dvVerifyPending)
      {
        m_dvVerifyPending = false;
-@@ -6642,6 +6705,11 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+@@ -1120,6 +1182,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       }
+       // Nothing was prepared this pass (before the first frame, after a flush): no buffer swap
+       // paces the loop, so wait as the ordinary path does when nothing is rendered.
++      m_dvTelemetryPending = {};
+       DVAheadForgetFlip(); // (the next flip does not follow the last one)
+       KODI::TIME::Sleep(10ms);
+     }
+@@ -1129,6 +1192,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     SendDisplayReset();
+     return;
+   }
++  m_dvTelemetryPending = {};
+   // Hades: a change of the output that waits for the next one (CModeChangeHold): nothing is
+   // committed meanwhile, and the display keeps the picture it has. VideoPlayer is told that the
+   // display is back all the same: the picture whose output the change waits for comes from it.
+@@ -6642,6 +6706,11 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
        dvbridge_measured_take(m_dvMeasured.get(), layer.pts, &l1Data);
        if (l1Data.measured)
        {
@@ -8306,7 +8678,7 @@ index a422172..ce9f503 100644
          l1.min = l1Data.min_pq / 4095.0f;
          l1.max = l1Data.max_pq / 4095.0f;
          l1.avg = l1Data.avg_pq / 4095.0f;
-@@ -6650,6 +6718,26 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+@@ -6650,6 +6719,26 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
        }
      }
    }
@@ -8333,7 +8705,7 @@ index a422172..ce9f503 100644
  
    // Hades: adapted to the display (an HDR10 target): what it costs, in the line of every 10 s
    const bool adapted = m_dvConvertMapping.enabled &&
-@@ -8375,6 +8463,7 @@ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& laye
+@@ -8375,6 +8464,7 @@ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& laye
  {
    m_dvFrame = false;
    m_dvRepeat = false;
@@ -8341,7 +8713,7 @@ index a422172..ce9f503 100644
    m_dvPrepared = {}; // (a picture of the tunnel is never kept on the screen in place of a new one)
    m_dvFramePts = layer.pts;
    m_dvStepFrame = {};
-@@ -9112,6 +9201,12 @@ void CWinSystemGbmGLESContext::DVMeasuredMetadata(const CDVBridgeGLES::Layer& la
+@@ -9112,6 +9202,12 @@ void CWinSystemGbmGLESContext::DVMeasuredMetadata(const CDVBridgeGLES::Layer& la
        this);
    dvbridge_measured_l1 l1;
    const bool measured = dvbridge_measured_take(m_dvMeasured.get(), layer.pts, &l1);
@@ -8354,7 +8726,7 @@ index a422172..ce9f503 100644
    ++m_dvMeasureFrames;
    m_dvMeasureLate += !measured;
    m_dvMeasureCuts += measured && l1.refresh;
-@@ -9264,6 +9359,12 @@ void CWinSystemGbmGLESContext::DVHdr10PlusMetadata(const CDVBridgeGLES::Layer& l
+@@ -9264,6 +9360,12 @@ void CWinSystemGbmGLESContext::DVHdr10PlusMetadata(const CDVBridgeGLES::Layer& l
        measured.min = l1.min_pq;
        measured.max = l1.max_pq;
        measured.avg = l1.avg_pq;
@@ -8367,7 +8739,7 @@ index a422172..ce9f503 100644
      }
      // (the measurement failed to set up for this picture, the first one it was asked for: as above)
      if (!DVBRIDGE::Hdr10PlusFillFor(true, DVBRIDGE::MeasurementUnavailable()))
-@@ -9386,6 +9487,12 @@ void CWinSystemGbmGLESContext::DVHdrVividMetadata(const CDVBridgeGLES::Layer& la
+@@ -9386,6 +9488,12 @@ void CWinSystemGbmGLESContext::DVHdrVividMetadata(const CDVBridgeGLES::Layer& la
      measured.min = l1.min_pq;
      measured.max = l1.max_pq;
      measured.avg = l1.avg_pq;
@@ -8380,7 +8752,7 @@ index a422172..ce9f503 100644
      if (DVBRIDGE::MeasurementUnavailable())
        return;
      out = m_dvHdrVividMeasure.After(cut, measured);
-@@ -9423,6 +9530,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+@@ -9423,6 +9531,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
  {
    m_dvFrame = false;
    m_dvRepeat = false;
@@ -8388,7 +8760,7 @@ index a422172..ce9f503 100644
    m_dvPrepared = {};
    m_dvFramePts = layer.pts;
    m_dvStepFrame = {};
-@@ -9727,6 +9835,38 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+@@ -9727,6 +9836,38 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
      m_dvPrepared = frame;
    else
      m_dvShown = {};
@@ -8427,7 +8799,7 @@ index a422172..ce9f503 100644
    // The load it turned out to be of: the same frame, with or without its residual.
    uint64_t load = 0;
    if (m_dvFrame && foreseen != 0)
-@@ -11091,6 +11231,7 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
+@@ -11091,6 +11232,7 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
    m_dvShown = {};
    m_dvPrepared = {};
    m_dvRepeat = false;
@@ -8435,7 +8807,7 @@ index a422172..ce9f503 100644
    m_dvVerifyPending = false;
    m_dvVerifyShownCopied = false;
    m_dvFailedFrames = 0;
-@@ -11216,6 +11357,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
+@@ -11216,6 +11358,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
    m_dvShown = {};
    m_dvPrepared = {};
    m_dvRepeat = false;
@@ -8443,7 +8815,7 @@ index a422172..ce9f503 100644
    m_dvVerifyPending = false;
    m_dvVerifyShownCopied = false;
    m_dvFailedFrames = 0;
-@@ -12028,6 +12170,8 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+@@ -12028,6 +12171,8 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
                            StringUtils::Format("{}x{}@{:.3f}", m_nWidth, m_nHeight, m_fRefreshRate));
    }
    AnnouncePlaybackMode(info);
@@ -8452,7 +8824,7 @@ index a422172..ce9f503 100644
  }
  
  void CWinSystemGbmGLESContext::AnnouncePlaybackMode(const std::map<std::string, std::string>& info)
-@@ -14246,6 +14390,7 @@ bool CWinSystemGbmGLESContext::DestroyWindowSystem()
+@@ -14246,6 +14391,7 @@ bool CWinSystemGbmGLESContext::DestroyWindowSystem()
    m_dvBridge.reset();
    EndDVConversion();
    ReleaseGuiComposite();
@@ -8460,7 +8832,7 @@ index a422172..ce9f503 100644
    return CWinSystemGbmEGLContext::DestroyWindowSystem();
  }
  #else
-@@ -14266,6 +14411,7 @@ bool CWinSystemGbmGLESContext::SetStereoModeInPlace(RESOLUTION_INFO& res)
+@@ -14266,6 +14412,7 @@ bool CWinSystemGbmGLESContext::SetStereoModeInPlace(RESOLUTION_INFO& res)
  bool CWinSystemGbmGLESContext::DestroyWindowSystem()
  {
    ReleaseGuiComposite();

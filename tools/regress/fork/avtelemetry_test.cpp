@@ -114,6 +114,7 @@ void TestAudioDspSineAndLfe()
   analyzer.AnalyzeWindow(ptrs, 4, N, SR, 3, names, weights, 5.0, "PCM", af);
 
   assert(af.valid);
+  assert(af.hasLfe);
   assert(std::fabs(af.peakDbfs - (-6.02f)) < 0.1f);
   assert(std::fabs(af.lfePeakDbfs - (-12.04f)) < 0.1f);
   assert(std::fabs(af.peakHz - 1000.0f) < 12.0f);
@@ -136,6 +137,7 @@ void TestTimelineSeekDeduplicationAndJson()
 
   AudioFrameMetrics af;
   af.valid = true;
+  af.hasLfe = true;
   af.peakDbfs = -8.0f;
   af.truePeakDbtp = -7.8f;
   af.rmsDbfs = -20.0f;
@@ -190,7 +192,7 @@ void TestTimelineSeekDeduplicationAndJson()
   assert(json.find("\"vf\":{\"valid\":true") != std::string::npos);
   assert(json.find("\"maxSec\":10") != std::string::npos);
   assert(json.find("\"dvComp\":\"CCM 001\"") != std::string::npos);
-  assert(json.find("\"af\":{\"valid\":true") != std::string::npos);
+  assert(json.find("\"af\":{\"valid\":true,\"hasLfe\":true") != std::string::npos);
   assert(json.find("\"maxDbSec\":10") != std::string::npos);
   assert(json.find("\"clips\":1") != std::string::npos);
   assert(json.find("\"sys\":{\"valid\":") != std::string::npos);
@@ -694,6 +696,56 @@ void TestSeekEpochDropsStalePixelJob()
   assert(vm.p99MaxNits < 250.0f);
 }
 
+// 9. High-resolution 16384-pt sub-bass FFT & stereo no-LFE fallback test
+void TestSubBass16kResAndStereoFallback()
+{
+  CAudioFrameAnalyzer analyzer;
+  constexpr int N = CAudioFrameAnalyzer::kSubBassFftSize;
+  constexpr int SR = 48000;
+
+  std::vector<float> chL(N, 0.0f);
+  std::vector<float> chR(N, 0.0f);
+  std::vector<float> chLfe(N, 0.0f);
+
+  // 28 Hz sub-bass tone at -12 dBFS (LFE) and mixed with 1000 Hz on 2.0 stereo
+  for (int i = 0; i < N; ++i)
+  {
+    const double t = static_cast<double>(i) / SR;
+    const float s28 = 0.25f * static_cast<float>(std::sin(2.0 * std::numbers::pi * 28.0 * t));
+    const float s1k = 0.25f * static_cast<float>(std::sin(2.0 * std::numbers::pi * 1000.0 * t));
+    chL[i] = s28 + s1k;
+    chR[i] = s28 + s1k;
+    chLfe[i] = s28;
+  }
+
+  // Case A: Dedicated LFE channel with 16384-pt resolution eliminates bin-1 (11.7 Hz) leakage
+  {
+    const float* ptrs[3] = {chL.data(), chR.data(), chLfe.data()};
+    std::array<std::string, kMaxChannels> names = {"L", "R", "LFE"};
+    std::array<float, kMaxChannels> weights = {1.0f, 1.0f, 0.0f};
+    AudioFrameMetrics af;
+    analyzer.AnalyzeWindow(ptrs, 3, N, SR, 2, names, weights, 1.0, "PCM", af);
+    assert(af.valid);
+    assert(af.hasLfe);
+    assert(std::fabs(af.lfePeakHz - 28.0f) < 0.8f);
+    assert(af.lfeBandwidthHz >= 20.0f && af.lfeBandwidthHz <= 30.0f);
+  }
+
+  // Case B: 2.0 stereo without LFE still extracts accurate 28 Hz sub-bass without infrasonic leakage
+  analyzer.Reset();
+  {
+    const float* ptrs[2] = {chL.data(), chR.data()};
+    std::array<std::string, kMaxChannels> names = {"L", "R"};
+    std::array<float, kMaxChannels> weights = {1.0f, 1.0f};
+    AudioFrameMetrics af;
+    analyzer.AnalyzeWindow(ptrs, 2, N, SR, -1, names, weights, 2.0, "PCM", af);
+    assert(af.valid);
+    assert(!af.hasLfe);
+    assert(std::fabs(af.lfePeakHz - 28.0f) < 0.8f);
+    assert(af.lfeBandwidthHz >= 20.0f && af.lfeBandwidthHz <= 30.0f);
+  }
+}
+
 } // namespace
 
 int main()
@@ -711,6 +763,7 @@ int main()
   TestRawPlanesBlackBarCropAndAlphaGuard();
   TestAuxTtlExpiryClearsFrozenStats();
   TestSeekEpochDropsStalePixelJob();
-  std::cout << "PASS: AVTelemetry host unit tests (all 13 suites passed)\n";
+  TestSubBass16kResAndStereoFallback();
+  std::cout << "PASS: AVTelemetry host unit tests (all 14 suites passed)\n";
   return 0;
 }
