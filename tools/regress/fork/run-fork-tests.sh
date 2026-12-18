@@ -48,6 +48,15 @@ EOF
     -I"$KODI_DIR/xbmc/windowing/gbm/drm" \
     "$SELF_DIR/dv_pcon_dual_mode_test.cpp" -o "$TMP/dv_pcon_dual_mode_test"
   "$TMP/dv_pcon_dual_mode_test"
+
+  echo "=== Running AVTelemetry optics + audio DSP + timeline + system host tests ==="
+  g++ -std=c++20 -O2 -Wall -Wextra -Wdouble-promotion -Werror=double-promotion -Wshadow -DAVTELEMETRY_NO_FFMPEG_TX \
+    -I"$KODI_DIR/xbmc/utils/avtelemetry" \
+    "$SELF_DIR/avtelemetry_test.cpp" \
+    "$KODI_DIR/xbmc/utils/avtelemetry/AVTelemetryMath.cpp" \
+    "$KODI_DIR/xbmc/utils/avtelemetry/AVTelemetrySystem.cpp" \
+    -o "$TMP/avtelemetry_test"
+  "$TMP/avtelemetry_test"
 else
   echo "SKIP: kodi not unpacked (run ./scripts/unpack kodi)"
 fi
