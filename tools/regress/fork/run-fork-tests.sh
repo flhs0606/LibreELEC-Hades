@@ -57,6 +57,16 @@ EOF
     "$KODI_DIR/xbmc/utils/avtelemetry/AVTelemetrySystem.cpp" \
     -o "$TMP/avtelemetry_test"
   "$TMP/avtelemetry_test"
+
+  echo "=== Running DTS:X transcode policy + bridge protocol host test ==="
+  g++ -std=c++20 -O2 -Wall -Wextra -Wshadow -DKODI_DTSX_STANDALONE_TEST \
+    -I"$KODI_DIR/xbmc" \
+    -I"$KODI_DIR/xbmc/cores/AudioEngine/Utils" \
+    -I"$KODI_DIR/xbmc/cores/AudioEngine/Encoders" \
+    "$SELF_DIR/dtsx_transcode_policy_test.cpp" \
+    "$KODI_DIR/xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.cpp" \
+    -o "$TMP/dtsx_transcode_policy_test"
+  "$TMP/dtsx_transcode_policy_test"
 else
   echo "SKIP: kodi not unpacked (run ./scripts/unpack kodi)"
 fi

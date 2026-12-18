@@ -43,6 +43,7 @@
 | `0400` / `0410` | VideoRenderers 与字幕优化 | GUI 折叠合成、RGB16 转换、L5 边缘保护与动态字幕偏移（`0400`）；4K50/60 色度缩放快速降级（`0410`） |
 | `0500` | VAAPI 复用与 BD 双层配对 | 硬件解码与 m2ts 双层识别 |
 | `0600` | AVS2 / AVS3 支持 | 多线程软解、TS probe、扩展名 |
+| `0650` | DTS:X / DTS-HD MA 重编码与 Audio Vivid 桥接 | 客户端协议、`CAEEncoderDTSX`、`AEDTSXTranscodePolicy`（从插件 `resources/settings.xml` 读取 6 个开关；单补丁 `kodi-0650-audioengine-dtsx-av3a-bridge.patch`） |
 | `0700` | UI 与杂项修复 | CJK 换行、FileItem 封面/非光盘镜像等小补丁 |
 | `0800` / `0810` | 文件系统与网络流优化 | 单连接重定向与 host 持久化（`0800`）、`.strm` 碟片镜像秒开与 UDF 缓存（`0810`） |
 | `0900` | 简体中文翻译（`zh_CN`） | 永远排在最后，独立生成与刷新 |
@@ -53,6 +54,7 @@
 - **回归测试独立目录**：本仓新增的单元测试与 mutant 脚本统一放在 **`tools/regress/fork/`**，尽量不往上游 `tools/regress/kodi-host/run-kodi-host.sh`、`mutants.py` 等大脚本中间插入代码。
 - **字符串 ID 高号段隔离**：
   - 核心字符串使用 `#64000+`，Estuary 皮肤使用 `#56020+`。
+  - 插件私有字符串使用插件自身 `resources/language/resource.language.*/strings.po` 的 `#32000+` 号段，不占用核心/皮肤号段。
   - 英文词条仅追加到对应 `.po` 文件末尾；中文翻译集中维护在 `system/language-overrides/resource.language.zh_cn.po` 与 Estuary `zh_cn/strings.po`。
 
 ### 2.4 线性提交 5 层结构
