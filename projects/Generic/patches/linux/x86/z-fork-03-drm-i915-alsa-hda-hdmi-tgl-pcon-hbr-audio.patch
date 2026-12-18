@@ -7,11 +7,13 @@ over a DisplayPort-to-HDMI protocol converter (e.g. Chrontel CH7218A):
 
 1. Restore PIN_OUT on Tiger Lake HDMI codec (0x80862812) alongside Alder
    Lake-P/N (0x8086281c) in adlp_restore_pin_out() and preserve PIN_OUT
-   in hdmi_pin_hbr_setup(), preventing permanent silence when an i915
-   modeset clears the pin widget control while a stream is in use.
+   on DP/PCON pins in hdmi_pin_hbr_setup(), preventing permanent silence when
+   an i915 modeset clears the pin widget control while a stream is in use.
 
 2. Serialize Gen12 DP audio bridge teardown/re-arming across format
-   transitions (PCM <-> Non-PCM/HBR/rate/channel changes):
+   transitions (PCM <-> Non-PCM/HBR/rate/channel changes), scoped to DP/PCON
+   encoders and DisplayPort ELD pins (conn_type == 1) so native HDMI pins
+   remain on the standard HDA path:
    - Mute pin output amp, clean up stream, disable AUDIO_OUTPUT_ENABLE
      with >= 45 ms drain, cycle AUD_CONFIG_N_VALUE_INDEX and restore DP
      N_VALUE_INDEX=1 while AUDIO_OUTPUT_ENABLE=0.
@@ -20,71 +22,12 @@ over a DisplayPort-to-HDMI protocol converter (e.g. Chrontel CH7218A):
      to 0, wait 45 ms on EPT transitions, and unmute after vblank.
    - Monitor Gen12 display audio backend status register 0x65f20 across
      all 3-bit status slots (mask 0x00924924, covering both pipe A bit 5
-     and pipe B bits 8/11) and power-cycle display + AUDIO_PLAYBACK to
-     auto-recover if a backend fault ever latches.
+     and pipe B bits 8/11) on DP encoders and power-cycle display +
+     AUDIO_PLAYBACK to auto-recover if a backend fault ever latches.
 
 ---
-diff --git a/include/drm/drm_audio_component.h b/include/drm/drm_audio_component.h
---- a/include/drm/drm_audio_component.h
-+++ b/include/drm/drm_audio_component.h
-@@ -82,6 +82,10 @@
- 	 */
- 	void (*pin_eld_notify)(void *audio_ptr, int port, int pipe);
- 	/**
-+	 * @bus_reset_notify: Notify HDA codec across display audio power-cycle recovery
-+	 */
-+	void (*bus_reset_notify)(void *audio_ptr, int stage);
-+	/**
- 	 * @pin2port: Check and convert from pin node to port number
- 	 *
- 	 * Called by HDA driver to check and convert from the pin widget node
-@@ -124,6 +128,10 @@
- 	 * @master_bind_complete: completion held during component master binding
- 	 */
- 	struct completion master_bind_complete;
-+	/**
-+	 * @pcon_fixup: Set by display driver when Gen12 DP/PCON HBR audio fixups apply
-+	 */
-+	bool pcon_fixup;
- };
- 
- #endif /* _DRM_AUDIO_COMPONENT_H_ */
-diff --git a/drivers/gpu/drm/i915/display/intel_audio_regs.h b/drivers/gpu/drm/i915/display/intel_audio_regs.h
---- a/drivers/gpu/drm/i915/display/intel_audio_regs.h
-+++ b/drivers/gpu/drm/i915/display/intel_audio_regs.h
-@@ -175,4 +175,16 @@
- #define AUD_CHICKENBIT_REG3		_MMIO(0x65F1C)
- #define  DACBE_DISABLE_MIN_HBLANK_FIX	REG_BIT(18)
- 
-+/* HDMI/DP audio FIFO status; latched bits are write-1-to-clear */
-+#define AUD_HDMI_FIFO_STATUS		_MMIO(0x650d4)
-+
-+/*
-+ * Display 12 audio backend fault status (undocumented). Bit 5 latches on
-+ * pipe A and bits 8/11 latch on pipe B when an HBR <-> PCM/AC3 switch hits
-+ * the Gen12 DP audio backend race; mask covers the fault MSB across all
-+ * 3-bit backend status slots (0x00492092 healthy -> 0x00492912 faulted).
-+ */
-+#define TGL_AUD_BE_FAULT_STATUS		_MMIO(0x65f20)
-+#define   TGL_AUD_BE_FAULT_MASK		0x00924924U
-+
- #endif /* __INTEL_AUDIO_REGS_H__ */
-diff --git a/drivers/gpu/drm/i915/display/intel_display_core.h b/drivers/gpu/drm/i915/display/intel_display_core.h
---- a/drivers/gpu/drm/i915/display/intel_display_core.h
-+++ b/drivers/gpu/drm/i915/display/intel_display_core.h
-@@ -111,7 +111,11 @@
- 	/* mutex for audio/video sync */
- 	struct mutex mutex;
- 	int power_refcount;
-+	struct ref_tracker *wakeref;
- 	u32 freq_cntrl;
-+	struct delayed_work fault_check_work;
-+	unsigned long last_fault_recovery;
-+	u8 fault_retry_count;
- 
- 	/* current audio state for the audio component hooks */
- 	struct intel_audio_state state[I915_MAX_TRANSCODERS];
 diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/display/intel_audio.c
+index 32f8c5e..0901e0d 100644
 --- a/drivers/gpu/drm/i915/display/intel_audio.c
 +++ b/drivers/gpu/drm/i915/display/intel_audio.c
 @@ -22,6 +22,7 @@
@@ -104,7 +47,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  #include "intel_display_types.h"
  #include "intel_display_wa.h"
  #include "intel_dp.h"
-@@ -86,6 +89,122 @@
+@@ -86,6 +89,122 @@ struct hdmi_aud_ncts {
  	int cts;
  };
  
@@ -227,7 +170,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  static const struct {
  	int clock;
  	u32 config;
-@@ -431,6 +550,14 @@
+@@ -431,6 +550,14 @@ static void hsw_audio_codec_disable(struct intel_encoder *encoder,
  	intel_de_rmw(display, HSW_AUD_PIN_ELD_CP_VLD,
  		     AUDIO_OUTPUT_ENABLE(cpu_transcoder), 0);
  
@@ -242,7 +185,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  	/*
  	 * WA_14020863754: Implement Audio Workaround
  	 * Corner case with Min Hblank Fix can cause audio hang
-@@ -574,6 +701,13 @@
+@@ -574,6 +701,13 @@ static void hsw_audio_codec_enable(struct intel_encoder *encoder,
  	if (intel_display_wa(display, INTEL_DISPLAY_WA_14020863754))
  		intel_de_rmw(display, AUD_CHICKENBIT_REG3, 0, DACBE_DISABLE_MIN_HBLANK_FIX);
  
@@ -256,7 +199,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  	/* Enable audio presence detect */
  	intel_de_rmw(display, HSW_AUD_PIN_ELD_CP_VLD,
  		     0, AUDIO_OUTPUT_ENABLE(cpu_transcoder));
-@@ -584,13 +718,16 @@
+@@ -584,13 +718,16 @@ static void hsw_audio_codec_enable(struct intel_encoder *encoder,
  	intel_de_rmw(display, HSW_AUD_PIN_ELD_CP_VLD,
  		     AUDIO_ELD_VALID(cpu_transcoder), 0);
  
@@ -279,7 +222,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  
  	mutex_unlock(&display->audio.mutex);
  }
-@@ -946,6 +1083,11 @@
+@@ -946,6 +1083,11 @@ void intel_audio_codec_enable(struct intel_encoder *encoder,
  	intel_lpe_audio_notify(display, cpu_transcoder, port, crtc_state->eld,
  			       crtc_state->port_clock,
  			       intel_crtc_has_dp_encoder(crtc_state));
@@ -291,7 +234,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  }
  
  /**
-@@ -978,7 +1120,10 @@
+@@ -978,7 +1120,10 @@ void intel_audio_codec_disable(struct intel_encoder *encoder,
  		    encoder->base.base.id, encoder->base.name,
  		    crtc->base.base.id, crtc->base.name);
  
@@ -303,7 +246,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  		display->audio.funcs->audio_codec_disable(encoder, old_crtc_state, old_conn_state);
  
  	mutex_lock(&display->audio.mutex);
-@@ -1005,6 +1150,9 @@
+@@ -1005,6 +1150,9 @@ void intel_audio_codec_disable(struct intel_encoder *encoder,
  	}
  
  	intel_lpe_audio_notify(display, cpu_transcoder, port, NULL, 0, false);
@@ -313,7 +256,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  }
  
  static void intel_acomp_get_config(struct intel_encoder *encoder,
-@@ -1205,49 +1353,108 @@
+@@ -1205,49 +1353,108 @@ int intel_audio_min_cdclk(const struct intel_crtc_state *crtc_state)
  	return min_cdclk;
  }
  
@@ -444,7 +387,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  }
  
  static void intel_audio_component_codec_wake_override(struct device *kdev,
-@@ -1369,15 +1576,62 @@
+@@ -1369,15 +1576,63 @@ static int intel_audio_component_sync_audio_rate(struct device *kdev, int port,
  	}
  
  	encoder = audio_state->encoder;
@@ -481,9 +424,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
 +
 +		vld = intel_de_read(display, HSW_AUD_PIN_ELD_CP_VLD);
 +		was_enabled = !!(vld & AUDIO_OUTPUT_ENABLE(trans));
- 
--	/* FIXME get rid of the crtc->config stuff */
--	hsw_audio_config_update(encoder, crtc->config);
++
 +		acomp->aud_sample_rate[port] = rate;
 +		intel_de_write(display, AUD_HDMI_FIFO_STATUS,
 +			       intel_de_read(display, AUD_HDMI_FIFO_STATUS));
@@ -497,12 +438,15 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
 +	} else {
 +		/* port must be valid now, otherwise the cpu_transcoder will be invalid */
 +		acomp->aud_sample_rate[port] = rate;
-+
+ 
+-	/* FIXME get rid of the crtc->config stuff */
+-	hsw_audio_config_update(encoder, crtc->config);
 +		/* FIXME get rid of the crtc->config stuff */
 +		hsw_audio_config_update(encoder, crtc->config);
 +	}
 +
-+	if (intel_audio_is_gen12_dp_fixup(display)) {
++	if (intel_audio_is_gen12_dp_fixup(display) && crtc->config &&
++	    intel_crtc_has_dp_encoder(crtc->config)) {
 +		unsigned long delay = tgl_audio_fault_latched(display, NULL) ? 150 : 250;
 +
 +		mod_delayed_work(system_dfl_wq, &display->audio.fault_check_work,
@@ -511,7 +455,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  
   unlock:
  	mutex_unlock(&display->audio.mutex);
-@@ -1443,6 +1697,7 @@
+@@ -1443,6 +1698,7 @@ static int intel_audio_component_bind(struct device *drv_kdev,
  	drm_modeset_lock_all(display->drm);
  	acomp->base.ops = &intel_audio_component_ops;
  	acomp->base.dev = drv_kdev;
@@ -519,7 +463,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  	BUILD_BUG_ON(MAX_PORTS != I915_MAX_PORTS);
  	for (i = 0; i < ARRAY_SIZE(acomp->aud_sample_rate); i++)
  		acomp->aud_sample_rate[i] = 0;
-@@ -1571,6 +1826,8 @@
+@@ -1571,6 +1827,8 @@ static void intel_audio_component_cleanup(struct intel_display *display)
   */
  void intel_audio_init(struct intel_display *display)
  {
@@ -528,7 +472,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  	if (intel_lpe_audio_init(display) < 0)
  		intel_audio_component_init(display);
  }
-@@ -1587,6 +1844,7 @@
+@@ -1587,6 +1845,7 @@ void intel_audio_register(struct intel_display *display)
   */
  void intel_audio_deinit(struct intel_display *display)
  {
@@ -536,80 +480,91 @@ diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/d
  	if (display->audio.lpe.platdev)
  		intel_lpe_audio_teardown(display);
  	else
-diff --git a/sound/hda/codecs/hdmi/hdmi_local.h b/sound/hda/codecs/hdmi/hdmi_local.h
---- a/sound/hda/codecs/hdmi/hdmi_local.h
-+++ b/sound/hda/codecs/hdmi/hdmi_local.h
-@@ -6,6 +6,7 @@
- #ifndef __HDA_HDMI_LOCAL_H
- #define __HDA_HDMI_LOCAL_H
+diff --git a/drivers/gpu/drm/i915/display/intel_audio_regs.h b/drivers/gpu/drm/i915/display/intel_audio_regs.h
+index f3d2a99..946f9f7 100644
+--- a/drivers/gpu/drm/i915/display/intel_audio_regs.h
++++ b/drivers/gpu/drm/i915/display/intel_audio_regs.h
+@@ -175,4 +175,16 @@
+ #define AUD_CHICKENBIT_REG3		_MMIO(0x65F1C)
+ #define  DACBE_DISABLE_MIN_HBLANK_FIX	REG_BIT(18)
  
-+#include <linux/ktime.h>
- #include <sound/core.h>
- #include <sound/jack.h>
- #include <sound/hdaudio.h>
-@@ -52,11 +53,26 @@
- 	bool non_pcm;
- 	bool chmap_set;		/* channel-map override by ALSA API? */
- 	unsigned char chmap[8]; /* ALSA API channel-map */
-+	bool hw_state_valid;
-+	bool hw_non_pcm;
-+	bool hw_hbr;
-+	int hw_rate;
-+	int hw_channels;
-+	bool hw_chmap_set;
-+	unsigned char hw_chmap[8];
-+	int pending_rate;
-+	bool need_bridge_reset;
-+	bool defer_unmute;
-+	ktime_t last_bridge_reset;
- #ifdef CONFIG_SND_PROC_FS
- 	struct snd_info_entry *proc_entry;
- #endif
++/* HDMI/DP audio FIFO status; latched bits are write-1-to-clear */
++#define AUD_HDMI_FIFO_STATUS		_MMIO(0x650d4)
++
++/*
++ * Display 12 audio backend fault status (undocumented). Bit 5 latches on
++ * pipe A and bits 8/11 latch on pipe B when an HBR <-> PCM/AC3 switch hits
++ * the Gen12 DP audio backend race; mask covers the fault MSB across all
++ * 3-bit backend status slots (0x00492092 healthy -> 0x00492912 faulted).
++ */
++#define TGL_AUD_BE_FAULT_STATUS		_MMIO(0x65f20)
++#define   TGL_AUD_BE_FAULT_MASK		0x00924924U
++
+ #endif /* __INTEL_AUDIO_REGS_H__ */
+diff --git a/drivers/gpu/drm/i915/display/intel_display_core.h b/drivers/gpu/drm/i915/display/intel_display_core.h
+index f28a7e8..89cc01e 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_core.h
++++ b/drivers/gpu/drm/i915/display/intel_display_core.h
+@@ -111,7 +111,11 @@ struct intel_audio {
+ 	/* mutex for audio/video sync */
+ 	struct mutex mutex;
+ 	int power_refcount;
++	struct ref_tracker *wakeref;
+ 	u32 freq_cntrl;
++	struct delayed_work fault_check_work;
++	unsigned long last_fault_recovery;
++	u8 fault_retry_count;
+ 
+ 	/* current audio state for the audio component hooks */
+ 	struct intel_audio_state state[I915_MAX_TRANSCODERS];
+diff --git a/include/drm/drm_audio_component.h b/include/drm/drm_audio_component.h
+index 5a4cd1f..2e5ff8d 100644
+--- a/include/drm/drm_audio_component.h
++++ b/include/drm/drm_audio_component.h
+@@ -81,6 +81,10 @@ struct drm_audio_component_audio_ops {
+ 	 * mode).
+ 	 */
+ 	void (*pin_eld_notify)(void *audio_ptr, int port, int pipe);
++	/**
++	 * @bus_reset_notify: Notify HDA codec across display audio power-cycle recovery
++	 */
++	void (*bus_reset_notify)(void *audio_ptr, int stage);
+ 	/**
+ 	 * @pin2port: Check and convert from pin node to port number
+ 	 *
+@@ -124,6 +128,10 @@ struct drm_audio_component {
+ 	 * @master_bind_complete: completion held during component master binding
+ 	 */
+ 	struct completion master_bind_complete;
++	/**
++	 * @pcon_fixup: Set by display driver when Gen12 DP/PCON HBR audio fixups apply
++	 */
++	bool pcon_fixup;
  };
  
-+/* HBR should be Non-PCM, 8 channels */
-+#define is_hbr_format(format) \
-+	(((format) & AC_FMT_TYPE_NON_PCM) && ((format) & AC_FMT_CHAN_MASK) == 7)
-+
- /* operations used by generic code that can be overridden by codec drivers */
- struct hdmi_ops {
- 	int (*pin_get_eld)(struct hda_codec *codec, hda_nid_t pin_nid,
-@@ -74,6 +90,9 @@
- 			    hda_nid_t pin_nid, int dev_id, u32 stream_tag,
- 			    int format);
- 
-+	void (*set_chmap)(struct hda_codec *codec,
-+			  struct hdmi_spec_per_pin *per_pin);
-+
- 	/*
- 	 * Optional hook invoked at the beginning of the PCM prepare
- 	 * sequence, before the audio infoframe and stream format are
-@@ -152,6 +171,9 @@
- 	bool nv_dp_workaround; /* workaround DP audio infoframe for Nvidia */
- 
- 	bool intel_hsw_fixup;	/* apply Intel platform-specific fixups */
-+	bool intel_pcon_fixup;	/* apply Gen12 DP/PCON HBR audio fixups (set by i915) */
-+	bool pcon_bus_reset;	/* i915 audio fault recovery: bus reset in progress */
-+	bool pcon_bus_pm_ref;	/* ... and holds a controller runtime-PM ref */
- 	/*
- 	 * Non-generic VIA/NVIDIA specific
- 	 */
-@@ -283,6 +305,9 @@
- void snd_hda_hdmi_setup_audio_infoframe(struct hda_codec *codec,
- 					struct hdmi_spec_per_pin *per_pin,
- 					bool non_pcm);
-+void snd_hda_hdmi_setup_audio_infoframe_muted(struct hda_codec *codec,
-+					      struct hdmi_spec_per_pin *per_pin,
-+					      bool non_pcm);
- 
- /* Audio component support */
- void snd_hda_hdmi_setup_drm_audio_ops(struct hda_codec *codec,
+ #endif /* _DRM_AUDIO_COMPONENT_H_ */
+diff --git a/include/sound/hda_codec.h b/include/sound/hda_codec.h
+index c7f29ad..ffa90b5 100644
+--- a/include/sound/hda_codec.h
++++ b/include/sound/hda_codec.h
+@@ -416,6 +416,7 @@ struct hda_spdif_out {
+ 	hda_nid_t nid;		/* Converter nid values relate to */
+ 	unsigned int status;	/* IEC958 status bits */
+ 	unsigned short ctls;	/* SPDIF control bits */
++	bool defer_nonaudio_clear; /* Gen12 DP/PCON: clear NONAUDIO while bridge is off */
+ };
+ struct hda_spdif_out *snd_hda_spdif_out_of_nid(struct hda_codec *codec,
+ 					       hda_nid_t nid);
 diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
+index 0e33245..f497ccb 100644
 --- a/sound/hda/codecs/hdmi/hdmi.c
 +++ b/sound/hda/codecs/hdmi/hdmi.c
-@@ -500,14 +500,23 @@
+@@ -498,16 +498,25 @@ static void hdmi_checksum_audio_infoframe(struct hdmi_audio_infoframe *hdmi_ai)
+ 
+ static void hdmi_fill_audio_infoframe(struct hda_codec *codec,
  				      hda_nid_t pin_nid,
- 				      u8 *dip, int size)
+-				      u8 *dip, int size)
++				      u8 *dip, int size, bool pcon_dp)
  {
 +	struct hdmi_spec *spec = codec->spec;
  	int i;
@@ -620,7 +575,7 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  	hdmi_set_dip_index(codec, pin_nid, 0x0, 0x0);
 -	for (i = 0; i < size; i++)
 -		hdmi_write_dip_byte(codec, pin_nid, dip[i]);
-+	if (spec->intel_pcon_fixup) {
++	if (spec->intel_pcon_fixup && pcon_dp) {
 +		for (i = 0; i < 32; i++)
 +			hdmi_write_dip_byte(codec, pin_nid,
 +					    (i < size) ? dip[i] : 0x00);
@@ -633,18 +588,24 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  }
  
  static bool hdmi_infoframe_uptodate(struct hda_codec *codec, hda_nid_t pin_nid,
-@@ -585,8 +594,8 @@
+@@ -585,13 +594,13 @@ static void hdmi_pin_setup_infoframe(struct hda_codec *codec,
  	 * sizeof(*dp_ai) to avoid partial match/update problems when
  	 * the user switches between HDMI/DP monitors.
  	 */
 -	if (!hdmi_infoframe_uptodate(codec, pin_nid, ai.bytes,
 -					sizeof(ai))) {
-+	if (spec->intel_pcon_fixup ||
++	if ((spec->intel_pcon_fixup && conn_type == 1) ||
 +	    !hdmi_infoframe_uptodate(codec, pin_nid, ai.bytes, sizeof(ai))) {
  		codec_dbg(codec, "%s: pin NID=0x%x channels=%d ca=0x%02x\n",
  			  __func__, pin_nid, active_channels, ca);
  		hdmi_stop_infoframe_trans(codec, pin_nid);
-@@ -646,6 +655,40 @@
+ 		hdmi_fill_audio_infoframe(codec, pin_nid,
+-					    ai.bytes, sizeof(ai));
++					    ai.bytes, sizeof(ai), conn_type == 1);
+ 		hdmi_start_infoframe_trans(codec, pin_nid);
+ 	}
+ }
+@@ -646,6 +655,40 @@ void snd_hda_hdmi_setup_audio_infoframe(struct hda_codec *codec,
  }
  EXPORT_SYMBOL_NS_GPL(snd_hda_hdmi_setup_audio_infoframe, "SND_HDA_CODEC_HDMI");
  
@@ -685,7 +646,7 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  /*
   * Unsolicited events
   */
-@@ -747,13 +790,10 @@
+@@ -747,15 +790,23 @@ EXPORT_SYMBOL_NS_GPL(snd_hda_hdmi_generic_unsol_event, "SND_HDA_CODEC_HDMI");
   * Callbacks
   */
  
@@ -697,19 +658,32 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  			      int dev_id, bool hbr)
  {
 +	struct hdmi_spec *spec = codec->spec;
++	struct hdmi_spec_per_pin *per_pin = NULL;
++	bool pcon_dp = false;
  	int pinctl, new_pinctl;
  
++	if (spec->intel_pcon_fixup) {
++		int pin_idx = pin_id_to_pin_index(codec, pin_nid, dev_id);
++
++		if (pin_idx >= 0) {
++			per_pin = get_pin(spec, pin_idx);
++			pcon_dp = hdmi_pin_is_dp_pcon(codec, per_pin);
++		}
++	}
++
  	if (snd_hda_query_pin_caps(codec, pin_nid) & AC_PINCAP_HBR) {
-@@ -764,7 +804,7 @@
+ 		snd_hda_set_dev_select(codec, pin_nid, dev_id);
+ 		pinctl = snd_hda_codec_read(codec, pin_nid, 0,
+@@ -764,7 +815,7 @@ static int hdmi_pin_hbr_setup(struct hda_codec *codec, hda_nid_t pin_nid,
  		if (pinctl < 0)
  			return hbr ? -EINVAL : 0;
  
 -		new_pinctl = pinctl & ~AC_PINCTL_EPT;
-+		new_pinctl = (spec->intel_pcon_fixup ? (pinctl | PIN_OUT) : pinctl) & ~AC_PINCTL_EPT;
++		new_pinctl = (pcon_dp ? (pinctl | PIN_OUT) : pinctl) & ~AC_PINCTL_EPT;
  		if (hbr)
  			new_pinctl |= AC_PINCTL_EPT_HBR;
  		else
-@@ -776,10 +816,14 @@
+@@ -776,10 +827,14 @@ static int hdmi_pin_hbr_setup(struct hda_codec *codec, hda_nid_t pin_nid,
  			    pinctl == new_pinctl ? "" : "new-",
  			    new_pinctl);
  
@@ -718,24 +692,32 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  			snd_hda_codec_write(codec, pin_nid, 0,
  					    AC_VERB_SET_PIN_WIDGET_CONTROL,
  					    new_pinctl);
-+			if (spec->intel_pcon_fixup &&
++			if (pcon_dp &&
 +			    ((pinctl & AC_PINCTL_EPT) != (new_pinctl & AC_PINCTL_EPT)))
 +				msleep(45);
 +		}
  	} else if (hbr)
  		return -EINVAL;
  
-@@ -792,19 +836,34 @@
+@@ -792,19 +847,42 @@ int snd_hda_hdmi_setup_stream(struct hda_codec *codec,
  			      u32 stream_tag, int format)
  {
  	struct hdmi_spec *spec = codec->spec;
 +	bool hbr = is_hbr_format(format);
++	bool pcon_dp = false;
  	unsigned int param;
  	int err;
  
 -	err = spec->ops.pin_hbr_setup(codec, pin_nid, dev_id,
 -				      is_hbr_format(format));
-+	if (spec->intel_pcon_fixup && !hbr) {
++	if (spec->intel_pcon_fixup) {
++		int pin_idx = pin_id_to_pin_index(codec, pin_nid, dev_id);
++
++		if (pin_idx >= 0)
++			pcon_dp = hdmi_pin_is_dp_pcon(codec, get_pin(spec, pin_idx));
++	}
++
++	if (pcon_dp && !hbr) {
 +		param = snd_hda_codec_read(codec, cvt_nid, 0,
 +					   AC_VERB_GET_DIGI_CONVERT_1, 0);
 +		param = (param >> 16) & ~(AC_DIG3_ICT | AC_DIG3_KAE);
@@ -752,7 +734,7 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  
 -	if (spec->intel_hsw_fixup) {
 -
-+	if (spec->intel_pcon_fixup) {
++	if (pcon_dp) {
 +		if (hbr) {
 +			param = snd_hda_codec_read(codec, cvt_nid, 0,
 +						   AC_VERB_GET_DIGI_CONVERT_1, 0);
@@ -764,7 +746,7 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  		/*
  		 * on recent platforms IEC Coding Type is required for HBR
  		 * support, read current Digital Converter settings and set
-@@ -816,7 +875,7 @@
+@@ -816,7 +894,7 @@ int snd_hda_hdmi_setup_stream(struct hda_codec *codec,
  		param = (param >> 16) & ~(AC_DIG3_ICT);
  
  		/* on recent platforms ICT mode is required for HBR support */
@@ -773,11 +755,47 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  			param |= 0x1;
  
  		snd_hda_codec_write(codec, cvt_nid, 0,
-@@ -1188,6 +1247,19 @@
+@@ -950,6 +1028,17 @@ static int hdmi_pcm_open_no_pin(struct hda_pcm_stream *hinfo,
+ /*
+  * HDA PCM callbacks
+  */
++static void hdmi_update_spdif_defer_nonaudio(struct hda_codec *codec,
++					     hda_nid_t cvt_nid, bool defer)
++{
++	struct hda_spdif_out *spdif;
++
++	guard(mutex)(&codec->spdif_mutex);
++	spdif = snd_hda_spdif_out_of_nid(codec, cvt_nid);
++	if (spdif)
++		spdif->defer_nonaudio_clear = defer;
++}
++
+ static int hdmi_pcm_open(struct hda_pcm_stream *hinfo,
+ 			 struct hda_codec *codec,
+ 			 struct snd_pcm_substream *substream)
+@@ -1001,6 +1090,8 @@ static int hdmi_pcm_open(struct hda_pcm_stream *hinfo,
+ 	pin_cvt_fixup(codec, per_pin, 0);
+ 
+ 	snd_hda_spdif_ctls_assign(codec, pcm_idx, per_cvt->cvt_nid);
++	hdmi_update_spdif_defer_nonaudio(codec, per_cvt->cvt_nid,
++					 hdmi_pin_is_dp_pcon(codec, per_pin));
+ 
+ 	/* Initially set the converter's capabilities */
+ 	hinfo->channels_min = per_cvt->channels_min;
+@@ -1181,6 +1272,8 @@ static void hdmi_pcm_setup_pin(struct hdmi_spec *spec,
+ 				mux_idx);
+ 	}
+ 	snd_hda_spdif_ctls_assign(codec, per_pin->pcm_idx, hinfo->nid);
++	hdmi_update_spdif_defer_nonaudio(codec, hinfo->nid,
++					 hdmi_pin_is_dp_pcon(codec, per_pin));
+ 
+ 	non_pcm = check_non_pcm_per_cvt(codec, hinfo->nid);
+ 	if (substream->runtime)
+@@ -1188,6 +1281,19 @@ static void hdmi_pcm_setup_pin(struct hdmi_spec *spec,
  	per_pin->setup = true;
  	per_pin->mux_idx = mux_idx;
  
-+	if (spec->intel_pcon_fixup && non_pcm && !per_pin->hw_state_valid) {
++	if (hdmi_pin_is_dp_pcon(codec, per_pin) && non_pcm && !per_pin->hw_state_valid) {
 +		per_pin->defer_unmute = true;
 +		if (get_wcaps(codec, per_pin->pin_nid) & AC_WCAP_OUT_AMP) {
 +			snd_hda_set_dev_select(codec, per_pin->pin_nid,
@@ -793,11 +811,11 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  	snd_hda_hdmi_setup_audio_infoframe(codec, per_pin, non_pcm);
  }
  
-@@ -1197,9 +1269,28 @@
+@@ -1197,9 +1303,29 @@ static void hdmi_pcm_reset_pin(struct hdmi_spec *spec,
  	if (per_pin->pcm_idx >= 0 && per_pin->pcm_idx < spec->pcm_used)
  		snd_hda_spdif_ctls_unassign(per_pin->codec, per_pin->pcm_idx);
  
-+	if (spec->intel_pcon_fixup && per_pin->setup) {
++	if (hdmi_pin_is_dp_pcon(per_pin->codec, per_pin) && per_pin->setup) {
 +		int pm_ret = pm_runtime_get_if_in_use(hda_codec_dev(per_pin->codec));
 +
 +		if (pm_ret != 0) {
@@ -808,7 +826,7 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
 +						    AC_VERB_SET_AMP_GAIN_MUTE, AMP_OUT_MUTE);
 +			}
 +			if (per_pin->cvt_nid)
-+				snd_hda_codec_cleanup_stream(per_pin->codec, per_pin->cvt_nid);
++				__snd_hda_codec_cleanup_stream(per_pin->codec, per_pin->cvt_nid, 1);
 +			if (pm_ret > 0)
 +				pm_runtime_put_noidle(hda_codec_dev(per_pin->codec));
 +		}
@@ -819,49 +837,129 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  
 +	per_pin->hw_state_valid = false;
 +	per_pin->defer_unmute = false;
++	per_pin->is_pcon_dp = false;
  	per_pin->setup = false;
  	per_pin->channels = 0;
  }
-@@ -1764,13 +1855,23 @@
+@@ -1258,6 +1384,10 @@ static void update_eld(struct hda_codec *codec,
+ 	 */
+ 	pcm_jack = pin_idx_to_pcm_jack(codec, per_pin);
  
- 	/* Call sync_audio_rate to set the N/CTS/M manually if necessary */
- 	/* Todo: add DP1.2 MST audio support later */
--	if (codec_has_acomp(codec))
-+	if (!spec->intel_pcon_fixup && codec_has_acomp(codec))
- 		snd_hdac_sync_audio_rate(&codec->core, per_pin->pin_nid,
- 					 per_pin->dev_id, runtime->rate);
- 
- 	non_pcm = check_non_pcm_per_cvt(codec, cvt_nid);
- 	scoped_guard(mutex, &per_pin->lock) {
-+		bool hbr = is_hbr_format(format);
++	if (eld->eld_valid)
++		per_pin->is_pcon_dp = spec->intel_pcon_fixup &&
++				      eld->info.conn_type == 1;
 +
- 		per_pin->channels = substream->runtime->channels;
-+		per_pin->non_pcm = non_pcm;
-+		per_pin->pending_rate = runtime->rate;
-+		per_pin->need_bridge_reset =
-+			!per_pin->hw_state_valid ||
-+			per_pin->hw_non_pcm != non_pcm ||
-+			per_pin->hw_hbr != hbr ||
-+			per_pin->hw_rate != runtime->rate ||
-+			per_pin->hw_channels != substream->runtime->channels;
- 		per_pin->setup = true;
- 
- 		if (spec->ops.prepare)
-@@ -1784,7 +1885,8 @@
- 					    stripe);
+ 	if (!spec->static_pcm_mapping) {
+ 		if (eld->eld_valid) {
+ 			hdmi_attach_hda_pcm(spec, per_pin);
+@@ -1268,6 +1398,9 @@ static void update_eld(struct hda_codec *codec,
  		}
+ 	}
  
++	if (!eld->eld_valid)
++		per_pin->is_pcon_dp = false;
++
+ 	/* if pcm_idx == -1, it means this is in monitor connection event
+ 	 * we can get the correct pcm_idx now.
+ 	 */
+@@ -1751,40 +1884,58 @@ int snd_hda_hdmi_generic_pcm_prepare(struct hda_pcm_stream *hinfo,
+ 	}
+ 
+ 	per_pin = get_pin(spec, pin_idx);
++	{
++		bool pcon_dp;
++
++		scoped_guard(mutex, &per_pin->lock)
++			pcon_dp = hdmi_pin_is_dp_pcon(codec, per_pin);
++
++		/* Verify pin:cvt selections to avoid silent audio after S3.
++		 * After S3, the audio driver restores pin:cvt selections
++		 * but this can happen before gfx is ready and such selection
++		 * is overlooked by HW. Thus multiple pins can share a same
++		 * default converter and mute control will affect each other,
++		 * which can cause a resumed audio playback become silent
++		 * after S3.
++		 */
++		pin_cvt_fixup(codec, per_pin, 0);
++		hdmi_update_spdif_defer_nonaudio(codec, cvt_nid, pcon_dp);
++
++		/* Call sync_audio_rate to set the N/CTS/M manually if necessary */
++		/* Todo: add DP1.2 MST audio support later */
++		if (!pcon_dp && codec_has_acomp(codec))
++			snd_hdac_sync_audio_rate(&codec->core, per_pin->pin_nid,
++						 per_pin->dev_id, runtime->rate);
++
++		non_pcm = check_non_pcm_per_cvt(codec, cvt_nid);
++		scoped_guard(mutex, &per_pin->lock) {
++			bool hbr = is_hbr_format(format);
++
++			per_pin->channels = substream->runtime->channels;
++			per_pin->non_pcm = non_pcm;
++			per_pin->pending_rate = runtime->rate;
++			per_pin->need_bridge_reset =
++				!per_pin->hw_state_valid ||
++				per_pin->hw_non_pcm != non_pcm ||
++				per_pin->hw_hbr != hbr ||
++				per_pin->hw_rate != runtime->rate ||
++				per_pin->hw_channels != substream->runtime->channels;
++			per_pin->setup = true;
++
++			if (spec->ops.prepare)
++				spec->ops.prepare(codec, per_pin);
++
++			if (get_wcaps(codec, cvt_nid) & AC_WCAP_STRIPE) {
++				stripe = snd_hdac_get_stream_stripe_ctl(&codec->bus->core,
++									substream);
++				snd_hda_codec_write(codec, cvt_nid, 0,
++						    AC_VERB_SET_STRIPE_CONTROL,
++						    stripe);
++			}
+ 
+-	/* Verify pin:cvt selections to avoid silent audio after S3.
+-	 * After S3, the audio driver restores pin:cvt selections
+-	 * but this can happen before gfx is ready and such selection
+-	 * is overlooked by HW. Thus multiple pins can share a same
+-	 * default converter and mute control will affect each other,
+-	 * which can cause a resumed audio playback become silent
+-	 * after S3.
+-	 */
+-	pin_cvt_fixup(codec, per_pin, 0);
+-
+-	/* Call sync_audio_rate to set the N/CTS/M manually if necessary */
+-	/* Todo: add DP1.2 MST audio support later */
+-	if (codec_has_acomp(codec))
+-		snd_hdac_sync_audio_rate(&codec->core, per_pin->pin_nid,
+-					 per_pin->dev_id, runtime->rate);
+-
+-	non_pcm = check_non_pcm_per_cvt(codec, cvt_nid);
+-	scoped_guard(mutex, &per_pin->lock) {
+-		per_pin->channels = substream->runtime->channels;
+-		per_pin->setup = true;
+-
+-		if (spec->ops.prepare)
+-			spec->ops.prepare(codec, per_pin);
+-
+-		if (get_wcaps(codec, cvt_nid) & AC_WCAP_STRIPE) {
+-			stripe = snd_hdac_get_stream_stripe_ctl(&codec->bus->core,
+-								substream);
+-			snd_hda_codec_write(codec, cvt_nid, 0,
+-					    AC_VERB_SET_STRIPE_CONTROL,
+-					    stripe);
++			if (!pcon_dp)
++				snd_hda_hdmi_setup_audio_infoframe(codec, per_pin, non_pcm);
+ 		}
+-
 -		snd_hda_hdmi_setup_audio_infoframe(codec, per_pin, non_pcm);
-+		if (!spec->intel_pcon_fixup)
-+			snd_hda_hdmi_setup_audio_infoframe(codec, per_pin, non_pcm);
  	}
  	if (spec->dyn_pin_out) {
  		snd_hda_set_dev_select(codec, per_pin->pin_nid,
-@@ -1806,6 +1908,29 @@
+@@ -1806,7 +1957,34 @@ int snd_hda_hdmi_generic_pcm_cleanup(struct hda_pcm_stream *hinfo,
  				     struct hda_codec *codec,
  				     struct snd_pcm_substream *substream)
  {
+-	snd_hda_codec_cleanup_stream(codec, hinfo->nid);
 +	struct hdmi_spec *spec = codec->spec;
++	int do_now = 0;
 +
 +	if (spec->intel_pcon_fixup) {
 +		int pin_idx;
@@ -871,27 +969,31 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
 +			if (pin_idx >= 0) {
 +				struct hdmi_spec_per_pin *per_pin = get_pin(spec, pin_idx);
 +
-+				scoped_guard(mutex, &per_pin->lock) {
-+					if (get_wcaps(codec, per_pin->pin_nid) & AC_WCAP_OUT_AMP) {
-+						snd_hda_set_dev_select(codec, per_pin->pin_nid,
-+								       per_pin->dev_id);
-+						snd_hda_codec_write(codec, per_pin->pin_nid, 0,
-+								    AC_VERB_SET_AMP_GAIN_MUTE,
-+								    AMP_OUT_MUTE);
++				if (hdmi_pin_is_dp_pcon(codec, per_pin)) {
++					do_now = 1;
++					scoped_guard(mutex, &per_pin->lock) {
++						if (get_wcaps(codec, per_pin->pin_nid) & AC_WCAP_OUT_AMP) {
++							snd_hda_set_dev_select(codec, per_pin->pin_nid,
++									       per_pin->dev_id);
++							snd_hda_codec_write(codec, per_pin->pin_nid, 0,
++									    AC_VERB_SET_AMP_GAIN_MUTE,
++									    AMP_OUT_MUTE);
++						}
 +					}
 +				}
 +			}
 +		}
 +	}
 +
- 	snd_hda_codec_cleanup_stream(codec, hinfo->nid);
++	__snd_hda_codec_cleanup_stream(codec, hinfo->nid, do_now);
  	return 0;
  }
-@@ -1858,6 +1983,14 @@
+ EXPORT_SYMBOL_NS_GPL(snd_hda_hdmi_generic_pcm_cleanup, "SND_HDA_CODEC_HDMI");
+@@ -1858,6 +2036,14 @@ static int hdmi_pcm_close(struct hda_pcm_stream *hinfo,
  		}
  
  		guard(mutex)(&per_pin->lock);
-+		if (spec->intel_pcon_fixup &&
++		if (hdmi_pin_is_dp_pcon(codec, per_pin) &&
 +		    (get_wcaps(codec, per_pin->pin_nid) & AC_WCAP_OUT_AMP)) {
 +			snd_hda_set_dev_select(codec, per_pin->pin_nid,
 +					       per_pin->dev_id);
@@ -902,7 +1004,7 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  		per_pin->chmap_set = false;
  		memset(per_pin->chmap, 0, sizeof(per_pin->chmap));
  
-@@ -1913,8 +2046,12 @@
+@@ -1913,8 +2099,12 @@ static void hdmi_set_chmap(struct hdac_device *hdac, int pcm_idx,
  	guard(mutex)(&per_pin->lock);
  	per_pin->chmap_set = true;
  	memcpy(per_pin->chmap, chmap, ARRAY_SIZE(per_pin->chmap));
@@ -917,7 +1019,7 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  }
  
  static bool is_hdmi_pcm_attached(struct hdac_device *hdac, int pcm_idx)
-@@ -2348,6 +2485,7 @@
+@@ -2348,6 +2538,7 @@ void snd_hda_hdmi_setup_drm_audio_ops(struct hda_codec *codec,
  	wmb();
  	spec->drm_audio_ops.pin2port = ops->pin2port;
  	spec->drm_audio_ops.pin_eld_notify = ops->pin_eld_notify;
@@ -925,7 +1027,97 @@ diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
  	spec->drm_audio_ops.master_bind = ops->master_bind;
  	spec->drm_audio_ops.master_unbind = ops->master_unbind;
  }
+diff --git a/sound/hda/codecs/hdmi/hdmi_local.h b/sound/hda/codecs/hdmi/hdmi_local.h
+index be14b08..71b0fe2 100644
+--- a/sound/hda/codecs/hdmi/hdmi_local.h
++++ b/sound/hda/codecs/hdmi/hdmi_local.h
+@@ -6,6 +6,7 @@
+ #ifndef __HDA_HDMI_LOCAL_H
+ #define __HDA_HDMI_LOCAL_H
+ 
++#include <linux/ktime.h>
+ #include <sound/core.h>
+ #include <sound/jack.h>
+ #include <sound/hdaudio.h>
+@@ -52,11 +53,27 @@ struct hdmi_spec_per_pin {
+ 	bool non_pcm;
+ 	bool chmap_set;		/* channel-map override by ALSA API? */
+ 	unsigned char chmap[8]; /* ALSA API channel-map */
++	bool hw_state_valid;
++	bool is_pcon_dp;
++	bool hw_non_pcm;
++	bool hw_hbr;
++	int hw_rate;
++	int hw_channels;
++	bool hw_chmap_set;
++	unsigned char hw_chmap[8];
++	int pending_rate;
++	bool need_bridge_reset;
++	bool defer_unmute;
++	ktime_t last_bridge_reset;
+ #ifdef CONFIG_SND_PROC_FS
+ 	struct snd_info_entry *proc_entry;
+ #endif
+ };
+ 
++/* HBR should be Non-PCM, 8 channels */
++#define is_hbr_format(format) \
++	(((format) & AC_FMT_TYPE_NON_PCM) && ((format) & AC_FMT_CHAN_MASK) == 7)
++
+ /* operations used by generic code that can be overridden by codec drivers */
+ struct hdmi_ops {
+ 	int (*pin_get_eld)(struct hda_codec *codec, hda_nid_t pin_nid,
+@@ -74,6 +91,9 @@ struct hdmi_ops {
+ 			    hda_nid_t pin_nid, int dev_id, u32 stream_tag,
+ 			    int format);
+ 
++	void (*set_chmap)(struct hda_codec *codec,
++			  struct hdmi_spec_per_pin *per_pin);
++
+ 	/*
+ 	 * Optional hook invoked at the beginning of the PCM prepare
+ 	 * sequence, before the audio infoframe and stream format are
+@@ -152,6 +172,9 @@ struct hdmi_spec {
+ 	bool nv_dp_workaround; /* workaround DP audio infoframe for Nvidia */
+ 
+ 	bool intel_hsw_fixup;	/* apply Intel platform-specific fixups */
++	bool intel_pcon_fixup;	/* apply Gen12 DP/PCON HBR audio fixups (set by i915) */
++	bool pcon_bus_reset;	/* i915 audio fault recovery: bus reset in progress */
++	bool pcon_bus_pm_ref;	/* ... and holds a controller runtime-PM ref */
+ 	/*
+ 	 * Non-generic VIA/NVIDIA specific
+ 	 */
+@@ -173,6 +196,18 @@ struct hdmi_spec {
+ 	const struct snd_pcm_hw_constraint_list *hw_constraints_channels;
+ };
+ 
++/*
++ * Restrict Gen12 PCON audio fixups to DisplayPort pins (including active
++ * DP-to-HDMI converters), leaving native HDMI pins on the vanilla HDA path.
++ */
++static inline bool hdmi_pin_is_dp_pcon(struct hda_codec *codec,
++				       const struct hdmi_spec_per_pin *per_pin)
++{
++	const struct hdmi_spec *spec = codec->spec;
++
++	return spec->intel_pcon_fixup && per_pin && per_pin->is_pcon_dp;
++}
++
+ #ifdef CONFIG_SND_HDA_COMPONENT
+ static inline bool codec_has_acomp(struct hda_codec *codec)
+ {
+@@ -283,6 +318,9 @@ void snd_hda_hdmi_check_presence_and_report(struct hda_codec *codec,
+ void snd_hda_hdmi_setup_audio_infoframe(struct hda_codec *codec,
+ 					struct hdmi_spec_per_pin *per_pin,
+ 					bool non_pcm);
++void snd_hda_hdmi_setup_audio_infoframe_muted(struct hda_codec *codec,
++					      struct hdmi_spec_per_pin *per_pin,
++					      bool non_pcm);
+ 
+ /* Audio component support */
+ void snd_hda_hdmi_setup_drm_audio_ops(struct hda_codec *codec,
 diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi.c
+index cffa060..f003643 100644
 --- a/sound/hda/codecs/hdmi/intelhdmi.c
 +++ b/sound/hda/codecs/hdmi/intelhdmi.c
 @@ -4,11 +4,16 @@
@@ -945,7 +1137,7 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
  #include <sound/hda_codec.h>
  #include "hda_local.h"
  #include "hdmi_local.h"
-@@ -170,12 +175,110 @@
+@@ -170,12 +175,112 @@ static void intel_pin_eld_notify(void *audio_ptr, int port, int pipe)
  		return;
  
  	snd_hdac_i915_set_bclk(&codec->bus->core);
@@ -958,8 +1150,10 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
 +			if (pin_idx >= 0) {
 +				struct hdmi_spec_per_pin *per_pin = get_pin(spec, pin_idx);
 +
-+				scoped_guard(mutex, &per_pin->lock)
-+					per_pin->hw_state_valid = false;
++				scoped_guard(mutex, &per_pin->lock) {
++					if (per_pin->is_pcon_dp)
++						per_pin->hw_state_valid = false;
++				}
 +			}
 +		}
 +	}
@@ -1056,7 +1250,7 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
  };
  
  /* register i915 component pin_eld_notify callback */
-@@ -428,6 +531,17 @@
+@@ -428,6 +533,17 @@ static void intel_not_share_assigned_cvt_nid(struct hda_codec *codec,
   * sequence. It is re-enabled once the new stream has been set up, in
   * i915_hsw_setup_stream().
   */
@@ -1074,7 +1268,7 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
  static void i915_hsw_prepare(struct hda_codec *codec,
  			     struct hdmi_spec_per_pin *per_pin)
  {
-@@ -440,6 +554,115 @@
+@@ -440,6 +556,126 @@ static void i915_hsw_prepare(struct hda_codec *codec,
  	}
  }
  
@@ -1083,6 +1277,11 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
 +static void i915_hsw_pcon_prepare(struct hda_codec *codec,
 +				  struct hdmi_spec_per_pin *per_pin)
 +{
++	if (!hdmi_pin_is_dp_pcon(codec, per_pin)) {
++		i915_hsw_prepare(codec, per_pin);
++		return;
++	}
++
 +	if (!per_pin->cvt_nid)
 +		return;
 +
@@ -1100,7 +1299,7 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
 +
 +	per_pin->defer_unmute = true;
 +	intel_set_pin_mute(codec, per_pin->pin_nid, per_pin->dev_id, true);
-+	snd_hda_codec_cleanup_stream(codec, per_pin->cvt_nid);
++	__snd_hda_codec_cleanup_stream(codec, per_pin->cvt_nid, 1);
 +	usleep_range(100, 200);
 +
 +	per_pin->hw_state_valid = false;
@@ -1174,8 +1373,14 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
 +static void i915_hsw_set_chmap(struct hda_codec *codec,
 +			       struct hdmi_spec_per_pin *per_pin)
 +{
-+	int rate = per_pin->pending_rate ? per_pin->pending_rate : per_pin->hw_rate;
++	int rate;
 +
++	if (!hdmi_pin_is_dp_pcon(codec, per_pin)) {
++		snd_hda_hdmi_setup_audio_infoframe(codec, per_pin, per_pin->non_pcm);
++		return;
++	}
++
++	rate = per_pin->pending_rate ? per_pin->pending_rate : per_pin->hw_rate;
 +	if (!per_pin->hw_state_valid || !rate)
 +		return;
 +	if (per_pin->hw_chmap_set &&
@@ -1190,7 +1395,7 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
  /* setup_stream ops override for HSW+ */
  static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
  				 hda_nid_t pin_nid, int dev_id, u32 stream_tag,
-@@ -475,6 +698,95 @@
+@@ -475,6 +711,95 @@ static int i915_hsw_setup_stream(struct hda_codec *codec, hda_nid_t cvt_nid,
  	return res;
  }
  
@@ -1206,11 +1411,11 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
 +	bool chmap_changed = false;
 +	int res;
 +
-+	haswell_verify_D0(codec, cvt_nid, pin_nid);
++	if (!hdmi_pin_is_dp_pcon(codec, per_pin))
++		return i915_hsw_setup_stream(codec, cvt_nid, pin_nid, dev_id,
++					     stream_tag, format);
 +
-+	if (!per_pin)
-+		return snd_hda_hdmi_setup_stream(codec, cvt_nid, pin_nid,
-+						 dev_id, stream_tag, format);
++	haswell_verify_D0(codec, cvt_nid, pin_nid);
 +
 +	guard(mutex)(&per_pin->lock);
 +
@@ -1286,7 +1491,7 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
  /*
   * The output of an HDMI pin of the Alder Lake-P codec (Alder Lake-N has it too), set again where
   * the display left it off. A mode set of i915 that disables and enables the audio of the
-@@ -494,7 +806,8 @@
+@@ -494,7 +819,8 @@ static void adlp_restore_pin_out(struct hda_codec *codec,
  	struct hdmi_spec *spec = codec->spec;
  	int pinctl;
  
@@ -1296,7 +1501,7 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
  		return;
  	if (per_pin->pcm_idx < 0 ||
  	    !test_bit(per_pin->pcm_idx, &spec->pcm_in_use) ||
-@@ -537,6 +850,18 @@
+@@ -537,6 +863,18 @@ static int i915_hdmi_suspend(struct hda_codec *codec)
  	bool silent_streams = false;
  	int pin_idx, res;
  
@@ -1315,7 +1520,7 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
  	res = snd_hda_hdmi_generic_suspend(codec);
  	if (spec->silent_stream_type != SILENT_STREAM_KAE)
  		return res;
-@@ -572,12 +897,28 @@
+@@ -572,12 +910,28 @@ static int i915_hdmi_suspend(struct hda_codec *codec)
  	return res;
  }
  
@@ -1344,7 +1549,7 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
  	if (spec->silent_stream_type != SILENT_STREAM_KAE)
  		return res;
  
-@@ -632,6 +973,7 @@
+@@ -632,6 +986,7 @@ static int alloc_intel_hdmi(struct hda_codec *codec)
  /* parse and post-process for Intel codecs */
  static int parse_intel_hdmi(struct hda_codec *codec)
  {
@@ -1352,19 +1557,17 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
  	int err, retries = 3;
  
  	do {
-@@ -641,6 +983,11 @@
+@@ -641,6 +996,9 @@ static int parse_intel_hdmi(struct hda_codec *codec)
  	if (err < 0)
  		return err;
  
-+	if (spec->intel_pcon_fixup) {
-+		codec->no_sticky_stream = 1;
++	if (spec->intel_pcon_fixup)
 +		intel_clear_all_kae(codec);
-+	}
 +
  	snd_hda_hdmi_generic_init_per_pins(codec);
  	register_i915_notifier(codec);
  	return 0;
-@@ -659,6 +1006,10 @@
+@@ -659,6 +1017,10 @@ static int intel_hsw_common_init(struct hda_codec *codec, hda_nid_t vendor_nid,
  	spec->port_map = port_map;
  	spec->port_num = port_num;
  	spec->intel_hsw_fixup = true;
@@ -1375,7 +1578,7 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
  	spec->dev_num = dev_num;
  
  	intel_haswell_enable_all_pins(codec, true);
-@@ -669,8 +1020,14 @@
+@@ -669,8 +1031,14 @@ static int intel_hsw_common_init(struct hda_codec *codec, hda_nid_t vendor_nid,
  	codec->depop_delay = 0;
  	codec->auto_runtime_pm = 1;
  
@@ -1393,6 +1596,7 @@ diff --git a/sound/hda/codecs/hdmi/intelhdmi.c b/sound/hda/codecs/hdmi/intelhdmi
  	spec->ops.silent_stream = i915_set_silent_stream;
  
 diff --git a/sound/hda/common/codec.c b/sound/hda/common/codec.c
+index e367cc1..7abbc19 100644
 --- a/sound/hda/common/codec.c
 +++ b/sound/hda/common/codec.c
 @@ -7,6 +7,7 @@
@@ -1417,7 +1621,7 @@ diff --git a/sound/hda/common/codec.c b/sound/hda/common/codec.c
  static int call_exec_verb(struct hda_bus *bus, struct hda_codec *codec,
  			  unsigned int cmd, unsigned int flags,
  			  unsigned int *res)
-@@ -404,11 +412,15 @@
+@@ -404,11 +412,15 @@ int snd_hda_set_dev_select(struct hda_codec *codec, hda_nid_t nid, int dev_id)
  	/* AC_PAR_DEVLIST_LEN is 0 based. */
  	num_devices = snd_hda_get_num_devices(codec, nid) + 1;
  	/* If Device List Length is 0 (num_device = 1),
@@ -1436,16 +1640,16 @@ diff --git a/sound/hda/common/codec.c b/sound/hda/common/codec.c
  
  	/* Behavior of setting index being equal to or greater than
  	 * Device List Length is not predictable
-@@ -2307,9 +2319,16 @@
+@@ -2307,9 +2319,16 @@ static int snd_hda_spdif_default_put(struct snd_kcontrol *kcontrol,
  	val = convert_from_spdif_status(spdif->status);
  	val |= spdif->ctls & 1;
  	change = spdif->ctls != val;
 +	if (change && nid != (u16)-1) {
 +		bool skip_hw = false;
 +
-+		/* Gen12 PCON: NONAUDIO 1->0 is applied while audio bridge is off. */
++		/* Gen12 DP/PCON: NONAUDIO 1->0 is applied while audio bridge is off. */
 +		if ((spdif->ctls & AC_DIG1_NONAUDIO) && !(val & AC_DIG1_NONAUDIO))
-+			skip_hw = hda_intel_pcon_fixup(codec);
++			skip_hw = spdif->defer_nonaudio_clear && hda_intel_pcon_fixup(codec);
 +		if (!skip_hw)
 +			set_dig_out_convert(codec, nid, val & 0xff, (val >> 8) & 0xff);
 +	}
@@ -1454,4 +1658,12 @@ diff --git a/sound/hda/common/codec.c b/sound/hda/common/codec.c
 -		set_dig_out_convert(codec, nid, val & 0xff, (val >> 8) & 0xff);
  	return change || spdif->status != old_status;
  }
+ 
+@@ -2510,6 +2529,7 @@ void snd_hda_spdif_ctls_unassign(struct hda_codec *codec, int idx)
+ 	guard(mutex)(&codec->spdif_mutex);
+ 	spdif = snd_array_elem(&codec->spdif_out, idx);
+ 	spdif->nid = (u16)-1;
++	spdif->defer_nonaudio_clear = false;
+ }
+ EXPORT_SYMBOL_GPL(snd_hda_spdif_ctls_unassign);
  
