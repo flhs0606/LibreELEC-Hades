@@ -78,6 +78,10 @@ int main(void)
 					      0x44, 0x88, 0x0d) != NULL);
 	CHECK(amdgpu_dv_pcon_converter_listed(ch7218_oui, ch7218_id,
 					      0x44, 0x88, 0x0e) == NULL);
+	CHECK(amdgpu_dv_pcon_converter_listed(ch7218_oui, ch7218_id,
+					      0x44, 0x70, 0x34) != NULL);
+	CHECK(amdgpu_dv_pcon_converter_listed(ch7218_oui, ch7218_id,
+					      0x44, 0x70, 0x35) == NULL);
 	CHECK(amdgpu_dv_pcon_converter_listed(zero_oui, ch7218_id,
 					      0x44, 0x88, 0x0d) == NULL);
 
@@ -125,9 +129,11 @@ int main(void)
 	CHECK(amdgpu_dv_pcon_takes(AMDGPU_DV_PCON_FORCED));
 
 	CHECK(amdgpu_dv_pcon_signalling_ok(false, false, false));
-	CHECK(!amdgpu_dv_pcon_signalling_ok(true, false, false));
+	CHECK(amdgpu_dv_pcon_signalling_ok(true, false, false));
 	CHECK(!amdgpu_dv_pcon_signalling_ok(false, true, false));
 	CHECK(!amdgpu_dv_pcon_signalling_ok(false, false, true));
+	CHECK(!amdgpu_dv_pcon_signalling_ok(true, true, false));
+	CHECK(!amdgpu_dv_pcon_signalling_ok(true, false, true));
 
 	/* 6. DP 1.4 InfoFrame SDP packing: AVI InfoFrame (17B) & Dolby VSIF (31B) */
 	{
