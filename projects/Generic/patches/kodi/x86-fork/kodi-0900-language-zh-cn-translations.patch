@@ -1,19 +1,19 @@
-From 7404369dd515dce8459e37db09f5d390943f6cc1 Mon Sep 17 00:00:00 2001
+From 1f21d9d0d614c0498f00cfb8ae458f962a4e7b80 Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
-Date: Tue, 8 Dec 2026 15:49:02 +0800
+Date: Wed, 16 Dec 2026 18:20:10 +0800
 Subject: [PATCH] kodi: bundle Simplified Chinese translations for Hades
  settings and v1.3.2 strings
 
 ---
- .../resource.language.zh_cn/strings.po        | 2071 ++++++++++++++++-
+ .../resource.language.zh_cn/strings.po        | 2175 ++++++++++++++++-
  cmake/installdata/common/common.txt           |    1 +
- .../resource.language.zh_cn.po                | 1950 ++++++++++++++++
+ .../resource.language.zh_cn.po                | 2042 ++++++++++++++++
  xbmc/resources/LocalizeStrings.cpp            |   12 +-
- 4 files changed, 3994 insertions(+), 40 deletions(-)
+ 4 files changed, 4190 insertions(+), 40 deletions(-)
  create mode 100644 system/language-overrides/resource.language.zh_cn.po
 
 diff --git a/addons/skin.estuary/language/resource.language.zh_cn/strings.po b/addons/skin.estuary/language/resource.language.zh_cn/strings.po
-index 86578ba..6679e77 100644
+index 86578ba..3bd2a7d 100644
 --- a/addons/skin.estuary/language/resource.language.zh_cn/strings.po
 +++ b/addons/skin.estuary/language/resource.language.zh_cn/strings.po
 @@ -17,18 +17,6 @@ msgstr ""
@@ -35,7 +35,7 @@ index 86578ba..6679e77 100644
  msgctxt "#31000"
  msgid "Now playing"
  msgstr "正在播放"
-@@ -811,38 +799,2063 @@ msgctxt "#31615"
+@@ -811,38 +799,2147 @@ msgctxt "#31615"
  msgid "Subtitle language"
  msgstr "字幕语言"
  
@@ -2126,6 +2126,90 @@ index 86578ba..6679e77 100644
 +msgctxt "#61175"
 +msgid "Hades lifts the darkest parts of the film to the black level that the display gives for Low-Latency in its Dolby Vision information, so that they are not crushed into its black: the darkest parts rise the most, brighter ones less, and the highlights not at all. Most OLED TVs give 0, and nothing changes; LCD TVs and projectors give about 0.005 to 0.27 cd/m². On a display whose real black is lower than the one it gives (some LCD TVs with local dimming), blacks then look grey: turn this off. Not used while 'Low-Latency: peak and colours set here' is on, which has its own black. Takes effect from the next video."
 +msgstr "Hades会将影片最暗部抬升至显示设备在杜比视界信息中为低延迟模式声明的黑位水平，避免暗部被压黑吞没：最暗处抬升最多，较亮处递减，高光部分保持不变。大多数OLED电视声明为0（无变化）；LCD电视与投影仪通常声明约0.005至0.27 cd/m²。若显示设备真实黑位低于其声明值（如部分带分区控光的LCD电视），暗场可能发灰，此时请关闭此项。开启“低延迟：手动指定目标峰值与色域”时此项不生效（后者自带独立黑位设置）。自下一部视频起生效。"
++
++msgctxt "#56200"
++msgid "DTS transcoding"
++msgstr "DTS重编码"
++
++msgctxt "#56201"
++msgid "Transcode Audio Vivid (AV3A), DTS:X Profile 2, and other non-passthrough audio tracks up to 48 kHz to lossless DTS:X or DTS-HD Master Audio over HDMI."
++msgstr "将 Audio Vivid (AV3A)、DTS:X Profile 2 以及其他无法源码直通的音频轨（最高 48 kHz）实时无损重编码为 DTS:X 或 DTS-HD Master Audio 并通过 HDMI 输出。"
++
++msgctxt "#56202"
++msgid "Immersive 3D audio (to DTS:X / DTS-HD MA)"
++msgstr "沉浸式三维音频（转为 DTS:X / DTS-HD MA）"
++
++msgctxt "#56203"
++msgid "Audio Vivid (AV3A) tracks"
++msgstr "Audio Vivid (AV3A) 音轨"
++
++msgctxt "#56204"
++msgid "Decode Audio Vivid (AVS3-P3 / AV3A) tracks including 3D objects, HOA, and height beds up to 7.1.4 and encode them losslessly to DTS:X when height channels are present, or DTS-HD Master Audio for bed-only layouts. Requires HDMI passthrough, a DTS-HD capable receiver, and /storage/.config/dtsx/libHwAudio_dtsx.so."
++msgstr "本地解码最高 7.1.4 的 Audio Vivid (AVS3-P3 / AV3A) 音轨（含三维声音对象、HOA 高阶立体声与天空声道床），在存在天空高度声道时无损编码为 DTS:X，仅平面声道床时无损编码为 DTS-HD Master Audio。需开启 HDMI 音频直通、连接支持 DTS-HD 的功放或回音壁，并放置 /storage/.config/dtsx/libHwAudio_dtsx.so。"
++
++msgctxt "#56205"
++msgid "DTS:X Profile 2 (DTS-UHD) tracks"
++msgstr "DTS:X Profile 2 (DTS-UHD) 音轨"
++
++msgctxt "#56206"
++msgid "Decode streaming DTS:X Profile 2 (DTS-UHD) tracks that AV receivers cannot bitstream directly and re-encode them losslessly to standard DTS:X (with height channels) or DTS-HD Master Audio. Requires HDMI passthrough, a DTS-HD capable receiver, and /storage/.config/dtsx/libHwAudio_dtsx.so."
++msgstr "本地解码功放无法直接源码直通的流媒体 DTS:X Profile 2 (DTS-UHD) 音轨，并实时无损重编码为标准 DTS:X（含高度声道时）或 DTS-HD Master Audio。需开启 HDMI 音频直通、连接支持 DTS-HD 的功放或回音壁，并放置 /storage/.config/dtsx/libHwAudio_dtsx.so。"
++
++msgctxt "#56207"
++msgid "Non-passthrough tracks (to DTS-HD MA)"
++msgstr "常规非直通音轨（转为 DTS-HD MA）"
++
++msgctxt "#56208"
++msgid "Multichannel non-passthrough tracks (> 2.0ch)"
++msgstr "多声道非直通音轨（> 2.0 声道）"
++
++msgctxt "#56209"
++msgid "Encode decoded multichannel tracks above 2.0 channels (such as 5.1/7.1 FLAC, LPCM, AAC, Opus, or Vorbis up to 48 kHz) losslessly to DTS-HD Master Audio (or DTS:X when height channels are present). Useful when eARC or optical/HDMI links restrict multichannel LPCM. Tracks above 48 kHz stay native PCM."
++msgstr "将高于 2.0 声道的非直通多声道音轨（如最高 48 kHz 的 5.1/7.1 FLAC、LPCM、AAC、Opus、Vorbis 等）实时无损编码为 DTS-HD Master Audio（含天空高度声道时编码为 DTS:X）。适用于 eARC 或 HDMI 链路限制多声道 LPCM 传输的场景。高于 48 kHz 的音轨保持原生 PCM 输出。"
++
++msgctxt "#56210"
++msgid "2.0 stereo non-passthrough tracks"
++msgstr "2.0 立体声非直通音轨"
++
++msgctxt "#56211"
++msgid "Encode 1.0/2.0 non-passthrough audio tracks up to 48 kHz (such as stereo FLAC, PCM, AAC, MP3, or Opus) losslessly to 24-bit DTS-HD Master Audio 2.0 bitstream output. Off by default so stereo tracks play as native PCM unless explicitly enabled."
++msgstr "将最高 48 kHz 的 1.0/2.0 非直通音频轨（如立体声 FLAC、PCM、AAC、MP3、Opus 等）实时无损编码为 24-bit DTS-HD Master Audio 2.0 源码比特流输出。默认关闭，未开启时立体声音轨按原生 PCM 输出。"
++
++msgctxt "#56212"
++msgid "Passthrough fallback (to DTS-HD MA)"
++msgstr "原生直通受限时的回退（转为 DTS-HD MA）"
++
++msgctxt "#56213"
++msgid "Non-passthrough Dolby tracks (TrueHD / E-AC-3 / AC-3)"
++msgstr "无法直通的杜比音轨（TrueHD / E-AC-3 / AC-3）"
++
++msgctxt "#56214"
++msgid "When native passthrough of Dolby TrueHD, Dolby Digital Plus (E-AC-3), or Dolby Digital (AC-3) is disabled or not supported by the sink, decode the track (up to 48 kHz) and encode it losslessly to DTS-HD Master Audio. Native Dolby passthrough always takes priority when enabled and supported."
++msgstr "当 Dolby TrueHD、Dolby Digital Plus (E-AC-3) 或 Dolby Digital (AC-3) 的原生直通被关闭或接收端不支持时，将解码后的音轨（最高 48 kHz）实时无损编码为 DTS-HD Master Audio 输出。当原生杜比直通已开启且设备支持时，始终优先使用原生直通。"
++
++msgctxt "#56215"
++msgid "Non-passthrough standard DTS tracks"
++msgstr "未开启直通的标准 DTS 音轨"
++
++msgctxt "#56216"
++msgid "When standard DTS core passthrough is disabled while DTS-HD Master Audio passthrough remains enabled and supported, decode standard DTS tracks (up to 48 kHz) and encode them losslessly to DTS-HD Master Audio. Native DTS passthrough always takes priority when enabled and supported."
++msgstr "当标准 DTS 核心直通被关闭、但 DTS-HD Master Audio 直通处于开启且可用状态时，将解码后的标准 DTS 音轨（最高 48 kHz）实时无损编码为 DTS-HD Master Audio 输出。当原生 DTS 直通已开启且设备支持时，始终优先使用原生直通。"
++
++msgctxt "#56220"
++msgid "DTS:X encoder library required"
++msgstr "需要提供 DTS:X 编码动态库"
++
++msgctxt "#56221"
++msgid "Cannot enable DTS:X / DTS-HD MA transcoding because /storage/.config/dtsx/libHwAudio_dtsx.so was not found.\n\nPlease copy the 64-bit ARM64 (aarch64) libHwAudio_dtsx.so file to /storage/.config/dtsx/libHwAudio_dtsx.so (Samba share: Configfiles/dtsx/libHwAudio_dtsx.so) and try again."
++msgstr "未检测到 /storage/.config/dtsx/libHwAudio_dtsx.so，无法开启 DTS:X / DTS-HD MA 重编码功能。\n\n请先将 64 位 ARM64 (aarch64) 版本的 libHwAudio_dtsx.so 复制到 /storage/.config/dtsx/libHwAudio_dtsx.so（Samba 共享路径：Configfiles/dtsx/libHwAudio_dtsx.so）后再试。"
++
++msgctxt "#56222"
++msgid "The file at /storage/.config/dtsx/libHwAudio_dtsx.so is not a valid 64-bit ARM64 (aarch64) ELF shared library (a 32-bit ARM library cannot be used).\n\nPlease replace it with the 64-bit ARM64 libHwAudio_dtsx.so and try again."
++msgstr "位于 /storage/.config/dtsx/libHwAudio_dtsx.so 的文件不是有效的 64 位 ARM64 (aarch64) ELF 动态库（不支持 32 位 ARM 版本）。\n\n请替换为 64 位 ARM64 版本的 libHwAudio_dtsx.so 后再试。"
++
++msgctxt "#56223"
++msgid "The library at /storage/.config/dtsx/libHwAudio_dtsx.so does not export the required DTS_Xcoder_Transcode_API_* encoder symbols.\n\nPlease provide a full 64-bit ARM64 libHwAudio_dtsx.so with DTS:X XLL transcoding support and try again."
++msgstr "/storage/.config/dtsx/libHwAudio_dtsx.so 未导出所需的 DTS_Xcoder_Transcode_API_* 编码器符号。\n\n请提供包含完整 DTS:X XLL 重编码接口的 64 位 ARM64 版本 libHwAudio_dtsx.so 后再试。"
 diff --git a/cmake/installdata/common/common.txt b/cmake/installdata/common/common.txt
 index 27f15bc..fad182a 100644
 --- a/cmake/installdata/common/common.txt
@@ -2140,10 +2224,10 @@ index 27f15bc..fad182a 100644
  system/peripherals.xml
 diff --git a/system/language-overrides/resource.language.zh_cn.po b/system/language-overrides/resource.language.zh_cn.po
 new file mode 100644
-index 0000000..a0ee64e
+index 0000000..61a2298
 --- /dev/null
 +++ b/system/language-overrides/resource.language.zh_cn.po
-@@ -0,0 +1,1958 @@
+@@ -0,0 +1,2042 @@
 +# Hades: the translations of the settings this build adds, merged over the language
 +# addon by LocalizeStrings::Load. Keys are the core string ids of the English texts.
 +msgid ""
@@ -4102,6 +4186,90 @@ index 0000000..a0ee64e
 +msgctxt "#64107"
 +msgid "Offset from default position, in percentage of screen height. Negative moves up, positive moves down."
 +msgstr "相对于默认字幕位置的垂直偏移量，以屏幕高度百分比表示。负值向上移动，正值向下移动。"
++
++msgctxt "#64200"
++msgid "DTS transcoding"
++msgstr "DTS重编码"
++
++msgctxt "#64201"
++msgid "Transcode Audio Vivid (AV3A), DTS:X Profile 2, and other non-passthrough audio tracks up to 48 kHz to lossless DTS:X or DTS-HD Master Audio over HDMI."
++msgstr "将 Audio Vivid (AV3A)、DTS:X Profile 2 以及其他无法源码直通的音频轨（最高 48 kHz）实时无损重编码为 DTS:X 或 DTS-HD Master Audio 并通过 HDMI 输出。"
++
++msgctxt "#64202"
++msgid "Immersive 3D audio (to DTS:X / DTS-HD MA)"
++msgstr "沉浸式三维音频（转为 DTS:X / DTS-HD MA）"
++
++msgctxt "#64203"
++msgid "Audio Vivid (AV3A) tracks"
++msgstr "Audio Vivid (AV3A) 音轨"
++
++msgctxt "#64204"
++msgid "Decode Audio Vivid (AVS3-P3 / AV3A) tracks including 3D objects, HOA, and height beds up to 7.1.4 and encode them losslessly to DTS:X when height channels are present, or DTS-HD Master Audio for bed-only layouts. Requires HDMI passthrough, a DTS-HD capable receiver, and /storage/.config/dtsx/libHwAudio_dtsx.so."
++msgstr "本地解码最高 7.1.4 的 Audio Vivid (AVS3-P3 / AV3A) 音轨（含三维声音对象、HOA 高阶立体声与天空声道床），在存在天空高度声道时无损编码为 DTS:X，仅平面声道床时无损编码为 DTS-HD Master Audio。需开启 HDMI 音频直通、连接支持 DTS-HD 的功放或回音壁，并放置 /storage/.config/dtsx/libHwAudio_dtsx.so。"
++
++msgctxt "#64205"
++msgid "DTS:X Profile 2 (DTS-UHD) tracks"
++msgstr "DTS:X Profile 2 (DTS-UHD) 音轨"
++
++msgctxt "#64206"
++msgid "Decode streaming DTS:X Profile 2 (DTS-UHD) tracks that AV receivers cannot bitstream directly and re-encode them losslessly to standard DTS:X (with height channels) or DTS-HD Master Audio. Requires HDMI passthrough, a DTS-HD capable receiver, and /storage/.config/dtsx/libHwAudio_dtsx.so."
++msgstr "本地解码功放无法直接源码直通的流媒体 DTS:X Profile 2 (DTS-UHD) 音轨，并实时无损重编码为标准 DTS:X（含高度声道时）或 DTS-HD Master Audio。需开启 HDMI 音频直通、连接支持 DTS-HD 的功放或回音壁，并放置 /storage/.config/dtsx/libHwAudio_dtsx.so。"
++
++msgctxt "#64207"
++msgid "Non-passthrough tracks (to DTS-HD MA)"
++msgstr "常规非直通音轨（转为 DTS-HD MA）"
++
++msgctxt "#64208"
++msgid "Multichannel non-passthrough tracks (> 2.0ch)"
++msgstr "多声道非直通音轨（> 2.0 声道）"
++
++msgctxt "#64209"
++msgid "Encode decoded multichannel tracks above 2.0 channels (such as 5.1/7.1 FLAC, LPCM, AAC, Opus, or Vorbis up to 48 kHz) losslessly to DTS-HD Master Audio (or DTS:X when height channels are present). Useful when eARC or optical/HDMI links restrict multichannel LPCM. Tracks above 48 kHz stay native PCM."
++msgstr "将高于 2.0 声道的非直通多声道音轨（如最高 48 kHz 的 5.1/7.1 FLAC、LPCM、AAC、Opus、Vorbis 等）实时无损编码为 DTS-HD Master Audio（含天空高度声道时编码为 DTS:X）。适用于 eARC 或 HDMI 链路限制多声道 LPCM 传输的场景。高于 48 kHz 的音轨保持原生 PCM 输出。"
++
++msgctxt "#64210"
++msgid "2.0 stereo non-passthrough tracks"
++msgstr "2.0 立体声非直通音轨"
++
++msgctxt "#64211"
++msgid "Encode 1.0/2.0 non-passthrough audio tracks up to 48 kHz (such as stereo FLAC, PCM, AAC, MP3, or Opus) losslessly to 24-bit DTS-HD Master Audio 2.0 bitstream output. Off by default so stereo tracks play as native PCM unless explicitly enabled."
++msgstr "将最高 48 kHz 的 1.0/2.0 非直通音频轨（如立体声 FLAC、PCM、AAC、MP3、Opus 等）实时无损编码为 24-bit DTS-HD Master Audio 2.0 源码比特流输出。默认关闭，未开启时立体声音轨按原生 PCM 输出。"
++
++msgctxt "#64212"
++msgid "Passthrough fallback (to DTS-HD MA)"
++msgstr "原生直通受限时的回退（转为 DTS-HD MA）"
++
++msgctxt "#64213"
++msgid "Non-passthrough Dolby tracks (TrueHD / E-AC-3 / AC-3)"
++msgstr "无法直通的杜比音轨（TrueHD / E-AC-3 / AC-3）"
++
++msgctxt "#64214"
++msgid "When native passthrough of Dolby TrueHD, Dolby Digital Plus (E-AC-3), or Dolby Digital (AC-3) is disabled or not supported by the sink, decode the track (up to 48 kHz) and encode it losslessly to DTS-HD Master Audio. Native Dolby passthrough always takes priority when enabled and supported."
++msgstr "当 Dolby TrueHD、Dolby Digital Plus (E-AC-3) 或 Dolby Digital (AC-3) 的原生直通被关闭或接收端不支持时，将解码后的音轨（最高 48 kHz）实时无损编码为 DTS-HD Master Audio 输出。当原生杜比直通已开启且设备支持时，始终优先使用原生直通。"
++
++msgctxt "#64215"
++msgid "Non-passthrough standard DTS tracks"
++msgstr "未开启直通的标准 DTS 音轨"
++
++msgctxt "#64216"
++msgid "When standard DTS core passthrough is disabled while DTS-HD Master Audio passthrough remains enabled and supported, decode standard DTS tracks (up to 48 kHz) and encode them losslessly to DTS-HD Master Audio. Native DTS passthrough always takes priority when enabled and supported."
++msgstr "当标准 DTS 核心直通被关闭、但 DTS-HD Master Audio 直通处于开启且可用状态时，将解码后的标准 DTS 音轨（最高 48 kHz）实时无损编码为 DTS-HD Master Audio 输出。当原生 DTS 直通已开启且设备支持时，始终优先使用原生直通。"
++
++msgctxt "#64220"
++msgid "DTS:X encoder library required"
++msgstr "需要提供 DTS:X 编码动态库"
++
++msgctxt "#64221"
++msgid "Cannot enable DTS:X / DTS-HD MA transcoding because /storage/.config/dtsx/libHwAudio_dtsx.so was not found.\n\nPlease copy the 64-bit ARM64 (aarch64) libHwAudio_dtsx.so file to /storage/.config/dtsx/libHwAudio_dtsx.so (Samba share: Configfiles/dtsx/libHwAudio_dtsx.so) and try again."
++msgstr "未检测到 /storage/.config/dtsx/libHwAudio_dtsx.so，无法开启 DTS:X / DTS-HD MA 重编码功能。\n\n请先将 64 位 ARM64 (aarch64) 版本的 libHwAudio_dtsx.so 复制到 /storage/.config/dtsx/libHwAudio_dtsx.so（Samba 共享路径：Configfiles/dtsx/libHwAudio_dtsx.so）后再试。"
++
++msgctxt "#64222"
++msgid "The file at /storage/.config/dtsx/libHwAudio_dtsx.so is not a valid 64-bit ARM64 (aarch64) ELF shared library (a 32-bit ARM library cannot be used).\n\nPlease replace it with the 64-bit ARM64 libHwAudio_dtsx.so and try again."
++msgstr "位于 /storage/.config/dtsx/libHwAudio_dtsx.so 的文件不是有效的 64 位 ARM64 (aarch64) ELF 动态库（不支持 32 位 ARM 版本）。\n\n请替换为 64 位 ARM64 版本的 libHwAudio_dtsx.so 后再试。"
++
++msgctxt "#64223"
++msgid "The library at /storage/.config/dtsx/libHwAudio_dtsx.so does not export the required DTS_Xcoder_Transcode_API_* encoder symbols.\n\nPlease provide a full 64-bit ARM64 libHwAudio_dtsx.so with DTS:X XLL transcoding support and try again."
++msgstr "/storage/.config/dtsx/libHwAudio_dtsx.so 未导出所需的 DTS_Xcoder_Transcode_API_* 编码器符号。\n\n请提供包含完整 DTS:X XLL 重编码接口的 64 位 ARM64 版本 libHwAudio_dtsx.so 后再试。"
 diff --git a/xbmc/resources/LocalizeStrings.cpp b/xbmc/resources/LocalizeStrings.cpp
 index d169f20..6bce8af 100644
 --- a/xbmc/resources/LocalizeStrings.cpp
@@ -4133,5 +4301,5 @@ index d169f20..6bce8af 100644
    strings[20022].strTranslated = "";
    strings[20027].strTranslated = "°F";
 -- 
-2.43.0
+2.50.1 (Apple Git-155)
 
