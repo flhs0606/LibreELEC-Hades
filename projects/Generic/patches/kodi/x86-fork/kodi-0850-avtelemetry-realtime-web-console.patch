@@ -2119,7 +2119,7 @@ new file mode 100644
 index 0000000..8c29e71
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryMath.cpp
-@@ -0,0 +1,1766 @@
+@@ -0,0 +1,1778 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -2851,17 +2851,14 @@ index 0000000..8c29e71
 +
 +void CAudioFrameAnalyzer::EnsureSubBassFft()
 +{
-+  if (m_subBassHann.empty())
++  if (!m_subBass)
 +  {
-+    m_subBassHann.resize(kSubBassFftSize);
++    m_subBass = std::make_unique<SubBassWorkspace>();
 +    for (int i = 0; i < kSubBassFftSize; ++i)
 +    {
-+      m_subBassHann[i] = 0.5f * (1.0f - std::cos(2.0f * std::numbers::pi_v<float> * i /
-+                                                  static_cast<float>(kSubBassFftSize)));
++      m_subBass->hann[i] = 0.5f * (1.0f - std::cos(2.0f * std::numbers::pi_v<float> * i /
++                                                    static_cast<float>(kSubBassFftSize)));
 +    }
-+    m_subBassIn.assign(kSubBassFftSize + 4, 0.0f);
-+    m_subBassOut.assign(kSubBassFftSize + 4, 0.0f);
-+    m_subBassMagSq.assign(kSubBassFftSize / 2 + 1, 0.0f);
 +  }
 +#ifndef AVTELEMETRY_NO_FFMPEG_TX
 +  if (m_subBassTxCtx || m_useSubBassFallbackFft)
@@ -2884,6 +2881,21 @@ index 0000000..8c29e71
 +  m_kFilter.Reset();
 +  m_loudnessHistory.clear();
 +  m_lastPtsSec = -1.0;
++}
++
++bool CAudioFrameAnalyzer::AreFftBuffersAligned(size_t alignment) const
++{
++  if (alignment == 0)
++    return false;
++  const auto isAligned = [alignment](const float* p)
++  {
++    return (reinterpret_cast<uintptr_t>(p) % alignment) == 0;
++  };
++  if (!isAligned(m_fftIn.data()) || !isAligned(m_fftOut.data()))
++    return false;
++  if (m_subBass && (!isAligned(m_subBass->in.data()) || !isAligned(m_subBass->out.data())))
++    return false;
++  return true;
 +}
 +
 +void CAudioFrameAnalyzer::AnalyzeWindow(const float* const* channels,
@@ -3080,12 +3092,12 @@ index 0000000..8c29e71
 +  if (useSubBassFft)
 +  {
 +    EnsureSubBassFft();
-+    std::fill(m_subBassIn.begin(), m_subBassIn.end(), 0.0f);
++    m_subBass->in.fill(0.0f);
 +    if (hasDedicatedLfe)
 +    {
 +      const float* lfeSrc = channels[lfeChannelIndex] + (numSamples - kSubBassFftSize);
 +      for (int i = 0; i < kSubBassFftSize; ++i)
-+        m_subBassIn[i] = lfeSrc[i] * m_subBassHann[i];
++        m_subBass->in[i] = lfeSrc[i] * m_subBass->hann[i];
 +    }
 +    else
 +    {
@@ -3096,10 +3108,10 @@ index 0000000..8c29e71
 +          continue;
 +        const float* src = channels[c] + subOffset;
 +        for (int i = 0; i < kSubBassFftSize; ++i)
-+          m_subBassIn[i] += src[i];
++          m_subBass->in[i] += src[i];
 +      }
 +      for (int i = 0; i < kSubBassFftSize; ++i)
-+        m_subBassIn[i] *= mixScale * m_subBassHann[i];
++        m_subBass->in[i] *= mixScale * m_subBass->hann[i];
 +    }
 +
 +    const float subAmpNorm = 4.0f / static_cast<float>(kSubBassFftSize);
@@ -3110,25 +3122,25 @@ index 0000000..8c29e71
 +            2);
 +    if (m_subBassTxCtx && m_subBassTxFn)
 +    {
-+      m_subBassTxFn(m_subBassTxCtx, m_subBassOut.data(), m_subBassIn.data(), sizeof(float));
++      m_subBassTxFn(m_subBassTxCtx, m_subBass->out.data(), m_subBass->in.data(), sizeof(float));
 +      for (int k = 0; k <= subNeedBins; ++k)
 +      {
-+        const float re = m_subBassOut[2 * k] * subAmpNorm;
-+        const float im = m_subBassOut[2 * k + 1] * subAmpNorm;
-+        m_subBassMagSq[k] = re * re + im * im;
++        const float re = m_subBass->out[2 * k] * subAmpNorm;
++        const float im = m_subBass->out[2 * k + 1] * subAmpNorm;
++        m_subBass->magSq[k] = re * re + im * im;
 +      }
 +    }
 +    else
 +    {
 +      std::vector<std::pair<float, float>> cbuf(kSubBassFftSize);
 +      for (int i = 0; i < kSubBassFftSize; ++i)
-+        cbuf[i] = {m_subBassIn[i], 0.0f};
++        cbuf[i] = {m_subBass->in[i], 0.0f};
 +      Radix2Fft(cbuf);
 +      for (int k = 0; k <= subNeedBins; ++k)
 +      {
 +        const float re = cbuf[k].first * subAmpNorm;
 +        const float im = cbuf[k].second * subAmpNorm;
-+        m_subBassMagSq[k] = re * re + im * im;
++        m_subBass->magSq[k] = re * re + im * im;
 +      }
 +    }
 +  }
@@ -3202,7 +3214,7 @@ index 0000000..8c29e71
 +
 +  // LFE sub-bass peak (parabolic interpolation) & lowest extension (8 Hz - 120 Hz)
 +  const float* lfeSpecPtr =
-+      useSubBassFft ? m_subBassMagSq.data() : (hasDedicatedLfe ? m_lfeMagSq.data() : m_magSq.data());
++      useSubBassFft ? m_subBass->magSq.data() : (hasDedicatedLfe ? m_lfeMagSq.data() : m_magSq.data());
 +  const int lfeFftSize = useSubBassFft ? kSubBassFftSize : kFftSize;
 +  const float lfeBinHz = static_cast<float>(sampleRate) / static_cast<float>(lfeFftSize);
 +  const int lfeMinBin = std::max(1, static_cast<int>(std::ceil(8.0f / lfeBinHz)));
@@ -3891,7 +3903,7 @@ new file mode 100644
 index 0000000..4295843
 --- /dev/null
 +++ b/xbmc/utils/avtelemetry/AVTelemetryMath.h
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,222 @@
 +/*
 + *  Copyright (C) 2026 Hades
 + *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
@@ -3908,6 +3920,7 @@ index 0000000..4295843
 +#include <cstddef>
 +#include <cstdint>
 +#include <deque>
++#include <memory>
 +#include <vector>
 +
 +struct AVTXContext;
@@ -4000,6 +4013,7 @@ index 0000000..4295843
 +  CAudioFrameAnalyzer& operator=(const CAudioFrameAnalyzer&) = delete;
 +
 +  void Reset();
++  bool AreFftBuffersAligned(size_t alignment = 64) const;
 +
 +  // Analyze one window of planar float channels (`numSamples` ideally kSubBassFftSize or kFftSize)
 +  // lfeChannelIndex: index of LFE channel or -1 if absent.
@@ -4034,11 +4048,16 @@ index 0000000..4295843
 +  alignas(64) std::array<float, kFftSize / 2 + 1> m_magSq{};
 +  alignas(64) std::array<float, kFftSize / 2 + 1> m_lfeMagSq{};
 +
-+  // Lazily allocated 16384-pt workspace for high-resolution sub-bass (8-120 Hz) analysis
-+  std::vector<float> m_subBassHann;
-+  std::vector<float> m_subBassIn;
-+  std::vector<float> m_subBassOut;
-+  std::vector<float> m_subBassMagSq;
++  // Lazily allocated 16384-pt workspace for high-resolution sub-bass (8-120 Hz) analysis.
++  // 64-byte aligned to satisfy FFmpeg av_tx_init(..., flags = 0) SIMD alignment (32B AVX/FMA3, 64B AVX-512).
++  struct alignas(64) SubBassWorkspace
++  {
++    alignas(64) std::array<float, kSubBassFftSize> hann{};
++    alignas(64) std::array<float, kSubBassFftSize + 4> in{};
++    alignas(64) std::array<float, kSubBassFftSize + 4> out{};
++    alignas(64) std::array<float, kSubBassFftSize / 2 + 1> magSq{};
++  };
++  std::unique_ptr<SubBassWorkspace> m_subBass;
 +
 +  CKWeightFilter m_kFilter;
 +  struct LoudnessSlice

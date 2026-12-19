@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <memory>
 #include <numbers>
 #include <vector>
 
@@ -743,6 +744,24 @@ void TestSubBass16kResAndStereoFallback()
     assert(!af.hasLfe);
     assert(std::fabs(af.lfePeakHz - 28.0f) < 0.8f);
     assert(af.lfeBandwidthHz >= 20.0f && af.lfeBandwidthHz <= 30.0f);
+  }
+
+  // Verify 64-byte SIMD alignment for av_tx_init(..., flags = 0) across varied heap offsets
+  assert(analyzer.AreFftBuffersAligned(64));
+  std::vector<std::unique_ptr<char[]>> spacers;
+  std::vector<std::unique_ptr<CAudioFrameAnalyzer>> batch;
+  const float* ptrs2[2] = {chL.data(), chR.data()};
+  std::array<std::string, kMaxChannels> names2 = {"L", "R"};
+  std::array<float, kMaxChannels> weights2 = {1.0f, 1.0f};
+  for (int i = 0; i < 16; ++i)
+  {
+    spacers.push_back(std::make_unique<char[]>(17 + static_cast<size_t>(i) * 16));
+    auto a = std::make_unique<CAudioFrameAnalyzer>();
+    AudioFrameMetrics af;
+    a->AnalyzeWindow(ptrs2, 2, N, SR, -1, names2, weights2, static_cast<double>(i), "PCM", af);
+    assert(af.valid);
+    assert(a->AreFftBuffersAligned(64));
+    batch.push_back(std::move(a));
   }
 }
 
