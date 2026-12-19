@@ -1,0 +1,92 @@
+From 2a8282b04b055ccd7f6d78cc7df5629c1498107f Mon Sep 17 00:00:00 2001
+From: LibreELEC-Hades <hades@local>
+Date: Sat, 19 Dec 2026 18:00:20 +0800
+Subject: [PATCH] socket: clear rpc->pdu after processing a UDP datagram
+
+On UDP broadcast (used by nfs_find_local_servers()), rpc_find_pdu() keeps
+the matching request PDU in rpc->waitpdu[] so multiple servers can reply.
+rpc_read_from_socket() handles the complete datagram without calling
+rpc_finished_pdu(), leaving rpc->pdu pointing at that queued PDU.
+
+When rpc_destroy_context() runs, rpc_fail_reading_pdu() frees rpc->pdu and
+rpc_purge_all_pdus() then frees the same PDU again from rpc->waitpdu[],
+aborting with "double free or corruption (out)".
+
+Clear rpc->pdu after rpc_process_pdu() returns on UDP (both success and
+error paths), freeing it first only for non-broadcast UDP where
+rpc_find_pdu() already detached it from the queue. Also clear rpc->pdu
+unconditionally in rpc_finished_pdu() so a broadcast PDU never lingers
+there either.
+---
+ lib/socket.c | 35 +++++++++++++++++++++++++----------
+ 1 file changed, 25 insertions(+), 10 deletions(-)
+
+diff --git a/lib/socket.c b/lib/socket.c
+index 3f8ac87..572eaa8 100644
+--- a/lib/socket.c
++++ b/lib/socket.c
+@@ -803,15 +803,17 @@ void rpc_finished_pdu(struct rpc_context *rpc)
+         }
+         rpc->state = READ_RM;
+         rpc->inpos  = 0;
+-        if (rpc->pdu && (rpc->is_udp == 0 || rpc->is_broadcast == 0)) {
++        if (rpc->pdu) {
++                if (rpc->is_udp == 0 || rpc->is_broadcast == 0) {
+ #ifdef HAVE_NFS4_2
+-                if (rpc->pdu->nfs4_delay_until) {
+-                        nfs4_defer_pdu(rpc, rpc->pdu);
+-                        rpc->pdu = NULL;
+-                        return;
+-                }
++                        if (rpc->pdu->nfs4_delay_until) {
++                                nfs4_defer_pdu(rpc, rpc->pdu);
++                                rpc->pdu = NULL;
++                                return;
++                        }
+ #endif
+-                rpc_free_pdu(rpc, rpc->pdu);
++                        rpc_free_pdu(rpc, rpc->pdu);
++                }
+                 rpc->pdu = NULL;
+         }
+ }
+@@ -840,6 +842,7 @@ rpc_read_from_socket(struct rpc_context *rpc)
+ 	if (rpc->is_udp) {
+ 		socklen_t socklen = sizeof(rpc->udp_src);
+                 char *buf = NULL;
++		int ret;
+ 
+ 		buf = malloc(MAX_UDP_SIZE);
+ 		if (buf == NULL) {
+@@ -920,13 +923,25 @@ rpc_read_from_socket(struct rpc_context *rpc)
+ 		if (rpc->pdu) {
+ 			rpc->pdu->resp_size = count;
+ 		}
+-		if (rpc_process_pdu(rpc, buf, count) != 0) {
++		ret = rpc_process_pdu(rpc, buf, count);
++		free(buf);
++		/*
++		 * UDP processes a full datagram without calling
++		 * rpc_finished_pdu(). Clear rpc->pdu so rpc_destroy_context()
++		 * does not double-free a broadcast PDU that stays in waitpdu[],
++		 * and free a unicast PDU already removed from the queue.
++		 */
++		if (!rpc->is_server_context && rpc->pdu) {
++			if (!rpc->is_broadcast) {
++				rpc_free_pdu(rpc, rpc->pdu);
++			}
++			rpc->pdu = NULL;
++		}
++		if (ret != 0) {
+ 			rpc_set_error(rpc, "Invalid/garbage pdu received from "
+                                       "server. Ignoring PDU");
+-			free(buf);
+ 			return -1;
+ 		}
+-		free(buf);
+ 		return 0;
+ 	}
+ 
+-- 
+2.43.0
+
