@@ -871,7 +871,15 @@ index 9811287..cb418e2 100644
      /* (and nothing that a texture of hdr10 holds is taken in a new stream) */
      r->hdr10_holds[0] = r->hdr10_holds[1] = false;
      if (r->renderer)
-@@ -1041,6 +1064,7 @@ void dvbridge_renderer_destroy(struct dvbridge_renderer *r)
+@@ -970,6 +993,7 @@ void dvbridge_render_texture_drawn(struct dvbridge_renderer *r)
+ {
+     if (r) {
+         r->rgb_clean = false;
++        r->rgb16_clean = false;
+         /* Hades: (and the converted picture in it is no longer the one its render made) */
+         r->rgb_drawn = true;
+     }
+@@ -1041,6 +1065,7 @@ void dvbridge_renderer_destroy(struct dvbridge_renderer *r)
      pl_tex_destroy(r->gpu, &r->hdr10[0]);
      pl_tex_destroy(r->gpu, &r->hdr10[1]);
      pl_tex_destroy(r->gpu, &r->rgb);
