@@ -1,0 +1,557 @@
+From 88c838a0c9996eec11df004ded51b37cfd867b90 Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Thu, 24 Dec 2026 07:53:27 +0800
+Subject: [PATCH] avcodec: AVS3 parser metadata and libuavs3d zero-copy
+ semi-planar output
+
+---
+ libavcodec/avs3_parser.c | 170 +++++++++++++++++++++------------
+ libavcodec/libuavs3d.c   | 199 ++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 286 insertions(+), 83 deletions(-)
+
+diff --git a/libavcodec/avs3_parser.c b/libavcodec/avs3_parser.c
+index 825eae0..34991a2 100644
+--- a/libavcodec/avs3_parser.c
++++ b/libavcodec/avs3_parser.c
+@@ -25,6 +25,7 @@
+ #include "get_bits.h"
+ #include "parser.h"
+ #include "parser_internal.h"
++#include "startcode.h"
+ 
+ static int avs3_find_frame_end(ParseContext *pc, const uint8_t *buf, int buf_size)
+ {
+@@ -62,86 +63,137 @@ static int avs3_find_frame_end(ParseContext *pc, const uint8_t *buf, int buf_siz
+     return END_NOT_FOUND;
+ }
+ 
+-static void parse_avs3_nal_units(AVCodecParserContext *s, const uint8_t *buf,
+-                           int buf_size, AVCodecContext *avctx)
++static void parse_avs3_seq_header(AVCodecParserContext *s, const uint8_t *buf,
++                                  int buf_size, AVCodecContext *avctx)
+ {
+-    if (buf_size < 5) {
+-        return;
+-    }
++    GetBitContext gb;
++    int profile, progressive, field_coded, width, height, ratecode, low_delay;
++    const int buf_size_min = 13;
+ 
+-    if (buf[0] == 0x0 && buf[1] == 0x0 && buf[2] == 0x1) {
+-        if (buf[3] == AVS3_SEQ_START_CODE) {
+-            GetBitContext gb;
+-            int profile, ratecode, low_delay;
++    if (buf_size < buf_size_min || init_get_bits8(&gb, buf, buf_size_min) < 0)
++        return;
+ 
+-            av_unused int ret = init_get_bits(&gb, buf + 4, 100);
+-            av_assert1(ret >= 0);
++    s->key_frame = 1;
++    s->pict_type = AV_PICTURE_TYPE_I;
++
++    profile = get_bits(&gb, 8);
++    skip_bits(&gb, 8); // level_id
++    progressive = get_bits1(&gb);
++    field_coded = get_bits1(&gb);
++    skip_bits(&gb, 3); // library_stream_flag, library_picture_enable_flag, marker_bit
++    width = get_bits(&gb, 14);
++    skip_bits1(&gb);   // marker_bit
++    height = get_bits(&gb, 14);
++    skip_bits(&gb, 5); // chroma_format(2), sample_precision(3)
++
++    if (profile == AVS3_PROFILE_BASELINE_MAIN10) {
++        int encoding_precision = get_bits(&gb, 3);
++        if (encoding_precision == 1) {
++            avctx->pix_fmt = AV_PIX_FMT_YUV420P;
++        } else if (encoding_precision == 2) {
++            avctx->pix_fmt = AV_PIX_FMT_YUV420P10;
++        } else {
++            avctx->pix_fmt = AV_PIX_FMT_NONE;
++        }
++    }
+ 
+-            s->key_frame = 1;
+-            s->pict_type = AV_PICTURE_TYPE_I;
++    skip_bits(&gb, 5); // marker_bit(1), aspect_ratio(4)
++    ratecode = get_bits(&gb, 4);
++    skip_bits(&gb, 32); // marker_bit(1), bit_rate_lower(18), marker_bit(1), bit_rate_upper(12)
++    low_delay = get_bits1(&gb);
+ 
+-            profile = get_bits(&gb, 8);
+-            // Skip bits: level(8)
+-            //            progressive(1)
+-            //            field(1)
+-            //            library(2)
+-            //            resv(1)
+-            //            width(14)
+-            //            resv(1)
+-            //            height(14)
+-            //            chroma(2)
+-            //            sampe_precision(3)
+-            skip_bits(&gb, 47);
+-
+-            if (profile == AVS3_PROFILE_BASELINE_MAIN10) {
+-                int sample_precision = get_bits(&gb, 3);
+-                if (sample_precision == 1) {
+-                    avctx->pix_fmt = AV_PIX_FMT_YUV420P;
+-                } else if (sample_precision == 2) {
+-                    avctx->pix_fmt = AV_PIX_FMT_YUV420P10;
+-                } else {
+-                    avctx->pix_fmt = AV_PIX_FMT_NONE;
+-                }
+-            }
++    avctx->has_b_frames = FFMAX(avctx->has_b_frames, !low_delay);
+ 
+-            // Skip bits: resv(1)
+-            //            aspect(4)
+-            skip_bits(&gb, 5);
++    if (ratecode < FF_ARRAY_ELEMS(ff_avs3_frame_rate_tab) && ff_avs3_frame_rate_tab[ratecode].den > 0) {
++        avctx->framerate.num = ff_avs3_frame_rate_tab[ratecode].num;
++        avctx->framerate.den = ff_avs3_frame_rate_tab[ratecode].den;
++    }
+ 
+-            ratecode = get_bits(&gb, 4);
++    if (width > 0 && height > 0) {
++        s->width  = width;
++        s->height = height;
++        s->coded_width  = FFALIGN(width, 8);
++        s->coded_height = FFALIGN(height, 8);
++    }
++    s->field_order = (!progressive && field_coded) ? AV_FIELD_TT : AV_FIELD_PROGRESSIVE;
+ 
+-            // Skip bits: resv(1)
+-            //            bitrate_low(18)
+-            //            resv(1)
+-            //            bitrate_high(12)
+-            skip_bits(&gb, 32);
++    av_log(avctx, AV_LOG_DEBUG,
++           "AVS3 parse seq HDR: profile %d; coded size: %dx%d; frame rate code: %d\n",
++           profile, width, height, ratecode);
++}
+ 
+-            low_delay = get_bits(&gb, 1);
+-            avctx->has_b_frames = FFMAX(avctx->has_b_frames, !low_delay);
++static void parse_avs3_seq_display_ext(const uint8_t *buf, int buf_size,
++                                       AVCodecContext *avctx)
++{
++    GetBitContext gb;
++    int extension_id, sample_range, colour_description;
+ 
+-            avctx->framerate.num = ff_avs3_frame_rate_tab[ratecode].num;
+-            avctx->framerate.den = ff_avs3_frame_rate_tab[ratecode].den;
++    if (buf_size < 2 || init_get_bits8(&gb, buf, buf_size) < 0)
++        return;
+ 
+-            s->width  = s->coded_width = avctx->width;
+-            s->height = s->coded_height = avctx->height;
++    extension_id = get_bits(&gb, 4);
++    if (extension_id != 2)
++        return;
+ 
+-            av_log(avctx, AV_LOG_DEBUG,
+-                   "AVS3 parse seq HDR: profile %d; coded size: %dx%d; frame rate code: %d\n",
+-                   profile, avctx->width, avctx->height, ratecode);
++    skip_bits(&gb, 3); // video_format
++    sample_range = get_bits1(&gb);
++    avctx->color_range = sample_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
++
++    colour_description = get_bits1(&gb);
++    if (colour_description && get_bits_left(&gb) >= 24) {
++        unsigned primaries = get_bits(&gb, 8);
++        unsigned transfer  = get_bits(&gb, 8);
++        unsigned matrix    = get_bits(&gb, 8);
++
++        if (primaries < FF_ARRAY_ELEMS(ff_avs3_color_primaries_tab))
++            avctx->color_primaries = ff_avs3_color_primaries_tab[primaries];
++        if (transfer < FF_ARRAY_ELEMS(ff_avs3_color_transfer_tab))
++            avctx->color_trc = ff_avs3_color_transfer_tab[transfer];
++        if (matrix < FF_ARRAY_ELEMS(ff_avs3_color_matrix_tab))
++            avctx->colorspace = ff_avs3_color_matrix_tab[matrix];
++    }
++}
+ 
+-        } else if (buf[3] == AVS3_INTRA_PIC_START_CODE) {
++static void parse_avs3_nal_units(AVCodecParserContext *s, const uint8_t *buf,
++                           int buf_size, AVCodecContext *avctx)
++{
++    const uint8_t *buf_end = buf + buf_size;
++
++    while (buf < buf_end) {
++        uint32_t start_code = -1;
++        int bytes_left;
++
++        buf = avpriv_find_start_code(buf, buf_end, &start_code);
++        bytes_left = buf_end - buf;
++        if ((start_code & 0xFFFFFF00) != 0x100)
++            break;
++
++        switch (start_code & 0xFF) {
++        case AVS3_SEQ_START_CODE:
++            parse_avs3_seq_header(s, buf, bytes_left, avctx);
++            break;
++        case AVS3_EXTENSION_START_CODE:
++            parse_avs3_seq_display_ext(buf, bytes_left, avctx);
++            break;
++        case AVS3_INTRA_PIC_START_CODE:
+             s->key_frame = 1;
+             s->pict_type = AV_PICTURE_TYPE_I;
+-        } else if (buf[3] == AVS3_INTER_PIC_START_CODE){
++            break;
++        case AVS3_INTER_PIC_START_CODE:
+             s->key_frame = 0;
+-            if (buf_size > 9) {
+-                int pic_code_type = buf[8] & 0x3;
+-                if (pic_code_type == 1 || pic_code_type == 3) {
++            if (bytes_left > 4) {
++                int pic_code_type = (buf[4] >> 5) & 0x3;
++                if (pic_code_type == 1) {
+                     s->pict_type = AV_PICTURE_TYPE_P;
+                 } else {
+                     s->pict_type = AV_PICTURE_TYPE_B;
+                 }
+             }
++            break;
++        default:
++            if ((start_code & 0xFF) < AVS3_SEQ_START_CODE)
++                return;
++            break;
+         }
+     }
+ }
+diff --git a/libavcodec/libuavs3d.c b/libavcodec/libuavs3d.c
+index 3eea205..305658d 100644
+--- a/libavcodec/libuavs3d.c
++++ b/libavcodec/libuavs3d.c
+@@ -21,11 +21,15 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
++#include <stdatomic.h>
++
+ #include "libavutil/avutil.h"
++#include "libavutil/buffer.h"
+ #include "libavutil/common.h"
+ #include "libavutil/cpu.h"
+ #include "libavutil/imgutils.h"
+ #include "libavutil/intreadwrite.h"
++#include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "avcodec.h"
+ #include "avs3.h"
+@@ -33,11 +37,51 @@
+ #include "decode.h"
+ #include "uavs3d.h"
+ 
++/* Decoder handle wrapper. A zero-copy AVFrame may outlive libuavs3d_end(), so
++ * the native decoder stays alive until the last referencing AVFrame is freed. */
++typedef struct UAVS3DDec {
++    void       *handle;
++    atomic_int  refcount;
++} UAVS3DDec;
++
++static void uavs3d_dec_unref(UAVS3DDec **pdec)
++{
++    UAVS3DDec *d = *pdec;
++    if (!d)
++        return;
++    if (atomic_fetch_sub(&d->refcount, 1) == 1) {
++        uavs3d_flush(d->handle, NULL);
++        uavs3d_delete(d->handle);
++        av_free(d);
++    }
++    *pdec = NULL;
++}
++
++typedef struct UAVS3DZeroCopy {
++    UAVS3DDec *dec;
++    void      *pic_handle;
++} UAVS3DZeroCopy;
++
++static void uavs3d_free_zero_copy(void *opaque, uint8_t *data)
++{
++    UAVS3DZeroCopy *zc = opaque;
++    (void)data;
++    if (!zc)
++        return;
++    uavs3d_pic_unref(zc->dec->handle, zc->pic_handle);
++    uavs3d_dec_unref(&zc->dec);
++    av_free(zc);
++}
++
+ typedef struct uavs3d_context {
+     AVCodecContext  *avctx;
+     void            *dec_handle;
++    UAVS3DDec       *dec;
+     int              frame_threads;
+     int              got_seqhdr;
++    int              alloc_ret;
++    int              is_interlaced;
++    AVFrame         *out_frm;
+     uavs3d_io_frm_t  dec_frame;
+ } uavs3d_context;
+ 
+@@ -68,17 +112,79 @@ static int uavs3d_find_next_start_code(const unsigned char *bs_data, int bs_len,
+ 
+ static void uavs3d_output_callback(uavs3d_io_frm_t *dec_frame) {
+     uavs3d_io_frm_t frm_out;
+-    AVFrame *frm = (AVFrame *)dec_frame->priv;
+-    int i;
++    uavs3d_context *h = (uavs3d_context *)dec_frame->priv;
++    AVFrame *frm = h ? h->out_frm : NULL;
++    int i, ret;
++    int zero_copy = 0;
+ 
+-    if (!frm || !frm->data[0]) {
++    if (!h || !frm) {
+         dec_frame->got_pic = 0;
+         av_log(NULL, AV_LOG_ERROR, "Invalid AVFrame in uavs3d output.\n");
+         return;
+     }
+ 
++    /* Zero-copy semi-planar output (NV12 for 8-bit, P016 for 10-bit low-bits)
++     * points directly at uavs3d's DPB planes with a refcounted decoder handle,
++     * eliminating ~100 MB/frame CPU copy + UV deinterleave at 8K. */
++    if (h->dec && dec_frame->num_plane == 2 &&
++        dec_frame->buffer[0] && dec_frame->buffer[1] &&
++        ((dec_frame->bit_depth == 10 && h->avctx->pix_fmt == AV_PIX_FMT_P016) ||
++         (dec_frame->bit_depth == 8  && h->avctx->pix_fmt == AV_PIX_FMT_NV12))) {
++        void *pic_handle = uavs3d_pic_ref(h->dec->handle, dec_frame);
++        if (pic_handle) {
++            UAVS3DZeroCopy *zc = av_mallocz(sizeof(*zc));
++            if (zc) {
++                AVBufferRef *buf;
++                zc->dec = h->dec;
++                atomic_fetch_add(&zc->dec->refcount, 1);
++                zc->pic_handle = pic_handle;
++                buf = av_buffer_create((uint8_t *)dec_frame->buffer[0], 0,
++                                       uavs3d_free_zero_copy, zc,
++                                       AV_BUFFER_FLAG_READONLY);
++                if (buf) {
++                    frm->buf[0]        = buf;
++                    frm->data[0]       = (uint8_t *)dec_frame->buffer[0];
++                    frm->data[1]       = (uint8_t *)dec_frame->buffer[1];
++                    frm->data[2]       = NULL;
++                    frm->linesize[0]   = dec_frame->stride[0];
++                    frm->linesize[1]   = dec_frame->stride[1];
++                    frm->linesize[2]   = 0;
++                    frm->extended_data = frm->data;
++                    frm->width         = dec_frame->width[0];
++                    frm->height        = dec_frame->height[0];
++                    frm->format        = h->avctx->pix_fmt;
++                    if ((ret = ff_decode_frame_props(h->avctx, frm)) < 0) {
++                        av_frame_unref(frm);
++                        h->alloc_ret = ret;
++                        dec_frame->got_pic = 0;
++                        return;
++                    }
++                    zero_copy = 1;
++                } else {
++                    atomic_fetch_sub(&zc->dec->refcount, 1);
++                    av_free(zc);
++                    uavs3d_pic_unref(h->dec->handle, pic_handle);
++                }
++            } else {
++                uavs3d_pic_unref(h->dec->handle, pic_handle);
++            }
++        }
++    }
++
++    if (!zero_copy) {
++        if (!frm->data[0] && (ret = ff_get_buffer(h->avctx, frm, 0)) < 0) {
++            h->alloc_ret = ret;
++            dec_frame->got_pic = 0;
++            return;
++        }
++    }
++
+     frm->pts       = dec_frame->pts;
+     frm->pkt_dts   = dec_frame->dts;
++    if (h->is_interlaced)
++        frm->flags |= AV_FRAME_FLAG_INTERLACED;
++    else
++        frm->flags &= ~AV_FRAME_FLAG_INTERLACED;
+ 
+     if (dec_frame->type < 0 || dec_frame->type >= FF_ARRAY_ELEMS(ff_avs3_image_type)) {
+         av_log(NULL, AV_LOG_WARNING, "Error frame type in uavs3d: %d.\n", dec_frame->type);
+@@ -90,6 +196,25 @@ static void uavs3d_output_callback(uavs3d_io_frm_t *dec_frame) {
+             frm->flags &= ~AV_FRAME_FLAG_KEY;
+     }
+ 
++    if (zero_copy)
++        return;
++
++    /* Fallback 2-plane semi-planar copy matching NV12 / P016 layout. */
++    if (dec_frame->num_plane == 2 && frm->data[0] && frm->data[1]) {
++        int bpp = (dec_frame->bit_depth == 8) ? 1 : 2;
++        size_t y_row = (size_t)dec_frame->width[0] * bpp;
++        size_t uv_row = (size_t)dec_frame->width[1] * 2 * bpp;
++        for (i = 0; i < dec_frame->height[0]; i++)
++            memcpy(frm->data[0] + (size_t)i * frm->linesize[0],
++                   (uint8_t *)dec_frame->buffer[0] + (size_t)i * dec_frame->stride[0],
++                   y_row);
++        for (i = 0; i < dec_frame->height[1]; i++)
++            memcpy(frm->data[1] + (size_t)i * frm->linesize[1],
++                   (uint8_t *)dec_frame->buffer[1] + (size_t)i * dec_frame->stride[1],
++                   uv_row);
++        return;
++    }
++
+     for (i = 0; i < 3; i++) {
+         frm_out.width [i] = dec_frame->width[i];
+         frm_out.height[i] = dec_frame->height[i];
+@@ -117,11 +242,13 @@ static int libuavs3d_on_seq_header(AVCodecContext *avctx)
+         avctx->framerate.den = ff_avs3_frame_rate_tab[seqh->frame_rate_code].den;
+     }
+     avctx->has_b_frames = seqh->output_reorder_delay;
+-    avctx->pix_fmt = seqh->bit_depth_internal == 8 ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_YUV420P10;
++    avctx->pix_fmt = seqh->bit_depth_internal == 8 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_P016;
++    avctx->bits_per_raw_sample = seqh->bit_depth_internal;
+     ret = ff_set_dimensions(avctx, seqh->horizontal_size, seqh->vertical_size);
+     if (ret < 0)
+         return ret;
+     h->got_seqhdr = 1;
++    h->is_interlaced = (!seqh->progressive_sequence && seqh->field_coded_sequence) ? 1 : 0;
+ 
+     if (seqh->colour_description) {
+         if (UAVS3D_CHECK_INVALID_RANGE(seqh->colour_primaries, 0, 9) ||
+@@ -164,6 +291,7 @@ static int libuavs3d_decode_extradata(AVCodecContext *avctx)
+         header_size -= 4;
+     }
+ 
++    frm_dec->priv = NULL;
+     frm_dec->nal_type = 0;
+     frm_dec->pkt_pos = 0;
+     frm_dec->pkt_size = header_size;
+@@ -192,6 +320,10 @@ static av_cold int libuavs3d_init(AVCodecContext *avctx)
+ 
+     cdsc.frm_threads = avctx->thread_count > 0 ? avctx->thread_count : av_cpu_count();
+     cdsc.check_md5 = 0;
++    h->avctx = avctx;
++    h->out_frm = NULL;
++    h->alloc_ret = 0;
++    h->is_interlaced = 0;
+     h->dec_handle = uavs3d_create(&cdsc, uavs3d_output_callback, NULL);
+     h->got_seqhdr = 0;
+ 
+@@ -199,6 +331,15 @@ static av_cold int libuavs3d_init(AVCodecContext *avctx)
+         return AVERROR(ENOMEM);
+     }
+ 
++    h->dec = av_mallocz(sizeof(*h->dec));
++    if (!h->dec) {
++        uavs3d_delete(h->dec_handle);
++        h->dec_handle = NULL;
++        return AVERROR(ENOMEM);
++    }
++    h->dec->handle = h->dec_handle;
++    atomic_init(&h->dec->refcount, 1);
++
+     if (avctx->extradata)
+         return libuavs3d_decode_extradata(avctx);
+ 
+@@ -209,11 +350,8 @@ static av_cold int libuavs3d_end(AVCodecContext *avctx)
+ {
+     uavs3d_context *h = avctx->priv_data;
+ 
+-    if (h->dec_handle) {
+-        uavs3d_flush(h->dec_handle, NULL);
+-        uavs3d_delete(h->dec_handle);
+-        h->dec_handle = NULL;
+-    }
++    h->dec_handle = NULL;
++    uavs3d_dec_unref(&h->dec);
+     h->got_seqhdr = 0;
+ 
+     return 0;
+@@ -238,20 +376,30 @@ static int libuavs3d_decode_frame(AVCodecContext *avctx, AVFrame *frm,
+     const uint8_t *buf_ptr = buf;
+     int left_bytes;
+     int ret, finish = 0;
++    int skip_mode = 0;
+ 
+     *got_frame = 0;
+     frm->pts = -1;
+     frm->pict_type = AV_PICTURE_TYPE_NONE;
++    h->out_frm = frm;
++    h->alloc_ret = 0;
++    h->dec_frame.priv = h;
++    h->dec_frame.got_pic = 0;
++
++    if (avctx->skip_loop_filter >= AVDISCARD_ALL || avctx->skip_frame >= AVDISCARD_ALL)
++        skip_mode = 2;
++    else if (avctx->skip_loop_filter >= AVDISCARD_NONREF || avctx->skip_frame >= AVDISCARD_NONREF)
++        skip_mode = 1;
++    uavs3d_set_skip_loop_filter(h->dec_handle, skip_mode);
+ 
+     if (!buf_size) {
+-        if (h->got_seqhdr) {
+-            if (!frm->data[0] && (ret = ff_get_buffer(avctx, frm, 0)) < 0) {
+-                return ret;
+-            }
+-            h->dec_frame.priv = frm;   // AVFrame
+-        }
+         do {
+             ret = uavs3d_flush(h->dec_handle, &h->dec_frame);
++            if (h->alloc_ret < 0) {
++                h->out_frm = NULL;
++                av_frame_unref(frm);
++                return h->alloc_ret;
++            }
+         } while (ret > 0 && !h->dec_frame.got_pic);
+     } else {
+         uavs3d_io_frm_t *frm_dec = &h->dec_frame;
+@@ -261,13 +409,6 @@ static int libuavs3d_decode_frame(AVCodecContext *avctx, AVFrame *frm,
+         while (!finish) {
+             int bs_len;
+ 
+-            if (h->got_seqhdr) {
+-                if (!frm->data[0] && (ret = ff_get_buffer(avctx, frm, 0)) < 0) {
+-                    return ret;
+-                }
+-                h->dec_frame.priv = frm;   // AVFrame
+-            }
+-
+             if (uavs3d_find_next_start_code(buf_ptr, buf_end - buf_ptr, &left_bytes)) {
+                 bs_len = buf_end - buf_ptr - left_bytes;
+             } else {
+@@ -281,10 +422,19 @@ static int libuavs3d_decode_frame(AVCodecContext *avctx, AVFrame *frm,
+             uavs3d_decode(h->dec_handle, frm_dec);
+             buf_ptr += bs_len;
+ 
++            if (h->alloc_ret < 0) {
++                h->out_frm = NULL;
++                av_frame_unref(frm);
++                return h->alloc_ret;
++            }
++
+             if (frm_dec->nal_type == NAL_SEQ_HEADER) {
+                 ret = libuavs3d_on_seq_header(avctx);
+-                if (ret < 0)
++                if (ret < 0) {
++                    h->out_frm = NULL;
++                    av_frame_unref(frm);
+                     return ret;
++                }
+             }
+             if (frm_dec->got_pic) {
+                 break;
+@@ -293,6 +443,7 @@ static int libuavs3d_decode_frame(AVCodecContext *avctx, AVFrame *frm,
+     }
+ 
+     *got_frame = h->dec_frame.got_pic;
++    h->out_frm = NULL;
+ 
+     if (!(*got_frame)) {
+         av_frame_unref(frm);
+@@ -310,7 +461,7 @@ const FFCodec ff_libuavs3d_decoder = {
+     .init           = libuavs3d_init,
+     .close          = libuavs3d_end,
+     FF_CODEC_DECODE_CB(libuavs3d_decode_frame),
+-    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_OTHER_THREADS,
++    .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_OTHER_THREADS,
+     .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE |
+                       FF_CODEC_CAP_AUTO_THREADS,
+     .flush          = libuavs3d_flush,
+-- 
+2.43.0
+

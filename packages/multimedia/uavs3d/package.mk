@@ -13,3 +13,7 @@ PKG_LONGDESC="An open-source decoder of AVS3-P2/IEEE1857.10 video coding standar
 PKG_CMAKE_OPTS_TARGET="-DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
                        -DBUILD_SHARED_LIBS=ON \
                        -DCOMPILE_10BIT=ON"
+
+pre_configure_target() {
+  CFLAGS="${CFLAGS//-O2/} -O3"
+}

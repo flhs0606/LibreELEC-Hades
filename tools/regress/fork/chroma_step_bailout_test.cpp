@@ -71,6 +71,20 @@ int main()
     Check(s.Current() == Filter::LANCZOS3, "fast GPU stays at LANCZOS3");
   }
 
+  // 4. CapInitial(SITED) starts >4K playback at bilinear without marking it forced.
+  {
+    CStepDown s;
+    s.Start(-1, CStepDown::Measure::GPU_TIME);
+    s.CapInitial(Filter::SITED);
+    Check(s.Current() == Filter::SITED, "CapInitial sets SITED");
+    Check(!s.Forced(), "CapInitial does not mark filter as forced");
+    Check(!s.Timing(), "SITED stops timing");
+
+    s.Start(0, CStepDown::Measure::GPU_TIME);
+    s.CapInitial(Filter::SITED);
+    Check(s.Current() == Filter::LANCZOS3 && s.Forced(), "CapInitial respects forced level");
+  }
+
   std::printf("%d checks, %d failed\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

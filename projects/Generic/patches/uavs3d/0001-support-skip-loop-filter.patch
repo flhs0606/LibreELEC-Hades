@@ -1,0 +1,189 @@
+From c1a363750c46c441114e5958837d6b94865de0ad Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Thu, 24 Dec 2026 07:32:55 +0800
+Subject: [PATCH] uavs3d: add skip_loop_filter and zero-copy DPB ref/unref API
+
+---
+ source/decoder/dec_type.h   |  1 +
+ source/decoder/uavs3d.c     | 57 +++++++++++++++++++++++++++++++------
+ source/decoder/uavs3d.h     |  7 +++++
+ source/decore/com_type.h    |  3 ++
+ source/decore/pic_manager.c |  4 +--
+ 5 files changed, 62 insertions(+), 10 deletions(-)
+
+diff --git a/source/decoder/dec_type.h b/source/decoder/dec_type.h
+index cfb0442..09a85a2 100644
+--- a/source/decoder/dec_type.h
++++ b/source/decoder/dec_type.h
+@@ -78,6 +78,7 @@ typedef struct uavs3d_dec_t {
+     threadpool_t         *frm_threads_pool;
+     int                   frm_threads_nodes;
+ 
++    int                   skip_loop_filter;
+     void                 *callback;
+ } uavs3d_dec_t;
+ 
+diff --git a/source/decoder/uavs3d.c b/source/decoder/uavs3d.c
+index 7b0491d..064b9cb 100644
+--- a/source/decoder/uavs3d.c
++++ b/source/decoder/uavs3d.c
+@@ -534,16 +534,18 @@ void dec_all_loopfilter(com_core_t *core, int lcu_y)
+         finished_line_num = seqhdr->pic_height + pic->padsize_luma;
+     }
+ #if 1
+-    if (pichdr->loop_filter_disable_flag == 0) { /* deblocking filter */
+-        com_deblock_lcu_row(core, lcu_y);
+-    }
++    if (!core->skip_loop_filter) {
++        if (pichdr->loop_filter_disable_flag == 0) { /* deblocking filter */
++            com_deblock_lcu_row(core, lcu_y);
++        }
+ 
+-    if (seqhdr->sample_adaptive_offset_enable_flag) { /* sao filter */
+-        com_sao_lcu_row(core, lcu_y);
+-    }
++        if (seqhdr->sample_adaptive_offset_enable_flag) { /* sao filter */
++            com_sao_lcu_row(core, lcu_y);
++        }
+ 
+-    if (seqhdr->adaptive_leveling_filter_enable_flag && pichdr->alf_param.pic_alf_enable) { /* alf filter */
+-        com_alf_lcu_row(core, lcu_y);
++        if (seqhdr->adaptive_leveling_filter_enable_flag && pichdr->alf_param.pic_alf_enable) { /* alf filter */
++            com_alf_lcu_row(core, lcu_y);
++        }
+     }
+ #endif
+ 
+@@ -577,6 +579,7 @@ void init_core_by_frm(com_core_t *core, com_frm_t *frm)
+     memcpy(core->num_refp, frm->num_refp, sizeof(frm->num_refp));
+ 
+     core->pichdr = &frm->pichdr;
++    core->skip_loop_filter = frm->skip_loop_filter;
+ }
+ 
+ com_pic_t* dec_pic(com_core_t *core, com_frm_t *frm)
+@@ -971,6 +974,9 @@ int __cdecl uavs3d_decode(void *h, uavs3d_io_frm_t* frm_io)
+         ctx->frm_node_end = (ctx->frm_node_end + 1) % ctx->frm_nodes;
+         ctx->frm_nodes_list[ctx->frm_node_end].pic_header_inited = 0;
+ 
++        frm->skip_loop_filter = (ctx->skip_loop_filter >= 2) ||
++                                (ctx->skip_loop_filter == 1 && frm->pichdr.slice_type == SLICE_B);
++
+         if (ctx->dec_cfg.frm_threads == 1) {
+             memcpy(&frm->seqhdr, &ctx->seqhdr, sizeof(com_seqh_t));
+             pic = dec_pic(ctx->core, frm);
+@@ -1100,11 +1106,46 @@ void* __cdecl uavs3d_create(uavs3d_cfg_t * dec_cfg, uavs3d_lib_output_callback_t
+         ctx->frm_threads_nodes = 0;
+     }
+     ctx->frm_threads_pool = NULL;
++    ctx->skip_loop_filter = 0;
+     ctx->callback = callback;
+ 
+     return ctx;
+ }
+ 
++void __cdecl uavs3d_set_skip_loop_filter(void *h, int skip_mode)
++{
++    uavs3d_dec_t *ctx = h;
++    if (ctx) {
++        ctx->skip_loop_filter = skip_mode;
++    }
++}
++
++void* __cdecl uavs3d_pic_ref(void *h, uavs3d_io_frm_t *frm)
++{
++    uavs3d_dec_t *ctx = h;
++    if (!ctx || !frm || !frm->got_pic || !frm->buffer[0]) {
++        return NULL;
++    }
++    com_pic_manager_t *pm = &ctx->pic_manager;
++    for (int i = 0; i < pm->cur_pb_size; i++) {
++        com_pic_t *pic = pm->list[i];
++        if (pic && pic->y == (pel *)frm->buffer[0]) {
++            __atomic_fetch_add(&pic->ext_ref_cnt, 1, __ATOMIC_ACQ_REL);
++            return pic;
++        }
++    }
++    return NULL;
++}
++
++void __cdecl uavs3d_pic_unref(void *h, void *pic_handle)
++{
++    (void)h;
++    if (pic_handle) {
++        com_pic_t *pic = (com_pic_t *)pic_handle;
++        __atomic_fetch_sub(&pic->ext_ref_cnt, 1, __ATOMIC_ACQ_REL);
++    }
++}
++
+ void __cdecl uavs3d_reset(void *h)
+ {
+     uavs3d_dec_t *ctx = h;
+diff --git a/source/decoder/uavs3d.h b/source/decoder/uavs3d.h
+index 1931917..23ba5bc 100644
+--- a/source/decoder/uavs3d.h
++++ b/source/decoder/uavs3d.h
+@@ -270,6 +270,13 @@ AVS3D_API int    __cdecl  uavs3d_decode        (void *h, uavs3d_io_frm_t* frm);
+ typedef   void  (__cdecl *uavs3d_img_cpy_cvt_t)(uavs3d_io_frm_t * dst, uavs3d_io_frm_t * src, int bit_depth);
+ AVS3D_API void   __cdecl  uavs3d_img_cpy_cvt   (uavs3d_io_frm_t * dst, uavs3d_io_frm_t * src, int bit_depth);
+ 
++AVS3D_API void   __cdecl  uavs3d_set_skip_loop_filter(void *h, int skip_mode);
++
++/* Zero-copy DPB output handle API: caller retains the returned picture slot
++ * until uavs3d_pic_unref() is called, avoiding per-frame plane copy/deinterleave. */
++AVS3D_API void*  __cdecl  uavs3d_pic_ref(void *h, uavs3d_io_frm_t *frm);
++AVS3D_API void   __cdecl  uavs3d_pic_unref(void *h, void *pic_handle);
++
+ 
+ 
+ #ifdef __cplusplus
+diff --git a/source/decore/com_type.h b/source/decore/com_type.h
+index 0a7db50..d8bf63f 100644
+--- a/source/decore/com_type.h
++++ b/source/decore/com_type.h
+@@ -80,6 +80,7 @@ typedef struct uavs3d_com_pic_t {
+     int                     parallel_enable;
+     int                     finished_line;
+     int                     ref_cnt;
++    volatile int            ext_ref_cnt;
+     uavs3d_pthread_mutex_t  mutex;
+     uavs3d_pthread_cond_t   cond;
+ } com_pic_t;
+@@ -233,6 +234,7 @@ typedef struct uavs3d_com_frm_t {
+     int                bs_length;
+     int                num_refp[REFP_NUM];
+     com_ref_pic_t      refp[MAX_REFS][REFP_NUM];
++    int                skip_loop_filter;
+ } com_frm_t;
+ 
+ typedef struct uavs3d_com_bs_t {
+@@ -356,6 +358,7 @@ typedef struct uavs3d_com_core_t {
+ 
+     com_pic_header_t   *pichdr;  /* current picture header */
+     com_patch_header_t  pathdr;  /* current patch   header */
++    int                 skip_loop_filter;
+ 
+ } com_core_t;
+ 
+diff --git a/source/decore/pic_manager.c b/source/decore/pic_manager.c
+index 1a09a38..a795604 100644
+--- a/source/decore/pic_manager.c
++++ b/source/decore/pic_manager.c
+@@ -129,7 +129,7 @@ com_pic_t* com_picman_get_empty_pic(com_pic_manager_t * pm, int * err)
+ 
+     for (int i = 0; i < pm->cur_pb_size; i++) {
+         pic = pm->list[i];
+-        if (pic != NULL && !pic->is_ref && !pic->is_output && !pic->ref_cnt) {
++        if (pic != NULL && !pic->is_ref && !pic->is_output && !pic->ref_cnt && !__atomic_load_n(&pic->ext_ref_cnt, __ATOMIC_ACQUIRE)) {
+             return pic;
+         }
+     }
+@@ -236,7 +236,7 @@ int com_picman_init(com_pic_manager_t *pm, com_seqh_t *seqhdr, int ext_nodes)
+     pm->doi_cycles  = 0;
+     pm->prev_doi    = 0;
+ 
+-    pm->max_pb_size = MAX_PB_SIZE + ext_nodes;
++    pm->max_pb_size = MAX_PB_SIZE + ext_nodes + 8;
+     pm->list = com_malloc(sizeof(com_pic_t*) * pm->max_pb_size);
+ 
+     if (pm->list) {

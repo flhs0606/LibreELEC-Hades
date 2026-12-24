@@ -1,15 +1,16 @@
-From f2a0f0861e95edf2d52a0f1a6577a2e8a69c93ed Mon Sep 17 00:00:00 2001
+From e229fb0fb102a76c7c9f5b8305a3b5e28fcdccd7 Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
-Date: Wed, 9 Dec 2026 09:28:04 +0800
-Subject: [PATCH] videorenderers: fast ChromaStepDown bailout on 4K50/60
+Date: Wed, 23 Dec 2026 21:41:49 +0800
+Subject: [PATCH] videorenderers: fast ChromaStepDown bailout on 4K50/60 and
+ SITED start on >4K
 
-Reduce startup SKIP to 8 frames and trigger early step-down after 8 frames when average GPU time (excluding the slowest outlier) exceeds 1.5x the refresh period, jumping directly to bilinear (Filter::SITED) above 2.0x to avoid multi-second startup stalls on low-power iGPUs.
 ---
- .../cores/VideoPlayer/VideoRenderers/ChromaStepDown.h | 11 +++++++++--
- 1 file changed, 9 insertions(+), 2 deletions(-)
+ .../VideoRenderers/ChromaStepDown.h           | 21 +++++++++++++++++--
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  2 ++
+ 2 files changed, 21 insertions(+), 2 deletions(-)
 
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
-index f798b14..3a87cef 100644
+index f798b14..f1bcb85 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
 @@ -149,11 +149,14 @@ inline const char* LocationName(int location)
@@ -28,7 +29,24 @@ index f798b14..3a87cef 100644
  
    //! How the pictures of a video are measured
    enum class Measure
-@@ -232,7 +235,9 @@ public:
+@@ -187,6 +190,16 @@ public:
+     Restart();
+   }
+ 
++  //! Cap the starting filter (e.g. >4K video) without marking it forced.
++  void CapInitial(Filter filter)
++  {
++    if (!m_forced && static_cast<int>(m_filter) < static_cast<int>(filter))
++    {
++      m_filter = filter;
++      Restart();
++    }
++  }
++
+   Filter Current() const { return m_filter; }
+   bool Forced() const { return m_forced; }
+   Measure HowMeasured() const { return m_measure; }
+@@ -232,7 +245,9 @@ public:
      m_sumMs += ms;
      m_maxMs = std::max(m_maxMs, ms);
      m_over += ms > LOADED * periodMs ? 1 : 0;
@@ -39,7 +57,7 @@ index f798b14..3a87cef 100644
        return false;
  
      Window w;
-@@ -252,6 +257,8 @@ public:
+@@ -252,6 +267,8 @@ public:
      if (!down)
        return false;
      m_filter = m_filter == Filter::LANCZOS3 ? Filter::SPLINE16 : Filter::SITED;
@@ -48,3 +66,16 @@ index f798b14..3a87cef 100644
      Restart();
      return true;
    }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 8313882..d9678cb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -320,6 +320,8 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   m_chromaLocation = picture.chroma_position;
+   m_chroma.Start(CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoChromaStep,
+                  ChromaMeasure());
++  if (picture.iWidth > 4096 || picture.iHeight > 2304)
++    m_chroma.CapInitial(KODI::CHROMA::Filter::SITED);
+   m_chromaTold = false;
+   m_chromaTimed = 0;
+   m_chromaSumMs = 0;
