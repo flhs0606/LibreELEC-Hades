@@ -352,7 +352,7 @@ EOF
       mcopy "${IMG_TMP}/initrd.img" ::/initrd.img >"${SAVE_ERROR}" 2>&1 || show_error
     fi
     cat <<EOF >"${IMG_TMP}/cmdline.txt"
-boot=UUID=${UUID_SYSTEM} disk=UUID=${UUID_STORAGE} portable quiet console=ttyTitania0 console=tty0 mitigations=off idle=halt preempt=full firmware_class.path=/flash/lib hdmi.allm=0 hdmi.allm_avi=2 usbc_dp.enable=1 usbc_dp.extra_device=0639:0000-ffff,2109:0000-ffff,04b4:0000-ffff,0bda:0000-ffff,048d:0000-ffff
+boot=UUID=${UUID_SYSTEM} disk=UUID=${UUID_STORAGE} portable quiet console=ttyTitania0 console=tty0 mitigations=off idle=nomwait preempt=full firmware_class.path=/flash/lib hdmi.allm=0 hdmi.allm_avi=2 usbc_dp.enable=1 usbc_dp.extra_device=0639:0000-ffff,2109:0000-ffff,04b4:0000-ffff,0bda:0000-ffff,048d:0000-ffff
 EOF
     mcopy "${IMG_TMP}/cmdline.txt" ::/cmdline.txt >"${SAVE_ERROR}" 2>&1 || show_error
     cat <<EOF >"${IMG_TMP}/vram.txt"

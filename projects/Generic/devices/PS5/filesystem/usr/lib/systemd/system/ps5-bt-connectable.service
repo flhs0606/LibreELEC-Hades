@@ -1,0 +1,10 @@
+[Unit]
+Description=Enable Bluetooth connectable mode for PS5 controller auto-reconnect
+After=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/ps5-bt-connectable
+
+[Install]
+WantedBy=bluetooth.service

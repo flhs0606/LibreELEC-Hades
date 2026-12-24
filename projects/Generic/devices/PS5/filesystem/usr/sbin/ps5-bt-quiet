@@ -12,13 +12,14 @@ while [ "${i}" -lt 15 ]; do
 done
 
 for h in /sys/class/bluetooth/hci*; do
-  [ -e "${h}/address" ] || continue
+  [ -e "${h}" ] || continue
   idx="${h##*hci}"
-  addr=$(cat "${h}/address")
-  if [ "${addr}" = "00:00:00:00:00:00" ]; then
-    hciconfig "hci${idx}" down 2>/dev/null || btmgmt -i "${idx}" power off 2>/dev/null || true
+  addr=$(/usr/bin/btmgmt --index "${idx}" info 2>/dev/null | awk '$1 == "addr" { print toupper($2); exit }')
+  if [ -z "${addr}" ] || [ "${addr}" = "00:00:00:00:00:00" ]; then
+    hciconfig "hci${idx}" down 2>/dev/null || /usr/bin/btmgmt --index "${idx}" power off 2>/dev/null || true
   else
     bluetoothctl -- select "${addr}" >/dev/null 2>&1 || true
     bluetoothctl -- power on >/dev/null 2>&1 || true
+    /usr/bin/btmgmt --index "${idx}" connectable on >/dev/null 2>&1 || true
   fi
 done
