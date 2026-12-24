@@ -1,0 +1,13 @@
+[Unit]
+Description=Import PS5 system Bluetooth pairings before bluetoothd starts
+After=local-fs.target systemd-modules-load.service
+Before=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/ps5-bt-import
+TimeoutStartSec=60
+UMask=0077
+
+[Install]
+WantedBy=bluetooth.service

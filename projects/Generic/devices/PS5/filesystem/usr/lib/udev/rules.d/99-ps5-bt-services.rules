@@ -1,0 +1,2 @@
+# Ensure Bluetooth adapters accept incoming controller reconnections whenever added.
+ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="ps5-bt-connectable.service"

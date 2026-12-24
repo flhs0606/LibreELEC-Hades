@@ -1,0 +1,122 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-only
+
+SRC=""
+for d in /run/ps5 /flash; do
+  if [ -f "${d}/ps5-bt-sync.json" ]; then
+    SRC="${d}/ps5-bt-sync.json"
+    break
+  fi
+done
+if [ -z "${SRC}" ]; then
+  echo "ps5-bt-import: no pairing export found"
+  exit 0
+fi
+
+ADAPTER=""
+i=0
+while [ "${i}" -lt 20 ]; do
+  for h in /sys/class/bluetooth/hci*; do
+    [ -e "${h}" ] || continue
+    idx="${h##*hci}"
+    addr=$(/usr/bin/btmgmt --index "${idx}" info 2>/dev/null | awk '$1 == "addr" { print toupper($2); exit }')
+    case "${addr}" in
+      ""|"00:00:00:00:00:00"|"FF:FF:FF:FF:FF:FF") continue ;;
+      *) ADAPTER="${addr}"; break 2 ;;
+    esac
+  done
+  sleep 1
+  i=$((i + 1))
+done
+
+if [ -z "${ADAPTER}" ]; then
+  echo "ps5-bt-import: no valid Bluetooth adapter found"
+  exit 0
+fi
+
+STORAGE="/storage/.cache/bluetooth"
+STAMP="${STORAGE}/.ps5-bt-sync.sha256"
+WAKE_DEVICES="/storage/.cache/hades-wake-devices"
+mkdir -p "${STORAGE}"
+CUR_SHA=$(sha256sum "${SRC}" | awk '{print $1}')
+
+# Register imported PS5 HID controllers in hades-wake's allowlist so they can
+# wake s2idle out of the box. Existing on/off entries are preserved verbatim so
+# disabling a controller in Kodi Settings is respected.
+ensure_hades_wake() {
+  python3 - "${SRC}" "${WAKE_DEVICES}" <<'PY'
+import json, os, sys
+
+src, path = sys.argv[1], sys.argv[2]
+bundle = json.load(open(src, "rb"))
+lines = []
+existing_bt = set()
+if os.path.isfile(path):
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        lines = f.read().splitlines()
+    for line in lines:
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] in ("on", "off") and parts[1] == "bt":
+            existing_bt.add(parts[2].upper())
+
+added = False
+for dev in bundle.get("devices") or []:
+    peer = str(dev.get("peer", "")).upper()
+    cls = dev.get("class", 0)
+    if not peer or peer in existing_bt or not isinstance(cls, int):
+        continue
+    if (cls & 0x1f00) == 0x0500:
+        lines.append(f"on bt {peer}")
+        existing_bt.add(peer)
+        added = True
+
+if added:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+PY
+}
+
+# Skip re-import when the export is unchanged and every exported peer already
+# has a BlueZ info file, so manual Linux pairings are preserved without
+# modifying the read-only /flash partition.
+if [ -f "${STAMP}" ] && [ "$(cat "${STAMP}" 2>/dev/null)" = "${CUR_SHA}" ]; then
+  if python3 - "${SRC}" "${STORAGE}/${ADAPTER}" <<'PY'
+import json, os, sys
+src, base = sys.argv[1], sys.argv[2]
+bundle = json.load(open(src, "rb"))
+devices = bundle.get("devices") or []
+sys.exit(0 if all(os.path.isfile(os.path.join(base, d["peer"].upper(), "info")) for d in devices) else 1)
+PY
+  then
+    ensure_hades_wake
+    echo "ps5-bt-import: pairings already up to date"
+    exit 0
+  fi
+fi
+
+# Stage into private tmpfs so ps5-bt-sync can safely unlink the staged copy.
+umask 077
+STAGE="/run/ps5-bt-sync"
+CONF="/run/ps5-bt-sync.conf"
+rm -rf "${STAGE}" "${CONF}"
+mkdir -p "${STAGE}"
+cp "${SRC}" "${STAGE}/ps5-bt-sync.json"
+cat > "${CONF}" <<EOF
+[sync]
+boot_directory = ${STAGE}
+storage_directory = ${STORAGE}
+adapter = ${ADAPTER}
+EOF
+
+/usr/sbin/ps5-bt-sync --config "${CONF}"
+rc=$?
+rm -rf "${STAGE}" "${CONF}"
+if [ "${rc}" -eq 0 ]; then
+  ensure_hades_wake
+  printf '%s\n' "${CUR_SHA}" > "${STAMP}.tmp" && mv -f "${STAMP}.tmp" "${STAMP}"
+fi
+exit "${rc}"

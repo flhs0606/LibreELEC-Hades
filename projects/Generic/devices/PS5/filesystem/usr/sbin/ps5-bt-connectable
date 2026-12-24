@@ -1,0 +1,36 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Wait until bluetoothd is active and a valid controller exists, then let
+# bluetoothd finish its initial mode setup before enabling connectable mode.
+i=0
+found=0
+while [ "${i}" -lt 30 ]; do
+  if systemctl is-active -q bluetooth.service; then
+    for h in /sys/class/bluetooth/hci*; do
+      [ -e "${h}" ] || continue
+      idx="${h##*hci}"
+      addr=$(/usr/bin/btmgmt --index "${idx}" info 2>/dev/null | awk '$1 == "addr" { print toupper($2); exit }')
+      case "${addr}" in
+        ""|"00:00:00:00:00:00"|"FF:FF:FF:FF:FF:FF") continue ;;
+        *) found=1; break 2 ;;
+      esac
+    done
+  fi
+  sleep 1
+  i=$((i + 1))
+done
+
+[ "${found}" -eq 1 ] || exit 0
+sleep 3
+
+for h in /sys/class/bluetooth/hci*; do
+  [ -e "${h}" ] || continue
+  idx="${h##*hci}"
+  addr=$(/usr/bin/btmgmt --index "${idx}" info 2>/dev/null | awk '$1 == "addr" { print toupper($2); exit }')
+  case "${addr}" in
+    ""|"00:00:00:00:00:00"|"FF:FF:FF:FF:FF:FF") continue ;;
+  esac
+  /usr/bin/btmgmt --index "${idx}" connectable on >/dev/null 2>&1 || true
+done

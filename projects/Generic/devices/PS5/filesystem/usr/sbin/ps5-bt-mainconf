@@ -1,0 +1,57 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-only
+
+# DualSense re-pairs to upgrade its link key (JustWorksRepairing=always) and
+# BlueZ drops the bond without PairableTimeout=0.
+CONF="/run/libreelec/bluetooth/main.conf"
+[ -f "${CONF}" ] || exit 0
+
+TMP="${CONF}.ps5.$$"
+awk '
+BEGIN {
+  in_gen = 0
+  saw_gen = 0
+  set_jw = 0
+  set_pt = 0
+}
+/^\[[^]]+\][[:space:]]*$/ {
+  if (in_gen) {
+    if (!set_jw) print "JustWorksRepairing=always"
+    if (!set_pt) print "PairableTimeout=0"
+    in_gen = 0
+  }
+  if ($0 ~ /^\[General\][[:space:]]*$/) {
+    in_gen = 1
+    saw_gen = 1
+  }
+  print
+  next
+}
+in_gen && $0 ~ /^[#[:space:]]*JustWorksRepairing[[:space:]]*=/ {
+  if (!set_jw) {
+    print "JustWorksRepairing=always"
+    set_jw = 1
+  }
+  next
+}
+in_gen && $0 ~ /^[#[:space:]]*PairableTimeout[[:space:]]*=/ {
+  if (!set_pt) {
+    print "PairableTimeout=0"
+    set_pt = 1
+  }
+  next
+}
+{ print }
+END {
+  if (in_gen) {
+    if (!set_jw) print "JustWorksRepairing=always"
+    if (!set_pt) print "PairableTimeout=0"
+  } else if (!saw_gen) {
+    print ""
+    print "[General]"
+    print "JustWorksRepairing=always"
+    print "PairableTimeout=0"
+  }
+}
+' "${CONF}" > "${TMP}" && mv -f "${TMP}" "${CONF}" || { rm -f "${TMP}"; exit 1; }
