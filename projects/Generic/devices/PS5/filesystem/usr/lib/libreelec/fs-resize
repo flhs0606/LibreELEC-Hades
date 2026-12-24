@@ -24,6 +24,7 @@ continue_to_kodi() {
     echo "ps5-fs-resize: continuing directly into kodi.target without reboot" >/dev/kmsg 2>/dev/null || true
     exit 0
   fi
+  echo "ps5-fs-resize: could not start kodi.target; fallback reboot -f may return to the PS5 OS" >/dev/kmsg 2>/dev/null || true
 }
 
 if [ -e /storage/.please_resize_me ]; then
