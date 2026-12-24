@@ -305,6 +305,7 @@ ln -sT /run/kernel-overlays/firmware ${INSTALL}/usr/lib/firmware
 # Make target dir
 mkdir -p ${TARGET_IMG}
 rm -rf ${TARGET_IMG}/${IMAGE_NAME}.kernel
+rm -rf ${TARGET_IMG}/${IMAGE_NAME}.initrd
 
 # Copy kernel to target dir
 cp -PR $(get_install_dir linux)/.image/${KERNEL_TARGET} ${TARGET_IMG}/${IMAGE_NAME}.kernel
