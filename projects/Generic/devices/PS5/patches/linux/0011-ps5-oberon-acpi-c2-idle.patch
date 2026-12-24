@@ -1,5 +1,5 @@
 From d4f3fada62eb4494c43edf9f0dfc739fef451e3a Mon Sep 17 00:00:00 2001
-From: LibreELEC PS5 <ps5@libreelec.tv>
+From: zhang1yun1 <zhang1yun1@gmail.com>
 Date: Sun, 20 Dec 2026 12:24:16 +0800
 Subject: [PATCH] PS5: Oberon ACPI processor C1/C2 idle compatibility
 

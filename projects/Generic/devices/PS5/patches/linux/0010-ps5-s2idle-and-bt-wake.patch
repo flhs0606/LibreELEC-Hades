@@ -1,5 +1,5 @@
 From 215b3a0f03745381847040bcd051e156072e4916 Mon Sep 17 00:00:00 2001
-From: LibreELEC PS5 <ps5@libreelec.tv>
+From: zhang1yun1 <zhang1yun1@gmail.com>
 Date: Sun, 20 Dec 2026 12:24:16 +0800
 Subject: [PATCH] PS5: enable s2idle suspend/resume and Bluetooth wake
 
