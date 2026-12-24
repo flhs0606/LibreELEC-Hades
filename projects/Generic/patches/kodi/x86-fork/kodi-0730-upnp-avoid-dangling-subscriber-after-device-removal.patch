@@ -1,0 +1,78 @@
+From daabb4db3990f66b26547aae5dc84b81d9f0fa3c Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Tue, 22 Dec 2026 06:32:10 +0000
+Subject: [PATCH] [upnp] Avoid dangling PLT_EventSubscriber after device removal
+
+PLT_EventSubscriber stores a raw PLT_Service* pointer without holding a
+reference to the owning PLT_DeviceData. While a SUBSCRIBE request is in
+flight, PLT_CtrlPointSubscribeEventTask keeps the device alive via its
+m_Device reference. If the device lease expires and CleanupDevice()
+removes it from m_RootDevices before the SUBSCRIBE 200 OK arrives,
+ProcessSubscribeResponse() still inserted a new PLT_EventSubscriber into
+m_Subscribers. Once the task finished and released the final device
+reference, the device and its services were destroyed, leaving a zombie
+subscriber in m_Subscribers. Any subsequent HTTP NOTIFY for that SID
+then dereferenced the freed PLT_Service* in
+PLT_CtrlPoint::ProcessEventNotification() and crashed with SIGSEGV.
+
+1. In PLT_CtrlPoint::ProcessSubscribeResponse(), verify that the exact
+   PLT_DeviceData* owning `service` is still registered in m_RootDevices
+   before adding or updating a subscriber; otherwise ignore the stale
+   response and clean up any remaining subscribers for `service`.
+2. In PLT_EventSubscriberRemoverIterator and ProcessSubscribeResponse()'s
+   remove_sub cleanup, loop with `while` instead of `if` so all
+   subscribers bound to the same PLT_Service* are removed.
+
+Signed-off-by: zhang1yun1 <zhang1yun1@gmail.com>
+---
+diff --git a/lib/libUPnP/Platinum/Source/Core/PltCtrlPoint.cpp b/lib/libUPnP/Platinum/Source/Core/PltCtrlPoint.cpp
+index ac899af..e883bde 100644
+--- a/lib/libUPnP/Platinum/Source/Core/PltCtrlPoint.cpp
++++ b/lib/libUPnP/Platinum/Source/Core/PltCtrlPoint.cpp
+@@ -174,8 +174,8 @@ public:
+ 
+     NPT_Result operator()(PLT_Service*& service) const {
+         PLT_EventSubscriberReference sub;
+-        if (NPT_SUCCEEDED(NPT_ContainerFind(m_CtrlPoint->m_Subscribers, 
+-                                            PLT_EventSubscriberFinderByService(service), sub))) {
++        while (NPT_SUCCEEDED(NPT_ContainerFind(m_CtrlPoint->m_Subscribers,
++                                               PLT_EventSubscriberFinderByService(service), sub))) {
+             NPT_LOG_INFO_1("Removed subscriber \"%s\"", (const char*)sub->GetSID());
+             m_CtrlPoint->m_Subscribers.Remove(sub);
+         }
+@@ -1633,6 +1633,22 @@ PLT_CtrlPoint::ProcessSubscribeResponse(NPT_Result                    res,
+             NPT_CHECK_LABEL_SEVERE(res = NPT_ERROR_INVALID_SYNTAX, failure);
+         }
+ 
++        // Ensure the exact device owning this service is still registered before
++        // inserting into m_Subscribers. Otherwise the device and its services
++        // are destroyed as soon as the subscribe task finishes, leaving a
++        // dangling PLT_Service* in m_Subscribers that crashes ProcessHttpNotify.
++        PLT_DeviceData* service_device = service->GetDevice();
++        PLT_DeviceDataReference registered_device;
++        if (!service_device ||
++            NPT_FAILED(FindDevice(service_device->GetUUID(), registered_device, false)) ||
++            registered_device.AsPointer() != service_device) {
++            NPT_LOG_WARNING_2("Ignoring late subscribe response \"%s\" for removed service \"%s\"",
++                              (const char*)*sid,
++                              (const char*)service->GetServiceID());
++            res = NPT_ERROR_NO_SUCH_ITEM;
++            goto remove_sub;
++        }
++
+         // Look for subscriber
+         NPT_ContainerFind(m_Subscribers, 
+             PLT_EventSubscriberFinderBySID(*sid), 
+@@ -1671,9 +1687,9 @@ failure:
+ 
+ remove_sub:
+     // in case it was a renewal look for the subscriber with that service and remove it from the list
+-    if (NPT_SUCCEEDED(NPT_ContainerFind(m_Subscribers, 
+-                                        PLT_EventSubscriberFinderByService(service), 
+-                                        sub))) {
++    while (NPT_SUCCEEDED(NPT_ContainerFind(m_Subscribers,
++                                           PLT_EventSubscriberFinderByService(service),
++                                           sub))) {
+         m_Subscribers.Remove(sub);
+     }
+ 
