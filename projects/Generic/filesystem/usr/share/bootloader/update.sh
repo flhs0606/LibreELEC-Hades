@@ -923,6 +923,9 @@ wait_update() {
 
 # PlayStation 5 (kexec.sh): PS5 Linux loaders boot /flash/bzImage rather than
 # /flash/KERNEL, so mirror the updated KERNEL onto bzImage atomically.
+# Known limitation: an update carries KERNEL and SYSTEM only; the external
+# /flash/initrd.img stays at the flashed version until the update path carries
+# it too (see projects/Generic/devices/PS5/README.md).
 ps5_update() {
   local src="$BOOT_ROOT/KERNEL" dst="$BOOT_ROOT/bzImage" was
   [ -f "$BOOT_ROOT/kexec.sh" ] && [ -f "$dst" ] && [ -f "$src" ] || return 0
