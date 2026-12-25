@@ -1,0 +1,192 @@
+From 9d9b0a56978232fb419a41e6217b7b3355b12fa8 Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 8 Dec 2026 15:20:26 +0800
+Subject: [PATCH] videoplayer: reuse VAAPI decoder and pair Blu-ray transport
+ layers
+
+---
+ .../VideoPlayer/DVDDemuxers/DVLayerMerge.cpp  | 157 ++++++++++++++++++
+ 1 file changed, 157 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
+index 64760da..78b82ec 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
+@@ -11,6 +11,7 @@
+ #include "StreamGroupStreams.h"
+ 
+ #include "dvbridge_probe.h"
++#include "utils/log.h"
+ 
+ #include <algorithm>
+ #include <charconv>
+@@ -155,6 +156,57 @@ bool KnownTimeBase(AVRational a)
+ {
+   return a.num > 0 && a.den > 0;
+ }
++
++// Hades: whether a track is the base layer of a UHD Blu-ray: 10-bit HEVC Main 10, 4:2:0. The
++// profile says it; the format, where the parser has filled it in, says how deep it is.
++bool Main10(const AVCodecParameters* parameters)
++{
++  if (!parameters || parameters->codec_id != AV_CODEC_ID_HEVC ||
++      parameters->profile != AV_PROFILE_HEVC_MAIN_10)
++    return false;
++  const AVPixFmtDescriptor* desc =
++      av_pix_fmt_desc_get(static_cast<AVPixelFormat>(parameters->format));
++  if (!desc || (desc->flags & AV_PIX_FMT_FLAG_HWACCEL))
++    return true; // (not known before the first packet: the profile says it)
++  return desc->comp[0].depth == 10 && desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1;
++}
++
++// Hades: whether a track carries a Dolby Vision configuration record of its own - the descriptor
++// of a transport stream, or the record of a container. A base layer that has one is a Dolby Vision
++// stream of a track, whole: libavformat groups it, and a second HEVC track next to it is none of
++// its layers.
++bool HasDoviConf(const AVCodecParameters* parameters)
++{
++  return parameters && av_packet_side_data_get(parameters->coded_side_data,
++                                              parameters->nb_coded_side_data,
++                                              AV_PKT_DATA_DOVI_CONF) != nullptr;
++}
++
++// Hades: whether two tracks play in the same program. An MPTS carries several, and the base layer
++// of one with the enhancement layer of another is no pair; a stream without a program table says
++// nothing of them, and they are taken to be of one.
++bool SameProgram(const AVFormatContext* context, const AVStream* a, const AVStream* b)
++{
++  if (context->nb_programs == 0)
++    return true;
++  for (unsigned int p = 0; p < context->nb_programs; ++p)
++  {
++    const AVProgram* program = context->programs[p];
++    if (!program)
++      continue;
++    bool hasA = false;
++    bool hasB = false;
++    for (unsigned int i = 0; i < program->nb_stream_indexes; ++i)
++    {
++      const unsigned int index = program->stream_index[i];
++      hasA |= index == static_cast<unsigned int>(a->index);
++      hasB |= index == static_cast<unsigned int>(b->index);
++    }
++    if (hasA && hasB)
++      return true;
++  }
++  return false;
++}
+ } // unnamed namespace
+ 
+ int CDVLayerMerge::LengthSize(const AVCodecParameters* parameters)
+@@ -408,6 +460,111 @@ CDVLayerMerge::Layers CDVLayerMerge::Find(AVFormatContext* context, unsigned int
+     return refused;
+   if (groups > reversed)
+     return refused;
++  if (container == Container::TRANSPORT_STREAM)
++  {
++    // The discs themselves have no Dolby Vision descriptor: libavformat knows the pair by the
++    // stream numbers (PIDs 0x1011 and 0x1015) that the Blu-ray format gives to the two layers.
++    // Where it made no group of them (a PMT without the "HDMV" registration descriptor, as a clip
++    // remuxed by tsMuxer has it), the pair is looked for among the streams of the program, and
++    // joined only where nothing of it is in doubt: two ordinary HEVC tracks of a transport stream
++    // (a PiP, a second angle) are not the layers of a Dolby Vision film, and joining them would
++    // play the second track's pictures as if they were the film (GLM-03).
++    //
++    // A track of another size, of another depth or colour, of another rate, of another program, or
++    // a base layer that already says what it is by a record of its own, is no layer of this pair:
++    // the pair is left to the rules below, with a line at the debug level - not with a structural
++    // error, which is for what the container itself says is wrong (A-07).
++    AVStream* base = nullptr;
++    AVStream* enhancement = nullptr;
++    unsigned int bases = 0;
++    unsigned int enhancements = 0;
++    for (unsigned int i = 0; i < context->nb_streams; ++i)
++    {
++      AVStream* stream = context->streams[i];
++      if (!stream || !stream->codecpar || stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
++          stream->codecpar->codec_id != AV_CODEC_ID_HEVC ||
++          (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) || !played(stream))
++        continue;
++      if (stream->id == 0x1011)
++      {
++        base = stream;
++        ++bases;
++      }
++      else if (stream->id == 0x1015)
++      {
++        enhancement = stream;
++        ++enhancements;
++      }
++    }
++    if (bases == 1 && enhancements == 1)
++    {
++      const AVCodecParameters* b = base->codecpar;
++      const AVCodecParameters* e = enhancement->codecpar;
++      // (the sizes first: EnhancementSize() takes a track without one for the layer of anything)
++      const char* why = nullptr;
++      if (b->width <= 0 || b->height <= 0 || e->width <= 0 || e->height <= 0)
++        why = "a track of the stream numbers of the layers has no picture size";
++      else if (!EnhancementSize(b->width, b->height, e->width, e->height))
++        why = "the second track has not the size of an enhancement layer";
++      else if (!Main10(b))
++        why = "the base layer is not 10-bit 4:2:0 HEVC Main 10";
++      else if (b->color_trc != AVCOL_TRC_SMPTE2084 || b->color_primaries != AVCOL_PRI_BT2020)
++        why = "the base layer does not say PQ and BT.2020";
++      else if (HasDoviConf(b))
++        why = "the base layer carries a Dolby Vision record of its own";
++      else if (!SameProgram(context, base, enhancement))
++        why = "the tracks are not of the same program";
++
++      AVRational rate = av_guess_frame_rate(context, base, nullptr);
++      if (!why && KnownTimeBase(rate))
++      {
++        // (a second track whose packets have no timestamps yet says nothing of its rate: the base
++        // layer's stands for it)
++        const AVRational enhancementRate = av_guess_frame_rate(context, enhancement, nullptr);
++        if (KnownTimeBase(enhancementRate) && av_cmp_q(rate, enhancementRate) != 0)
++          why = "the tracks are not of the same frame rate";
++      }
++
++      Layers layers;
++      if (!why)
++      {
++        layers.container = container;
++        layers.base = base->index;
++        layers.enhancement = enhancement->index;
++        // (the rate of the base layer, or none: the level that the record is made with is 0 then)
++        layers.rate = KnownTimeBase(rate) ? rate : AVRational{0, 1};
++        layers.baseLengthSize = LengthSize(b);
++        layers.enhancementLengthSize = LengthSize(e);
++        // (a transport stream frames its units with start codes; a record where they belong says
++        // that the track is not one of this container, and it is no layer of this pair)
++        if (layers.baseLengthSize != 0 || layers.enhancementLengthSize != 0)
++          why = "the units of a track are not framed with start codes";
++      }
++      if (!why)
++      {
++        layers.decodingTimes = true;
++        layers.record.dv_version_major = 1;
++        layers.record.dv_version_minor = 0;
++        layers.record.dv_profile = 7;
++        layers.record.dv_level = Level(b->width, b->height, layers.rate);
++        layers.record.rpu_present_flag = 1;
++        layers.record.el_present_flag = 1;
++        layers.record.bl_present_flag = 1;
++        layers.record.dv_bl_signal_compatibility_id = 6; // the base layer of a Blu-ray is HDR10
++        layers.record.dv_md_compression = AV_DOVI_COMPRESSION_NONE;
++        layers.result = Layers::Result::JOINED;
++        return layers;
++      }
++      CLog::Log(LOGDEBUG, "CDVLayerMerge: no Blu-ray pair of layers in the stream numbers 0x1011 "
++                          "and 0x1015: {}",
++                why);
++    }
++    else if (bases != 0 || enhancements != 0)
++      CLog::Log(LOGDEBUG,
++                "CDVLayerMerge: no Blu-ray pair of layers in the stream numbers 0x1011 and 0x1015: "
++                "{} track(s) of one, {} of the other",
++                bases, enhancements);
++  }
+   if (container == Container::MP4)
+   {
+     refused.reason = "no Dolby Vision group of libavformat (in MP4: the 'vdep' reference of an "

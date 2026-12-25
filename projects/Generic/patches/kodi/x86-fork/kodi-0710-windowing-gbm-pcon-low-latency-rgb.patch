@@ -1,0 +1,258 @@
+From f6f14ea224a29bd37827ea9937a8bb894aee95d0 Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Fri, 11 Dec 2026 20:18:06 +0800
+Subject: [PATCH] windowing/gbm: support DVBRIDGE_DV_CONVERTER and
+ DVBRIDGE_DUAL_MODE coexistence and PCON Low-Latency RGB transport
+
+When amdgpu DCN exposes both DVBRIDGE_DV_CONVERTER and DVBRIDGE_DUAL_MODE
+on SST DisplayPort connectors, passive DP++ adaptors keep working via
+DVBRIDGE_DUAL_MODE, passive non-HDMI adaptors report their dual-mode
+refusal instead of being shadowed by DVBRIDGE_DV_CONVERTER, and active
+DP-to-HDMI PCONs do not advertise HDMI 1.4b or HDR10-tunnel.
+
+For Dolby Vision Low-Latency over an active DP-to-HDMI PCON (such as
+Chrontel CH7218A), the PCON hardware CSC converts DisplayPort RGB pixels
+to HDMI YCbCr 4:2:2 when the AVI InfoFrame SDP declares YCbCr 4:2:2
+BT.2020 Limited. Output the display-mapped BT.2020 PQ RGB pixels directly
+on active PCON connectors in Low-Latency mode so the PCON performs a
+single RGB-to-YCbCr 4:2:2 conversion, while keeping the 12-bit YCbCr 4:2:2
+byte tunnel on native HDMI and passive dual-mode DP++ connectors.
+---
+ tools/dvbridge/dvbridge_gl_pack.c             | 28 +++++++++++++++++++
+ tools/dvbridge/dvbridge_gl_pack.h             |  8 ++++++
+ tools/dvbridge/dvbridge_render.c              | 25 +++++++++++++----
+ tools/dvbridge/dvbridge_render.h              |  2 ++
+ tools/dvbridge/pack_gles300.frag              |  6 ++++
+ .../VideoRenderers/DVBridgeGLES.cpp           |  5 +++-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  3 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  4 ++-
+ xbmc/windowing/gbm/drm/OutputHandover.h       |  2 ++
+ 9 files changed, 74 insertions(+), 9 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_gl_pack.c b/tools/dvbridge/dvbridge_gl_pack.c
+index 8b2e706..ff6ba5f 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.c
++++ b/tools/dvbridge/dvbridge_gl_pack.c
+@@ -949,6 +949,34 @@ bool dvbridge_gl_pack_gui(struct dvbridge_gl_packer *p, unsigned texture, unsign
+                               gui, peak, gamma, p->lift, p->bright));
+ }
+ 
++bool dvbridge_gl_pack_pcon_rgb(struct dvbridge_gl_packer *p, unsigned texture,
++                               unsigned framebuffer, int width, int height, bool flip)
++{
++    static const uint32_t none[512];
++    if (!p || !texture || width != 3840 || height != 2160)
++        return false;
++    return pack(p, texture, framebuffer, width, height, none, DVBRIDGE_GL_PACK_PCON_RGB, flip,
++                &p->main, 0, 0.0f, 0.0f);
++}
++
++bool dvbridge_gl_pack_pcon_rgb_gui(struct dvbridge_gl_packer *p, unsigned texture, unsigned gui,
++                                   float peak, float gamma, unsigned framebuffer, int width,
++                                   int height, bool flip)
++{
++    static const uint32_t none[512];
++    if (!dvbridge_gl_packer_gui(p) || !texture || !gui || width != 3840 || height != 2160 ||
++        !dvbridge_gl_pack_gui_curve(peak, gamma))
++        return false;
++    const bool ok = pack(p, texture, framebuffer, width, height, none, DVBRIDGE_GL_PACK_PCON_RGB,
++                         flip, &p->gui, gui, peak, gamma);
++    if (!ok) {
++        p->gui_failed = true;
++        fprintf(stderr, "DV transport: the packing that composites the GUI failed; the GUI is "
++                        "composited over the picture from the next frame on\n");
++    }
++    return ok;
++}
++
+ /* Hades: program: the main one, or the one that composites Kodi's GUI from its texture gui (unit
+  * 1, with the texture's own filter, as Kodi's composite samples it: no sampler object), its white
+  * peak and its tone curve gamma; lift: the black lifted (dvbridge_gl_packer_black_lift(), 0: not); bright: the
+diff --git a/tools/dvbridge/dvbridge_gl_pack.h b/tools/dvbridge/dvbridge_gl_pack.h
+index c10da9b..786c12a 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.h
++++ b/tools/dvbridge/dvbridge_gl_pack.h
+@@ -245,6 +245,14 @@ bool dvbridge_gl_pack_no_metadata(struct dvbridge_gl_packer *packer, unsigned pq
+ bool dvbridge_gl_pack_no_metadata_gui(struct dvbridge_gl_packer *packer, unsigned pq_texture,
+                                       unsigned gui, float peak, float gamma, unsigned framebuffer,
+                                       int width, int height, bool flip_y);
++/* Active DP-to-HDMI PCON Low-Latency: output display-mapped BT.2020 PQ RGB directly (with
++ * optional in-place GUI compositing) so the PCON performs a single RGB-to-YCbCr 4:2:2 CSC. */
++#define DVBRIDGE_GL_PACK_PCON_RGB 0xFFFFFFFFu
++bool dvbridge_gl_pack_pcon_rgb(struct dvbridge_gl_packer *packer, unsigned pq_texture,
++                               unsigned framebuffer, int width, int height, bool flip_y);
++bool dvbridge_gl_pack_pcon_rgb_gui(struct dvbridge_gl_packer *packer, unsigned pq_texture,
++                                   unsigned gui, float peak, float gamma, unsigned framebuffer,
++                                   int width, int height, bool flip_y);
+ bool dvbridge_gl_packer_gui(const struct dvbridge_gl_packer *packer);
+ bool dvbridge_gl_pack_gui_curve(float peak, float gamma);
+ /* Hades: standard (TV-led) Dolby Vision: dvbridge_gl_pack() with Kodi's GUI composited over the
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index dc7256a..dbf9382 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -363,7 +363,7 @@ struct dvbridge_renderer {
+     float std_gui_peak, std_gui_gamma;
+     /* Hades: Dolby Vision Low-Latency (dvbridge_render_set_low_latency()): the picture mapped to
+      * ll_mapping, packed without metadata; ll_pattern, the test pattern in its place */
+-    bool low_latency, ll_pattern;
++    bool low_latency, ll_pattern, ll_pcon_rgb;
+     struct dvbridge_hdr10_mapping ll_mapping;
+     /* Hades: HDR10+ sent as Dolby Vision in Low-Latency (dvbridge_render_set_hdr10plus()): the HDR10+ metadata of
+      * the pictures drawn now (present false: none); the render in hand maps its picture by their tone curve
+@@ -6018,6 +6018,7 @@ bool dvbridge_render_reference(struct dvbridge_renderer *ref, const struct dvbri
+     /* Hades: Low-Latency and its pattern change the picture on purpose: as main has them */
+     ref->low_latency = main->low_latency;
+     ref->ll_pattern = main->ll_pattern;
++    ref->ll_pcon_rgb = main->ll_pcon_rgb;
+     ref->ll_mapping = main->ll_mapping;
+     /* (Hades: and the HDR10+ tone curve of its picture, where it maps the picture by it, unless main found that
+      * this GPU does not draw it) */
+@@ -6914,11 +6915,17 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+         const int timer = r->ll_gui ? TIMER_PACK_LL_GUI : TIMER_PACK_CONVERTED;
+         timer_begin(r, timer);
+         const bool packed =
+-            r->ll_gui
+-                ? dvbridge_gl_pack_no_metadata_gui(packer, rgb, r->ll_gui, r->ll_gui_peak,
+-                                                   r->ll_gui_gamma, framebuffer, width, height,
+-                                                   flip)
+-                : dvbridge_gl_pack_no_metadata(packer, rgb, framebuffer, width, height, flip);
++            r->ll_pcon_rgb
++                ? (r->ll_gui
++                       ? dvbridge_gl_pack_pcon_rgb_gui(packer, rgb, r->ll_gui, r->ll_gui_peak,
++                                                       r->ll_gui_gamma, framebuffer, width, height,
++                                                       flip)
++                       : dvbridge_gl_pack_pcon_rgb(packer, rgb, framebuffer, width, height, flip))
++                : (r->ll_gui
++                       ? dvbridge_gl_pack_no_metadata_gui(packer, rgb, r->ll_gui, r->ll_gui_peak,
++                                                          r->ll_gui_gamma, framebuffer, width, height,
++                                                          flip)
++                       : dvbridge_gl_pack_no_metadata(packer, rgb, framebuffer, width, height, flip));
+         timer_end(r, timer);
+         return packed;
+     }
+@@ -7103,6 +7110,12 @@ void dvbridge_render_set_ll_pattern(struct dvbridge_renderer *r, bool pattern)
+         r->ll_pattern = pattern;
+ }
+ 
++void dvbridge_render_set_ll_pcon_rgb(struct dvbridge_renderer *r, bool pcon_rgb)
++{
++    if (r)
++        r->ll_pcon_rgb = pcon_rgb;
++}
++
+ /* Hades: the GPU time of each pass (dvbridge_render.h) */
+ void dvbridge_render_time_passes(struct dvbridge_renderer *r, bool on)
+ {
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index f2e8914..3f96160 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -553,6 +553,8 @@ bool dvbridge_render_plain_packed(struct dvbridge_renderer *renderer, const stru
+  * code every 15 pixels, grey; and staircases of chroma codes, Cr 1920 to 2047 on the left and Cb 2048
+  * to 2175 on the right, at luma code 1536. The GUI is drawn over it as over a picture. */
+ void dvbridge_render_set_ll_pattern(struct dvbridge_renderer *renderer, bool pattern);
++/* Active DP-to-HDMI PCON Low-Latency: output mapped PQ RGB directly instead of 4:2:2 byte packing. */
++void dvbridge_render_set_ll_pcon_rgb(struct dvbridge_renderer *renderer, bool pcon_rgb);
+ 
+ /* Optional full-raster, overlay-free fast path. The caller owns an exact RGBA8
+  * linear target; all other layouts keep the separate full-precision path. */
+diff --git a/tools/dvbridge/pack_gles300.frag b/tools/dvbridge/pack_gles300.frag
+index f67f9b2..e2de355 100644
+--- a/tools/dvbridge/pack_gles300.frag
++++ b/tools/dvbridge/pack_gles300.frag
+@@ -274,6 +274,12 @@ void main()
+ 
+     // Step 1: the colour of the pixel, clamped to [0, 1].
+     vec3 rgb = clamp(picture_at(p), 0.0, 1.0);
++    // Active DP-to-HDMI PCON Low-Latency: output display-mapped BT.2020 PQ RGB directly
++    // because the PCON hardware CSC converts DP RGB to HDMI YCbCr 4:2:2 when AVI says YCbCr 4:2:2.
++    if (packet_count == 0xFFFFFFFFu) {
++        color = vec4(rgb, 1.0);
++        return;
++    }
+ 
+     // The luma of each pixel is its own and the chroma of a pair is that of
+     // its even pixel, because 4:2:2 over HDMI is co-sited: a receiver puts
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index da734f7..8853eff 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -713,6 +713,7 @@ bool CDVBridgeGLES::Initialize(bool allowSoftware)
+   if (!dvbridge_render_set_low_latency(m_renderer, m_lowLatencyOn ? &m_lowLatency : nullptr))
+     m_lowLatencyOn = false;
+   dvbridge_render_set_ll_pattern(m_renderer, m_lowLatencyOn && m_llPattern);
++  dvbridge_render_set_ll_pcon_rgb(m_renderer, m_lowLatencyOn && m_llPconRgb);
+   // ... and HDR over the tunnel (SetTunnel())
+   if (!dvbridge_render_set_tunnel(m_renderer, m_tunnelOn))
+     m_tunnelOn = false;
+@@ -2385,10 +2386,11 @@ bool CDVBridgeGLES::PrepareTunnel(const Layer& base,
+   return true;
+ }
+ 
+-bool CDVBridgeGLES::SetLowLatency(const dvbridge_hdr10_mapping* mapping)
++bool CDVBridgeGLES::SetLowLatency(const dvbridge_hdr10_mapping* mapping, bool pconRgb)
+ {
+   const bool was = m_lowLatencyOn;
+   m_lowLatencyOn = mapping != nullptr;
++  m_llPconRgb = m_lowLatencyOn && pconRgb;
+   m_lowLatency = mapping ? *mapping : dvbridge_hdr10_mapping{};
+   const auto component = CServiceBroker::GetSettingsComponent();
+   m_llPattern = component && component->GetAdvancedSettings() &&
+@@ -2398,6 +2400,7 @@ bool CDVBridgeGLES::SetLowLatency(const dvbridge_hdr10_mapping* mapping)
+   {
+     taken = dvbridge_render_set_low_latency(m_renderer, mapping);
+     dvbridge_render_set_ll_pattern(m_renderer, taken && mapping && m_llPattern);
++    dvbridge_render_set_ll_pcon_rgb(m_renderer, taken && mapping && m_llPconRgb);
+   }
+   else if (mapping)
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index d58d414..df1e44e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -481,7 +481,7 @@ public:
+   //! pictures mapped to the display as mapping says, packed without metadata; nullptr: as before.
+   //! With <video><dvllpattern>true</dvllpattern> in advancedsettings.xml, a test pattern in place of
+   //! the picture. False (and Low-Latency off) for a mapping the renderer does not take.
+-  bool SetLowLatency(const dvbridge_hdr10_mapping* mapping);
++  bool SetLowLatency(const dvbridge_hdr10_mapping* mapping, bool pconRgb = false);
+   bool LowLatency() const { return m_lowLatencyOn; }
+   //! Hades: ... the peak of its target (cd/m2), 0 without it
+   float LowLatencyPeak() const { return m_lowLatencyOn ? m_lowLatency.peak : 0.0f; }
+@@ -1000,6 +1000,7 @@ private:
+   //! Hades: see SetLowLatency()
+   bool m_lowLatencyOn = false;
+   bool m_llPattern = false;
++  bool m_llPconRgb = false;
+   dvbridge_hdr10_mapping m_lowLatency{};
+   bool m_trimsWanted = true; //!< Hades: see SendTrims()
+   int m_blackStep = 0; //!< Hades: see SetBlackStep()
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 6068faf..932a574 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -10316,7 +10316,9 @@ bool CWinSystemGbmGLESContext::BeginDVBridge(bool hdr10Tunnel, int guiTransfer)
+   const bool lowLatency = !hdr10Tunnel && NativeDVLowLatency();
+   if (lowLatency && !m_dvLowLatencyMapping.enabled)
+     return DVBridgeBeginRejected("low-latency-mapping");
+-  if (!m_dvBridge->SetLowLatency(lowLatency ? &m_dvLowLatencyMapping : nullptr))
++  CDRMConnector* const connector = drm->GetConnector();
++  const bool pconRgb = lowLatency && connector && COutputHandover::IsActivePcon(*connector);
++  if (!m_dvBridge->SetLowLatency(lowLatency ? &m_dvLowLatencyMapping : nullptr, pconRgb))
+     return DVBridgeBeginRejected("low-latency-renderer");
+   // Hades: HDR over the tunnel: its pictures are drawn as they are (CDVBridgeGLES::SetTunnel())
+   if (!m_dvBridge->SetTunnel(hdr10Tunnel))
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.h b/xbmc/windowing/gbm/drm/OutputHandover.h
+index 86d4456..220eab4 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.h
++++ b/xbmc/windowing/gbm/drm/OutputHandover.h
+@@ -80,6 +80,8 @@ public:
+   //! Hades: that value where it keeps native Dolby Vision off the connector
+   //! (NVIDIA_DUAL_MODE::AdaptorRefusesDV()), nothing otherwise
+   static std::optional<uint64_t> NvidiaAdaptorRefusal(CDRMConnector& connector);
++  //! Whether the connector drives an active DP-to-HDMI PCON rather than native HDMI or passive DP++
++  static bool IsActivePcon(CDRMConnector& connector);
+   //! The driver of the connector can send Dolby Vision Low-Latency over its tunnel (the kernel:
+   //! DVBRIDGE_DV_LOW_LATENCY_LAB, linux-9948 to 9950; nvidia-drm: NV_HDMI_DV_LOW_LATENCY,
+   //! nvidia-open-kernel-modules-9030)

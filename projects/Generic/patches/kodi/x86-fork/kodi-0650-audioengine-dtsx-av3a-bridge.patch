@@ -1,0 +1,2100 @@
+From 4146f6cd76e9c91127cceb19e38016b9884ba3ae Mon Sep 17 00:00:00 2001
+From: Hades <hades@localhost>
+Date: Fri, 18 Dec 2026 18:23:53 +0800
+Subject: [PATCH] kodi: add AudioEngine DTS:X / AV3A bridge client and
+ transcode policy
+
+---
+ xbmc/application/ApplicationPlayer.cpp        |  10 +-
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   5 +
+ .../AudioEngine/Encoders/AEEncoderDTSX.cpp    | 470 ++++++++++++++++++
+ .../AudioEngine/Encoders/AEEncoderDTSX.h      |  47 ++
+ .../AudioEngine/Encoders/DtsxShmProtocol.h    | 134 +++++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 328 +++++++++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  34 ++
+ .../Engines/ActiveAE/ActiveAESettings.cpp     |  20 +
+ xbmc/cores/AudioEngine/Interfaces/AE.h        |   6 +
+ xbmc/cores/AudioEngine/Utils/AEAudioFormat.h  |   5 +
+ .../Utils/AEDTSXTranscodePolicy.cpp           | 419 ++++++++++++++++
+ .../AudioEngine/Utils/AEDTSXTranscodePolicy.h | 101 ++++
+ xbmc/cores/VideoPlayer/AudioSinkAE.cpp        |  11 +
+ xbmc/cores/VideoPlayer/AudioSinkAE.h          |   2 +
+ .../DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp   |   4 +
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |   1 +
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  17 +-
+ 17 files changed, 1592 insertions(+), 22 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.h
+ create mode 100644 xbmc/cores/AudioEngine/Encoders/DtsxShmProtocol.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.h
+
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index 5ea87c4..1445e8e 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "GUIUserMessages.h"
+ #include "ServiceBroker.h"
++#include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/IPlayer.h"
+ #include "cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h"
+@@ -447,7 +448,14 @@ void CApplicationPlayer::SeekPercentage(float fPercent)
+ bool CApplicationPlayer::IsPassthrough() const
+ {
+   std::shared_ptr<const IPlayer> player = GetInternal();
+-  return (player && player->IsPassthrough());
++  if (!player)
++    return false;
++  if (player->IsPassthrough())
++    return true;
++  // Hades: treat ActiveAE lossless DTS:X / DTS-HD MA transcoding as passthrough for UI volume
++  // controls and indicators without altering CVideoPlayer::IsPassthrough() sync logic.
++  const IAE* ae = CServiceBroker::GetActiveAE();
++  return (ae && ae->IsDtsxTranscode());
+ }
+ 
+ bool CApplicationPlayer::CanSeek() const
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index 3677468..635a994 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ set(SOURCES AEResampleFactory.cpp
+             AESinkFactory.cpp
++            Encoders/AEEncoderDTSX.cpp
+             Encoders/AEEncoderFFmpeg.cpp
+             Engines/ActiveAE/ActiveAE.cpp
+             Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -11,6 +12,7 @@ set(SOURCES AEResampleFactory.cpp
+             Sinks/AESinkNULL.cpp
+             Utils/AEBitstreamPacker.cpp
+             Utils/AEChannelInfo.cpp
++            Utils/AEDTSXTranscodePolicy.cpp
+             Utils/AEDeviceInfo.cpp
+             Utils/AELimiter.cpp
+             Utils/AEPackIEC61937.cpp
+@@ -33,7 +35,9 @@ set(SOURCES AEResampleFactory.cpp
+ 
+ set(HEADERS AEResampleFactory.h
+             AESinkFactory.h
++            Encoders/AEEncoderDTSX.h
+             Encoders/AEEncoderFFmpeg.h
++            Encoders/DtsxShmProtocol.h
+             Engines/ActiveAE/ActiveAE.h
+             Engines/ActiveAE/ActiveAEBuffer.h
+             Engines/ActiveAE/ActiveAEDeviceChange.h
+@@ -63,6 +67,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AECardPlace.h
+             Utils/AEChannelData.h
+             Utils/AEChannelInfo.h
++            Utils/AEDTSXTranscodePolicy.h
+             Utils/AEDeviceInfo.h
+             Utils/AELimiter.h
+             Utils/AEPackIEC61937.h
+diff --git a/xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.cpp b/xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.cpp
+new file mode 100644
+index 0000000..3cdb29a
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.cpp
+@@ -0,0 +1,470 @@
++/*
++ *  Copyright (C) 2026 Team Kodi / Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Encoders/AEEncoderDTSX.h"
++
++#include "cores/AudioEngine/Encoders/DtsxShmProtocol.h"
++#include "cores/AudioEngine/Utils/AEUtil.h"
++#include "utils/log.h"
++
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <initializer_list>
++#include <thread>
++#include <vector>
++
++#if defined(__linux__)
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/futex.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++#define HAVE_DTSX_BRIDGE 1
++#else
++#define HAVE_DTSX_BRIDGE 0
++#endif
++
++namespace
++{
++
++CAEChannelInfo MakeLayout(std::initializer_list<AEChannel> chans)
++{
++  CAEChannelInfo info;
++  for (AEChannel ch : chans)
++    info += ch;
++  return info;
++}
++
++#if HAVE_DTSX_BRIDGE
++int64_t NowMonotonicMs()
++{
++  struct timespec ts;
++  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
++    return 0;
++  return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
++}
++
++int LockChannelTimeout(volatile uint32_t* lock, int timeoutMs)
++{
++  uint32_t c = 0;
++  if (__atomic_compare_exchange_n(lock, &c, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
++    return 0;
++  if (c != 2u)
++    c = __atomic_exchange_n(lock, 2u, __ATOMIC_ACQUIRE);
++
++  const int64_t deadline = NowMonotonicMs() + timeoutMs;
++  while (c != 0u)
++  {
++    const int64_t left = deadline - NowMonotonicMs();
++    if (left <= 0)
++      return -1;
++    struct timespec rel;
++    rel.tv_sec = left / 1000;
++    rel.tv_nsec = (left % 1000) * 1000000L;
++    syscall(SYS_futex, reinterpret_cast<uint32_t*>(const_cast<uint32_t*>(lock)), FUTEX_WAIT, 2u,
++            &rel, nullptr, 0);
++    c = __atomic_exchange_n(lock, 2u, __ATOMIC_ACQUIRE);
++  }
++  return 0;
++}
++
++void UnlockChannel(volatile uint32_t* lock)
++{
++  if (__atomic_fetch_sub(lock, 1u, __ATOMIC_RELEASE) != 1u)
++  {
++    __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
++    syscall(SYS_futex, reinterpret_cast<uint32_t*>(const_cast<uint32_t*>(lock)), FUTEX_WAKE, 1,
++            nullptr, nullptr, 0);
++  }
++}
++
++bool SemWaitMs(sem_t* sem, int timeoutMs)
++{
++  struct timespec ts;
++  if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
++    return false;
++  ts.tv_sec += timeoutMs / 1000;
++  ts.tv_nsec += static_cast<long>(timeoutMs % 1000) * 1000000L;
++  if (ts.tv_nsec >= 1000000000L)
++  {
++    ts.tv_sec += 1;
++    ts.tv_nsec -= 1000000000L;
++  }
++  while (sem_timedwait(sem, &ts) != 0)
++  {
++    if (errno == EINTR)
++      continue;
++    return false;
++  }
++  return true;
++}
++#endif
++
++} // namespace
++
++CAEEncoderDTSX::CAEEncoderDTSX() = default;
++
++CAEEncoderDTSX::~CAEEncoderDTSX()
++{
++  Reset();
++  DetachBridge();
++}
++
++bool CAEEncoderDTSX::AttachBridge()
++{
++#if HAVE_DTSX_BRIDGE
++  if (m_shm)
++    return true;
++
++  if (AE::DTSX::ValidateLibrary() != AE::DTSX::LibraryStatus::OK)
++    return false;
++
++  // Bounded wait for the worker to create the shared memory segment.
++  constexpr int kMaxAttempts = 50;
++  for (int attempt = 0; attempt < kMaxAttempts; ++attempt)
++  {
++    const int fd = shm_open(DTSX_SHM_NAME, O_RDWR, 0);
++    if (fd >= 0)
++    {
++      void* mapped =
++          mmap(nullptr, sizeof(DtsxBridgeShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++      close(fd);
++      if (mapped != MAP_FAILED)
++      {
++        auto* shm = static_cast<DtsxBridgeShm*>(mapped);
++        const uint32_t ready = __atomic_load_n(&shm->worker_ready, __ATOMIC_ACQUIRE);
++        if (ready == 1u && shm->magic == DTSX_SHM_MAGIC &&
++            shm->abi_version == DTSX_SHM_ABI_VERSION &&
++            (shm->capabilities & DTSX_CAP_XCODER_XLL) != 0)
++        {
++          m_shm = shm;
++          m_generation = shm->generation;
++          m_requestSeq = 0;
++          m_failed = false;
++          return true;
++        }
++        munmap(mapped, sizeof(DtsxBridgeShm));
++        if (ready == 0xFFFFFFFFu)
++          return false;
++      }
++    }
++    std::this_thread::sleep_for(std::chrono::milliseconds(10));
++  }
++#endif
++  return false;
++}
++
++void CAEEncoderDTSX::DetachBridge()
++{
++#if HAVE_DTSX_BRIDGE
++  if (m_shm)
++  {
++    munmap(m_shm, sizeof(DtsxBridgeShm));
++    m_shm = nullptr;
++  }
++#endif
++}
++
++CAEChannelInfo CAEEncoderDTSX::SelectSupportedLayout(const CAEChannelInfo& requested) const
++{
++  std::vector<AEChannel> raw;
++  raw.reserve(requested.Count());
++  for (unsigned int i = 0; i < requested.Count(); ++i)
++    raw.push_back(requested[i]);
++
++  if (!raw.empty() && AE::DTSX::MapChannelsToDTSXPlanes(raw.data(), raw.size()).valid)
++    return requested;
++
++  static const std::vector<CAEChannelInfo> kSupported = {
++      MakeLayout({AE_CH_FC}),
++      MakeLayout({AE_CH_FL, AE_CH_FR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_LFE}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_BL, AE_CH_BR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_SL, AE_CH_SR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_LFE, AE_CH_BL, AE_CH_BR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_LFE, AE_CH_SL, AE_CH_SR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_BL, AE_CH_BR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_SL, AE_CH_SR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_SL, AE_CH_SR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BC, AE_CH_BL, AE_CH_BR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BC, AE_CH_SL, AE_CH_SR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_BL, AE_CH_BR, AE_CH_SL, AE_CH_SR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR, AE_CH_SL,
++                  AE_CH_SR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR, AE_CH_TFL,
++                  AE_CH_TFR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_SL, AE_CH_SR, AE_CH_TFL,
++                  AE_CH_TFR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR, AE_CH_SL,
++                  AE_CH_SR, AE_CH_TFL, AE_CH_TFR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR, AE_CH_TFL,
++                  AE_CH_TFR, AE_CH_TBL, AE_CH_TBR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_SL, AE_CH_SR, AE_CH_TFL,
++                  AE_CH_TFR, AE_CH_TBL, AE_CH_TBR}),
++      MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR, AE_CH_SL,
++                  AE_CH_SR, AE_CH_TFL, AE_CH_TFR, AE_CH_TBL, AE_CH_TBR}),
++  };
++
++  const int best = requested.BestMatch(kSupported);
++  if (best >= 0 && static_cast<std::size_t>(best) < kSupported.size())
++    return kSupported[static_cast<std::size_t>(best)];
++  return MakeLayout({AE_CH_FL, AE_CH_FR, AE_CH_FC, AE_CH_LFE, AE_CH_BL, AE_CH_BR});
++}
++
++bool CAEEncoderDTSX::IsCompatible(const AEAudioFormat& format)
++{
++  if (!m_shm || !m_mapping.valid)
++    return false;
++
++  return format.m_dataFormat == m_currentFormat.m_dataFormat &&
++         format.m_sampleRate == m_currentFormat.m_sampleRate &&
++         format.m_channelLayout == m_currentFormat.m_channelLayout;
++}
++
++bool CAEEncoderDTSX::Initialize(AEAudioFormat& format, bool allow_planar_input)
++{
++#if HAVE_DTSX_BRIDGE
++  DetachBridge();
++  m_failed = false;
++
++  if (!AttachBridge())
++  {
++    CLog::Log(LOGERROR,
++              "CAEEncoderDTSX::Initialize - dtsx-bridge shared-memory worker unavailable");
++    return false;
++  }
++
++  CAEChannelInfo chosen = SelectSupportedLayout(format.m_channelLayout);
++  std::vector<AEChannel> chans;
++  chans.reserve(chosen.Count());
++  for (unsigned int i = 0; i < chosen.Count(); ++i)
++    chans.push_back(chosen[i]);
++
++  const AE::DTSX::SpeakerMapping mapping =
++      AE::DTSX::MapChannelsToDTSXPlanes(chans.data(), chans.size());
++  if (!mapping.valid)
++  {
++    CLog::Log(LOGERROR, "CAEEncoderDTSX::Initialize - unsupported channel layout ({})",
++              static_cast<std::string>(chosen));
++    DetachBridge();
++    return false;
++  }
++
++  format.m_channelLayout = chosen;
++  format.m_sampleRate = 48000u;
++  format.m_dataFormat = allow_planar_input ? AE_FMT_FLOATP : AE_FMT_FLOAT;
++  format.m_frames = AE::DTSX::kDtsxFrameSamples;
++  format.m_frameSize =
++      chosen.Count() * (CAEUtil::DataFormatToBits(format.m_dataFormat) >> 3);
++  format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
++  format.m_streamInfo.m_sampleRate = 48000u;
++  format.m_streamInfo.m_channels = chosen.Count();
++  format.m_streamInfo.m_dtsPeriod = AE::DTSX::kDtsxHbrPeriod;
++
++  m_mapping = mapping;
++  m_currentFormat = format;
++  m_neededFrames = AE::DTSX::kDtsxFrameSamples;
++  m_bitRate = 48000u * chosen.Count() * 24u;
++
++  Reset();
++
++  CLog::Log(LOGINFO,
++            "CAEEncoderDTSX::Initialize - lossless {} encoder ready ({} ch, mask=0x{:08x}, "
++            "48000 Hz, 512 samples)",
++            mapping.hasHeight ? "DTS:X" : "DTS-HD MA", chosen.Count(), mapping.spkrMask);
++  return true;
++#else
++  (void)format;
++  (void)allow_planar_input;
++  return false;
++#endif
++}
++
++void CAEEncoderDTSX::Reset()
++{
++#if HAVE_DTSX_BRIDGE
++  if (!m_shm || m_failed ||
++      __atomic_load_n(&m_shm->worker_ready, __ATOMIC_ACQUIRE) != 1u)
++    return;
++  if (m_shm->generation != m_generation)
++  {
++    DetachBridge();
++    return;
++  }
++
++  DtsxEncChannel* enc = &m_shm->enc;
++  if (LockChannelTimeout(&enc->client_lock, DTSX_LOCK_TIMEOUT_MS) < 0)
++  {
++    DetachBridge();
++    return;
++  }
++
++  const uint32_t seq = ++m_requestSeq;
++  enc->request_seq = seq;
++  enc->response_seq = 0;
++  enc->generation = m_generation;
++  enc->timeout_ms = DTSX_RESET_TIMEOUT_MS;
++  __atomic_store_n(&enc->cmd, DTSX_CMD_RESET, __ATOMIC_RELEASE);
++  sem_post(&enc->sem_req.sem);
++  const bool ok = SemWaitMs(&enc->sem_resp.sem, DTSX_RESET_TIMEOUT_MS) &&
++                  __atomic_load_n(&enc->response_seq, __ATOMIC_ACQUIRE) == seq;
++  UnlockChannel(&enc->client_lock);
++  if (!ok)
++    DetachBridge();
++#endif
++}
++
++unsigned int CAEEncoderDTSX::GetBitRate()
++{
++  return m_bitRate;
++}
++
++AVCodecID CAEEncoderDTSX::GetCodecID()
++{
++  return AV_CODEC_ID_DTS;
++}
++
++unsigned int CAEEncoderDTSX::GetFrames()
++{
++  return m_neededFrames;
++}
++
++int CAEEncoderDTSX::Encode(uint8_t* in, int in_size, uint8_t* out, int out_size)
++{
++#if HAVE_DTSX_BRIDGE
++  if (!in || !out || !m_mapping.valid || m_mapping.numChannels == 0 || m_failed)
++    return 0;
++
++  if (!m_shm || __atomic_load_n(&m_shm->worker_ready, __ATOMIC_ACQUIRE) != 1u ||
++      m_shm->generation != m_generation)
++  {
++    m_failed = true;
++    DetachBridge();
++    return 0;
++  }
++
++  const unsigned int nch = m_mapping.numChannels;
++  const unsigned int nsamples = m_neededFrames;
++  const bool planar = (m_currentFormat.m_dataFormat == AE_FMT_FLOATP);
++  const int minBytes = static_cast<int>(nch * nsamples * sizeof(float));
++  if (in_size < minBytes)
++    return 0;
++
++  DtsxEncChannel* enc = &m_shm->enc;
++  if (LockChannelTimeout(&enc->client_lock, DTSX_LOCK_TIMEOUT_MS) < 0)
++  {
++    m_failed = true;
++    DetachBridge();
++    return 0;
++  }
++
++  if (__atomic_load_n(&m_shm->worker_ready, __ATOMIC_ACQUIRE) != 1u ||
++      m_shm->generation != m_generation)
++  {
++    UnlockChannel(&enc->client_lock);
++    m_failed = true;
++    DetachBridge();
++    return 0;
++  }
++
++  enc->bit_width = 24u;
++  enc->sample_rate = 48000u;
++  enc->spkr_mask = m_mapping.spkrMask;
++  enc->num_channels = nch;
++  enc->num_samples = nsamples;
++
++  if (planar)
++  {
++    const int planeStrideBytes = in_size / static_cast<int>(nch);
++    for (unsigned int c = 0; c < nch; ++c)
++    {
++      const int planeIdx = m_mapping.channelToBitPlane[c];
++      if (planeIdx < 0 || planeIdx >= static_cast<int>(DTSX_MAX_ENC_PLANES))
++        continue;
++      const auto* src =
++          reinterpret_cast<const float*>(in + static_cast<int>(c) * planeStrideBytes);
++      int32_t* dst = enc->in_pcm_planes[planeIdx];
++      for (unsigned int s = 0; s < nsamples; ++s)
++      {
++        const long long q = std::llround(static_cast<double>(src[s]) * 8388608.0);
++        dst[s] = static_cast<int32_t>(q > 8388607LL ? 8388607LL
++                                                    : (q < -8388608LL ? -8388608LL : q));
++      }
++    }
++  }
++  else
++  {
++    const auto* src = reinterpret_cast<const float*>(in);
++    for (unsigned int c = 0; c < nch; ++c)
++    {
++      const int planeIdx = m_mapping.channelToBitPlane[c];
++      if (planeIdx < 0 || planeIdx >= static_cast<int>(DTSX_MAX_ENC_PLANES))
++        continue;
++      int32_t* dst = enc->in_pcm_planes[planeIdx];
++      for (unsigned int s = 0; s < nsamples; ++s)
++      {
++        const long long q =
++            std::llround(static_cast<double>(src[s * nch + c]) * 8388608.0);
++        dst[s] = static_cast<int32_t>(q > 8388607LL ? 8388607LL
++                                                    : (q < -8388608LL ? -8388608LL : q));
++      }
++    }
++  }
++
++  const uint32_t seq = ++m_requestSeq;
++  enc->request_seq = seq;
++  enc->response_seq = 0;
++  enc->generation = m_generation;
++  enc->timeout_ms = DTSX_REQUEST_TIMEOUT_MS;
++  enc->status_ms = static_cast<uint32_t>(NowMonotonicMs());
++  __atomic_store_n(&enc->status, 0, __ATOMIC_RELAXED);
++  __atomic_store_n(&enc->cmd, DTSX_CMD_PROCESS, __ATOMIC_RELEASE);
++  sem_post(&enc->sem_req.sem);
++
++  int written = 0;
++  if (SemWaitMs(&enc->sem_resp.sem, DTSX_REQUEST_TIMEOUT_MS) &&
++      __atomic_load_n(&enc->response_seq, __ATOMIC_ACQUIRE) == seq &&
++      __atomic_load_n(&enc->status, __ATOMIC_ACQUIRE) == 0 && enc->out_total_bytes > 0 &&
++      static_cast<int>(enc->out_total_bytes) <= out_size)
++  {
++    std::memcpy(out, enc->out_xll, enc->out_total_bytes);
++    written = static_cast<int>(enc->out_total_bytes);
++  }
++  else
++  {
++    CLog::Log(LOGERROR,
++              "CAEEncoderDTSX::Encode - XLL encode failed (status={}, bytes={}, max={})",
++              enc->status, enc->out_total_bytes, out_size);
++    m_failed = true;
++  }
++
++  UnlockChannel(&enc->client_lock);
++  if (m_failed)
++    DetachBridge();
++  return written;
++#else
++  (void)in;
++  (void)in_size;
++  (void)out;
++  (void)out_size;
++  return 0;
++#endif
++}
++
++double CAEEncoderDTSX::GetDelay(unsigned int bufferSize)
++{
++  return (static_cast<double>(m_neededFrames) +
++          static_cast<double>(bufferSize) * m_neededFrames) /
++         48000.0;
++}
+diff --git a/xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.h b/xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.h
+new file mode 100644
+index 0000000..f99515f
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Encoders/AEEncoderDTSX.h
+@@ -0,0 +1,47 @@
++/*
++ *  Copyright (C) 2026 Team Kodi / Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/AudioEngine/Interfaces/AEEncoder.h"
++#include "cores/AudioEngine/Utils/AEDTSXTranscodePolicy.h"
++#include "cores/AudioEngine/Utils/AEAudioFormat.h"
++
++struct DtsxBridgeShm;
++
++class CAEEncoderDTSX : public IAEEncoder
++{
++public:
++  CAEEncoderDTSX();
++  ~CAEEncoderDTSX() override;
++
++  bool IsCompatible(const AEAudioFormat& format) override;
++  bool Initialize(AEAudioFormat& format, bool allow_planar_input = false) override;
++  void Reset() override;
++
++  unsigned int GetBitRate() override;
++  AVCodecID GetCodecID() override;
++  unsigned int GetFrames() override;
++
++  int Encode(uint8_t* in, int in_size, uint8_t* out, int out_size) override;
++  double GetDelay(unsigned int bufferSize) override;
++
++private:
++  bool AttachBridge();
++  void DetachBridge();
++  CAEChannelInfo SelectSupportedLayout(const CAEChannelInfo& requested) const;
++
++  DtsxBridgeShm* m_shm{nullptr};
++  uint32_t m_generation{0};
++  uint32_t m_requestSeq{0};
++  bool m_failed{false};
++  AEAudioFormat m_currentFormat{};
++  AE::DTSX::SpeakerMapping m_mapping{};
++  unsigned int m_neededFrames{AE::DTSX::kDtsxFrameSamples};
++  unsigned int m_bitRate{0};
++};
+diff --git a/xbmc/cores/AudioEngine/Encoders/DtsxShmProtocol.h b/xbmc/cores/AudioEngine/Encoders/DtsxShmProtocol.h
+new file mode 100644
+index 0000000..f9b2dc4
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Encoders/DtsxShmProtocol.h
+@@ -0,0 +1,134 @@
++/*
++ *  Copyright (C) 2026 Team Kodi / Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++#include <semaphore.h>
++
++#ifdef __cplusplus
++#define DTSX_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
++#else
++#define DTSX_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
++#endif
++
++/*
++ * Shared-memory ABI between Kodi (x86_64), the FFmpeg bridge decoder, and the
++ * AArch64 service.multimedia.dtsx-bridge worker.  Every field has a fixed width
++ * and explicit padding so the layout does not depend on the compiler or target.
++ */
++#define DTSX_SHM_NAME             "/dtsx_bridge"
++#define DTSX_SHM_PATH             "/dev/shm/dtsx_bridge"
++#define DTSX_SHM_MAGIC            0x44545832u /* "DTX2" */
++#define DTSX_SHM_ABI_VERSION      2u
++
++#define DTSX_CAP_DECODER_P2       (1u << 0)
++#define DTSX_CAP_XCODER_XLL       (1u << 1)
++
++#define DTSX_CMD_NONE             0u
++#define DTSX_CMD_PROCESS          1u
++#define DTSX_CMD_RESET            2u
++#define DTSX_CMD_SHUTDOWN         99u
++
++#define DTSX_MAX_PACKET_BYTES     65536u
++#define DTSX_MAX_XLL_BYTES        65536u
++#define DTSX_MAX_DEC_CHANNELS     16u
++#define DTSX_MAX_DEC_SAMPLES      2048u
++#define DTSX_MAX_ENC_PLANES       31u
++#define DTSX_MAX_ENC_SAMPLES      1024u
++
++#define DTSX_LOCK_TIMEOUT_MS      500
++#define DTSX_REQUEST_TIMEOUT_MS   1500
++#define DTSX_RESET_TIMEOUT_MS     500
++
++typedef union DtsxAlignedSem {
++  sem_t sem;
++  uint8_t pad[64];
++} __attribute__((aligned(64))) DtsxAlignedSem;
++
++/* Channel 0: DTS:X Profile 2 compressed frame -> planar int16 PCM. */
++typedef struct DtsxDecChannel {
++  DtsxAlignedSem sem_req;
++  DtsxAlignedSem sem_resp;
++  volatile uint32_t client_lock;
++  volatile uint32_t cmd;
++  volatile int32_t status;
++  uint32_t in_bytes;
++  uint32_t out_sample_rate;
++  uint32_t out_channels;
++  uint32_t out_samples;
++  uint32_t out_spkr_mask;
++  uint32_t request_seq;
++  uint32_t response_seq;
++  uint32_t generation;
++  uint32_t timeout_ms;
++  uint32_t status_ms;
++  uint32_t reserved[3];
++  uint8_t in_data[DTSX_MAX_PACKET_BYTES];
++  int16_t out_pcm[DTSX_MAX_DEC_CHANNELS][DTSX_MAX_DEC_SAMPLES];
++} __attribute__((aligned(64))) DtsxDecChannel;
++
++/* Channel 1: planar 24-bit int32 PCM -> lossless DTS-HD MA / DTS:X XLL ES. */
++typedef struct DtsxEncChannel {
++  DtsxAlignedSem sem_req;
++  DtsxAlignedSem sem_resp;
++  volatile uint32_t client_lock;
++  volatile uint32_t cmd;
++  volatile int32_t status;
++  uint32_t bit_width;
++  uint32_t sample_rate;
++  uint32_t spkr_mask;
++  uint32_t num_channels;
++  uint32_t num_samples;
++  uint32_t out_total_bytes;
++  uint32_t out_sub_sizes[2];
++  uint32_t request_seq;
++  uint32_t response_seq;
++  uint32_t generation;
++  uint32_t status_ms;
++  uint32_t timeout_ms;
++  int32_t in_pcm_planes[DTSX_MAX_ENC_PLANES][DTSX_MAX_ENC_SAMPLES];
++  uint8_t out_xll[DTSX_MAX_XLL_BYTES];
++} __attribute__((aligned(64))) DtsxEncChannel;
++
++typedef struct DtsxBridgeShm {
++  uint32_t magic;
++  uint32_t abi_version;
++  volatile uint32_t worker_ready;
++  volatile int32_t worker_error;
++  uint32_t worker_pid;
++  uint32_t capabilities;
++  uint32_t generation;
++  uint32_t heartbeat_ms;
++  uint32_t status_ms;
++  uint32_t request_seq;
++  uint32_t response_seq;
++  uint8_t reserved_hdr[20];
++  DtsxDecChannel dec;
++  DtsxEncChannel enc;
++} __attribute__((aligned(64))) DtsxBridgeShm;
++
++DTSX_STATIC_ASSERT(sizeof(DtsxAlignedSem) == 64, "DtsxAlignedSem size mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxBridgeShm, magic) == 0, "magic offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxBridgeShm, abi_version) == 4, "abi_version offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxBridgeShm, worker_ready) == 8, "worker_ready offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxBridgeShm, generation) == 24, "generation offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxBridgeShm, heartbeat_ms) == 28, "heartbeat_ms offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxBridgeShm, status_ms) == 32, "status_ms offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxBridgeShm, request_seq) == 36, "request_seq offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxBridgeShm, response_seq) == 40, "response_seq offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxBridgeShm, dec) == 64, "dec offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxBridgeShm, enc) == 131328, "enc offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxDecChannel, in_data) == 192, "dec in_data offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxDecChannel, out_pcm) == 65728, "dec out_pcm offset mismatch");
++DTSX_STATIC_ASSERT(sizeof(DtsxDecChannel) == 131264, "DtsxDecChannel size mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxEncChannel, in_pcm_planes) == 192, "enc planes offset mismatch");
++DTSX_STATIC_ASSERT(offsetof(DtsxEncChannel, out_xll) == 127168, "enc out_xll offset mismatch");
++DTSX_STATIC_ASSERT(sizeof(DtsxEncChannel) == 192704, "DtsxEncChannel size mismatch");
++DTSX_STATIC_ASSERT(sizeof(DtsxBridgeShm) == 324032, "DtsxBridgeShm size mismatch");
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index da47941..f740b56 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -17,7 +17,10 @@
+ #include "ActiveAEStream.h"
+ #include "ActiveAESyncLanding.h"
+ #include "ServiceBroker.h"
++#include "addons/AddonManager.h"
++#include "addons/IAddon.h"
+ #include "cores/AudioEngine/AEResampleFactory.h"
++#include "cores/AudioEngine/Encoders/AEEncoderDTSX.h"
+ #include "cores/AudioEngine/Encoders/AEEncoderFFmpeg.h"
+ #include "cores/AudioEngine/Interfaces/IAudioCallback.h"
+ #include "cores/AudioEngine/Utils/AEChannelsBeyondEld.h"
+@@ -45,6 +48,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <numeric>
++#include <sys/stat.h>
+ 
+ using namespace AE;
+ using namespace ActiveAE;
+@@ -926,7 +930,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         case CActiveAEControlProtocol::VOLUME:
+           m_volume = *(float*)msg->data;
+           m_volumeScaled = CAEUtil::GainToScale(CAEUtil::PercentToGain(m_volume));
+-          if (m_sinkHasVolume)
++          if (m_sinkHasVolume && !m_dtsxTranscodeActive.load(std::memory_order_relaxed))
+             m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::VOLUME, &m_volume, sizeof(float));
+           return;
+         case CActiveAEControlProtocol::MUTE:
+@@ -2041,6 +2045,14 @@ AEAudioFormat CActiveAE::GetInputFormat(AEAudioFormat *desiredFmt)
+ 
+ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+ {
++  ConfigureInternal(desiredFmt, true);
++}
++
++void CActiveAE::ConfigureInternal(AEAudioFormat *desiredFmt, bool refreshDtsx)
++{
++  if (refreshDtsx)
++    RefreshDtsxSettings();
++
+   bool initSink = false;
+ 
+   AEAudioFormat sinkInputFormat, inputFormat;
+@@ -2075,14 +2087,21 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+     FlushEngine();
+     m_sinkInitFailed = !InitSink();
+     if (m_sinkInitFailed)
++    {
++      m_dtsxTranscodeActive.store(false, std::memory_order_release);
+       return;
++    }
+     m_settings.driver = dev.driver;
+     m_currDevice = dev.name;
+     m_currentDeviceFollowsDefault =
+         requestedDefaultDevice || !IsSameDevice(m_openedDriver, m_openedDevice, dev);
+     initSink = true;
+     m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM);
+-    m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::VOLUME, &m_volume, sizeof(float));
++    const bool dtsxRequest =
++        (m_mode == MODE_TRANSCODE &&
++         m_sinkRequestFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA);
++    if (!dtsxRequest)
++      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::VOLUME, &m_volume, sizeof(float));
+     for (CActiveAEStream* stream : m_streams)
+       SyncWithNewOutput(stream);
+ 
+@@ -2128,6 +2147,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+ 
+     delete m_encoder;
+     m_encoder = NULL;
++    m_dtsxInputLayout.Reset();
++    m_dtsxTranscodeActive.store(false, std::memory_order_release);
+ 
+     if (m_encoderBuffers)
+     {
+@@ -2161,6 +2182,7 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+     AEAudioFormat outputFormat;
+     if (m_mode == MODE_RAW)
+     {
++      m_dtsxTranscodeActive.store(false, std::memory_order_release);
+       inputFormat.m_frames = m_sinkFormat.m_frames;
+       outputFormat = inputFormat;
+       sinkInputFormat = m_sinkFormat;
+@@ -2173,20 +2195,58 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+       outputFormat.m_sampleRate = 48000;
+       outputFormat.m_streamInfo.m_type = m_sinkRequestFormat.m_streamInfo.m_type;
+ 
++      const bool wantDtsx =
++          outputFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
++
++      // Replace an encoder opened for another output format or with an incompatible layout.
++      if (m_encoder &&
++          ((m_encoder->GetCodecID() == AV_CODEC_ID_DTS) != wantDtsx ||
++           (wantDtsx && !m_encoder->IsCompatible(outputFormat))))
++      {
++        delete m_encoder;
++        m_encoder = nullptr;
++        m_dtsxInputLayout.Reset();
++        m_dtsxTranscodeActive.store(false, std::memory_order_release);
++        if (m_encoderBuffers)
++          m_discardBufferPools.push_back(std::move(m_encoderBuffers));
++      }
++
+       // setup encoder
+       if (!m_encoder)
+       {
+-        m_encoder = new CAEEncoderFFmpeg();
++        m_encoder = wantDtsx ? static_cast<IAEEncoder*>(new CAEEncoderDTSX())
++                             : static_cast<IAEEncoder*>(new CAEEncoderFFmpeg());
+         const CAEStreamInfo::DataType wanted = outputFormat.m_streamInfo.m_type;
+         const bool opened = m_encoder->Initialize(outputFormat, true);
+         m_encoderFormat = outputFormat;
++        if (wantDtsx)
++        {
++          // Hades: fail closed to PCM when the DTS:X bridge worker or encoder cannot start.
++          if (!opened || outputFormat.m_streamInfo.m_type != wanted)
++          {
++            CLog::Log(LOGERROR,
++                      "ActiveAE - lossless DTS:X / DTS-HD MA encoder failed to initialize: "
++                      "falling back to decoded PCM");
++            delete m_encoder;
++            m_encoder = nullptr;
++            m_dtsxInputLayout.Reset();
++            m_dtsxTranscodeActive.store(false, std::memory_order_release);
++            SetDtsxLibraryReady(false);
++            if (m_encoderBuffers)
++              m_discardBufferPools.push_back(std::move(m_encoderBuffers));
++            // Keep the just-marked unavailable state: do not refresh it back to ready in the
++            // recursive configure, otherwise a valid ELF with no running worker would loop.
++            ConfigureInternal(desiredFmt, false);
++            return;
++          }
++        }
+         // Hades: fail closed for the Dolby of a display of stereo PCM (DolbyForDisplay(), which
+         // tried the encoder already): an encoder that does not open, or opens another format than
+         // the sink was opened for, is not used, and the engine is configured again with PCM,
+         // mixed down to stereo as before. ("Enable Dolby Digital transcoding" is as Kodi has it.)
+-        if (!m_settings.ac3transcode &&
+-            m_settings.dolbyForDisplay != CAEStreamInfo::STREAM_TYPE_NULL &&
+-            (!opened || outputFormat.m_streamInfo.m_type != wanted))
++        else if (!m_settings.ac3transcode &&
++                 m_settings.dolbyForDisplay != CAEStreamInfo::STREAM_TYPE_NULL &&
++                 (!opened || outputFormat.m_streamInfo.m_type != wanted))
+         {
+           CLog::Log(LOGERROR,
+                     "ActiveAE - the encoder of {} did not open: multichannel tracks that Kodi "
+@@ -2205,6 +2265,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+ 
+       outputFormat.m_channelLayout = m_encoderFormat.m_channelLayout;
+       outputFormat.m_frames = m_encoderFormat.m_frames;
++      m_dtsxInputLayout = wantDtsx ? inputFormat.m_channelLayout : CAEChannelInfo{};
++      m_dtsxTranscodeActive.store(wantDtsx, std::memory_order_release);
+ 
+       // encoder buffer
+       if (m_encoder->GetCodecID() == AV_CODEC_ID_AC3 || m_encoder->GetCodecID() == AV_CODEC_ID_EAC3)
+@@ -2231,11 +2293,33 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+           m_encoderBuffers->Create(MAX_WATER_LEVEL*1000);
+         }
+       }
++      else if (m_encoder->GetCodecID() == AV_CODEC_ID_DTS)
++      {
++        AEAudioFormat format;
++        format.m_dataFormat = AE_FMT_RAW;
++        format.m_sampleRate = 48000;
++        format.m_channelLayout = AE_CH_LAYOUT_2_0;
++        format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
++        format.m_streamInfo.m_channels = m_encoderFormat.m_channelLayout.Count();
++        format.m_streamInfo.m_sampleRate = 48000;
++        format.m_streamInfo.m_frameSize = m_encoderFormat.m_frames;
++        format.m_streamInfo.m_dtsPeriod = AE::DTSX::kDtsxHbrPeriod;
++        if (m_encoderBuffers && initSink)
++        {
++          m_discardBufferPools.push_back(std::move(m_encoderBuffers));
++        }
++        if (!m_encoderBuffers)
++        {
++          m_encoderBuffers = std::make_unique<CActiveAEBufferPool>(format);
++          m_encoderBuffers->Create(MAX_WATER_LEVEL*1000);
++        }
++      }
+ 
+       sinkInputFormat = m_sinkFormat;
+     }
+     else
+     {
++      m_dtsxTranscodeActive.store(false, std::memory_order_release);
+       outputFormat = m_sinkFormat;
+       outputFormat.m_dataFormat = AE_IS_PLANAR(outputFormat.m_dataFormat) ? AE_FMT_FLOATP : AE_FMT_FLOAT;
+       outputFormat.m_frameSize = outputFormat.m_channelLayout.Count() *
+@@ -2787,12 +2871,27 @@ void CActiveAE::FlushEngine(bool discardOutput)
+   if (m_mode == MODE_TRANSCODE && m_encoder)
+   {
+     AEAudioFormat encFormat = m_encoderFormat;
++    const bool isDtsx = (m_encoder->GetCodecID() == AV_CODEC_ID_DTS);
+     delete m_encoder;
+-    m_encoder = new CAEEncoderFFmpeg();
++    m_encoder = isDtsx ? static_cast<IAEEncoder*>(new CAEEncoderDTSX())
++                       : static_cast<IAEEncoder*>(new CAEEncoderFFmpeg());
+     if (m_encoder->Initialize(encFormat, true))
+     {
+       m_encoderFormat = encFormat;
+     }
++    else if (isDtsx)
++    {
++      // Hades: the bridge worker went away: let Configure() fall back to PCM.
++      CLog::Log(LOGERROR,
++                "ActiveAE::{} - failed to re-initialize the DTS:X encoder on flush, falling back "
++                "to PCM",
++                __FUNCTION__);
++      delete m_encoder;
++      m_encoder = nullptr;
++      m_dtsxInputLayout.Reset();
++      m_dtsxTranscodeActive.store(false, std::memory_order_release);
++      SetDtsxLibraryReady(false);
++    }
+     else
+     {
+       CLog::Log(LOGERROR, "ActiveAE::{} - failed to re-initialize encoder on flush", __FUNCTION__);
+@@ -3796,12 +3895,77 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+   if (mode)
+     *mode = MODE_PCM;
+ 
++  const bool rawPassthrough = format.m_dataFormat == AE_FMT_RAW;
++  const unsigned int sourceChannels = format.m_channelLayout.Count();
++  AE::DTSX::TrackCategory dtsxCategory = AE::DTSX::TrackCategory::NONE;
++  if (!rawPassthrough)
++  {
++    AEAudioFormat dtsxProbe;
++    dtsxProbe.m_dataFormat = AE_FMT_RAW;
++    dtsxProbe.m_sampleRate = 48000;
++    dtsxProbe.m_channelLayout = AE_CH_LAYOUT_2_0;
++    dtsxProbe.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
++    dtsxProbe.m_streamInfo.m_sampleRate = 48000;
++
++    AE::DTSX::TranscodeToggles dtsxToggles;
++    bool dtsxLibraryReady = false;
++    {
++      std::lock_guard stateLock(m_dtsxStateLock);
++      dtsxToggles = m_dtsxToggles;
++      dtsxLibraryReady = m_dtsxLibraryReady;
++    }
++
++    AE::DTSX::TranscodeContext ctx;
++    ctx.isRawPassthrough = false;
++    ctx.hasActiveStream = !m_streams.empty();
++    ctx.passthroughEnabled = settings.passthrough;
++    ctx.dtshdPassthroughEnabled = settings.dtshdpassthrough;
++    ctx.sinkSupportsDtsHdMa = m_sink.SupportsFormat(settings.passthroughdevice, dtsxProbe);
++    ctx.libraryReady = dtsxLibraryReady;
++    ctx.sourceCodecId = format.m_sourceCodec;
++    ctx.channels = format.m_channelLayout.Count();
++    ctx.sampleRate = format.m_sampleRate;
++    ctx.toggles = dtsxToggles;
++    if (!AE::DTSX::ShouldTranscodeToDTSX(ctx, &dtsxCategory))
++      dtsxCategory = AE::DTSX::TrackCategory::NONE;
++  }
++
+   // raw pass through
+-  if (format.m_dataFormat == AE_FMT_RAW)
++  if (rawPassthrough)
+   {
+     if (mode)
+       *mode = MODE_RAW;
+   }
++  // Hades: real-time lossless DTS:X / DTS-HD MA transcoding of decoded tracks, enabled per
++  // category in the DTS:X Bridge add-on settings. Native passthrough above always takes
++  // priority; this path only runs for PCM decoded here.
++  else if (dtsxCategory != AE::DTSX::TrackCategory::NONE)
++  {
++    if (mode)
++    {
++      const std::string told = settings.passthroughdevice + '|' +
++                               std::to_string(static_cast<int>(dtsxCategory)) + '|' +
++                               std::to_string(format.m_channelLayout.Count()) + '|' +
++                               std::to_string(format.m_sampleRate);
++      if (told != m_dtsxTranscodeTold)
++      {
++        m_dtsxTranscodeTold = told;
++        CLog::Log(LOGINFO,
++                  "ActiveAE - transcoding {} track ({} ch, {} Hz) to lossless DTS:X / DTS-HD MA on "
++                  "'{}'",
++                  AE::DTSX::CategoryName(dtsxCategory), format.m_channelLayout.Count(),
++                  format.m_sampleRate, settings.passthroughdevice);
++      }
++      *mode = MODE_TRANSCODE;
++    }
++    format.m_dataFormat = AE_FMT_RAW;
++    format.m_sampleRate = 48000;
++    format.m_channelLayout = AE_CH_LAYOUT_2_0;
++    format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_DTSHD_MA;
++    format.m_streamInfo.m_channels = sourceChannels;
++    format.m_streamInfo.m_sampleRate = 48000;
++    format.m_streamInfo.m_dtsPeriod = AE::DTSX::kDtsxHbrPeriod;
++  }
+   // transcode
+   else if (settings.channels <= AE_CH_LAYOUT_2_0 && // no multichannel pcm
+            settings.passthrough &&
+@@ -4003,9 +4167,16 @@ void CActiveAE::AddSubwoofer(CAEChannelInfo& layout, const AudioSettings& settin
+ 
+ bool CActiveAE::NeedReconfigureBuffers()
+ {
+-  AEAudioFormat newFormat = GetInputFormat();
++  const AEAudioFormat rawInput = GetInputFormat();
++  AEAudioFormat newFormat = rawInput;
+   ApplySettingsToFormat(newFormat, m_settings);
+ 
++  if (m_mode == MODE_TRANSCODE && m_encoder && m_encoder->GetCodecID() == AV_CODEC_ID_DTS &&
++      newFormat.m_dataFormat == AE_FMT_RAW &&
++      newFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA &&
++      rawInput.m_channelLayout != m_dtsxInputLayout)
++    return true;
++
+   return newFormat.m_dataFormat != m_sinkRequestFormat.m_dataFormat ||
+       newFormat.m_channelLayout != m_sinkRequestFormat.m_channelLayout ||
+       newFormat.m_sampleRate != m_sinkRequestFormat.m_sampleRate;
+@@ -4435,6 +4606,7 @@ bool CActiveAE::RunStages()
+           allStreamsReady = false;
+       }
+ 
++      const bool dtsxTranscode = m_dtsxTranscodeActive.load(std::memory_order_relaxed);
+       bool needClamp = false;
+       int programFrames = 0;
+       for (it = m_streams.begin(); it != m_streams.end() && allStreamsReady; ++it)
+@@ -4510,6 +4682,20 @@ bool CActiveAE::RunStages()
+             out = (*it)->m_processingBuffers->m_outputSamples.front();
+             (*it)->m_processingBuffers->m_outputSamples.pop_front();
+ 
++            // Keep lossless DTS:X / DTS-HD MA input at unity gain, matching raw passthrough.
++            if (dtsxTranscode)
++            {
++              if ((*it)->m_fadingSamples != 0)
++              {
++                (*it)->m_volume = (*it)->m_fadingTarget;
++                (*it)->m_fadingSamples = 0;
++                std::unique_lock lock((*it)->m_streamLock);
++                (*it)->m_streamFading = false;
++              }
++              busy = true;
++              continue;
++            }
++
+             int nb_floats = out->pkt->nb_samples * out->pkt->config.channels / out->pkt->planes;
+             int nb_loops = 1;
+             float fadingStep = 0.0f;
+@@ -4595,13 +4781,23 @@ bool CActiveAE::RunStages()
+             int nb_loops = 1;
+             float fadingStep = 0.0f;
+ 
++            if (dtsxTranscode)
++            {
++              if ((*it)->m_fadingSamples != 0)
++              {
++                (*it)->m_volume = (*it)->m_fadingTarget;
++                (*it)->m_fadingSamples = 0;
++                std::unique_lock lock((*it)->m_streamLock);
++                (*it)->m_streamFading = false;
++              }
++            }
+             // fading
+-            if ((*it)->m_fadingSamples == -1)
++            if (!dtsxTranscode && (*it)->m_fadingSamples == -1)
+             {
+               (*it)->m_fadingSamples = m_internalFormat.m_sampleRate * (float)(*it)->m_fadingTime / 1000.0f;
+               (*it)->m_volume = (*it)->m_fadingBase;
+             }
+-            if ((*it)->m_fadingSamples > 0)
++            if (!dtsxTranscode && (*it)->m_fadingSamples > 0)
+             {
+               nb_floats = mix->pkt->config.channels / mix->pkt->planes;
+               nb_loops = frames;
+@@ -4613,7 +4809,8 @@ bool CActiveAE::RunStages()
+             // for streams amplification of turned off downmix normalization
+             // we need to run on a per sample basis
+             const bool limit =
+-                (*it)->m_amplify != 1.0f || !(*it)->m_processingBuffers->DoesNormalize();
++                !dtsxTranscode &&
++                ((*it)->m_amplify != 1.0f || !(*it)->m_processingBuffers->DoesNormalize());
+             if (limit)
+             {
+               nb_floats = out->pkt->config.channels / out->pkt->planes;
+@@ -4645,8 +4842,8 @@ bool CActiveAE::RunStages()
+               }
+ 
+               // volume for stream
+-              float volume = (*it)->m_volume * (*it)->m_rgain;
+-              if (runLimiter)
++              float volume = dtsxTranscode ? 1.0f : ((*it)->m_volume * (*it)->m_rgain);
++              if (!dtsxTranscode && runLimiter)
+                 volume *= (*it)->m_limiter.Run((float**)mix->pkt->data, mix->pkt->config.channels, i*nb_floats, mix->pkt->planes > 1);
+ 
+               for(int j=0; j<out->pkt->planes && j<mix->pkt->planes; j++)
+@@ -4787,10 +4984,15 @@ bool CActiveAE::RunStages()
+       }
+       if (out)
+       {
+-        // mix gui sounds
+-        MixSounds(*(out->pkt));
+-        if (!m_sinkHasVolume || m_muted)
+-          Deamplify(*(out->pkt));
++        // Hades: keep lossless DTS:X / DTS-HD MA transcode output untouched by GUI sounds,
++        // software volume, or mute, matching raw passthrough.
++        if (!dtsxTranscode)
++        {
++          // mix gui sounds
++          MixSounds(*(out->pkt));
++          if (!m_sinkHasVolume || m_muted)
++            Deamplify(*(out->pkt));
++        }
+ 
+         if (m_mode == MODE_TRANSCODE && m_encoder)
+         {
+@@ -6438,10 +6640,92 @@ void CActiveAE::ApplyOutputSettings()
+   ChangeResamplers();
+ }
+ 
++void CActiveAE::RefreshDtsxSettings()
++{
++  std::lock_guard refreshLock(m_dtsxRefreshLock);
++
++  AE::DTSX::TranscodeToggles toggles;
++  ADDON::AddonPtr addon;
++  if (CServiceBroker::GetAddonMgr().GetAddon(AE::DTSX::kBridgeAddonId, addon,
++                                              ADDON::OnlyEnabled::CHOICE_YES) &&
++      addon)
++  {
++    const auto readToggle = [&addon](const char* key)
++    {
++      bool value = false;
++      return addon->GetSettingBool(key, value) && value;
++    };
++    toggles.av3a = readToggle(AE::DTSX::kBridgeSettingAv3a);
++    toggles.dtsxP2 = readToggle(AE::DTSX::kBridgeSettingDtsxP2);
++    toggles.multichannel = readToggle(AE::DTSX::kBridgeSettingMultichannel);
++    toggles.stereo = readToggle(AE::DTSX::kBridgeSettingStereo);
++    toggles.fromDolby = readToggle(AE::DTSX::kBridgeSettingFromDolby);
++    toggles.fromDts = readToggle(AE::DTSX::kBridgeSettingFromDts);
++  }
++
++  // Fail closed: only inspect the library when at least one add-on toggle is enabled.
++  bool libraryReady = false;
++  if (toggles.AnyEnabled())
++    libraryReady = (ValidateDtsxLibraryCached() == AE::DTSX::LibraryStatus::OK);
++
++  std::lock_guard stateLock(m_dtsxStateLock);
++  m_dtsxToggles = toggles;
++  m_dtsxLibraryReady = libraryReady;
++}
++
++AE::DTSX::LibraryStatus CActiveAE::ValidateDtsxLibraryCached()
++{
++  struct stat st{};
++  if (::stat(AE::DTSX::kDefaultLibraryPath, &st) != 0 || !S_ISREG(st.st_mode))
++  {
++    m_dtsxLibraryCache = {};
++    m_dtsxLibraryCache.status = AE::DTSX::LibraryStatus::MISSING;
++    return m_dtsxLibraryCache.status;
++  }
++
++  const uint64_t dev = static_cast<uint64_t>(st.st_dev);
++  const uint64_t ino = static_cast<uint64_t>(st.st_ino);
++  const int64_t size = static_cast<int64_t>(st.st_size);
++  const int64_t mtimeSec = static_cast<int64_t>(st.st_mtime);
++#if defined(__linux__)
++  const int64_t mtimeNsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
++#else
++  const int64_t mtimeNsec = 0;
++#endif
++
++  if (m_dtsxLibraryCache.valid && m_dtsxLibraryCache.dev == dev &&
++      m_dtsxLibraryCache.ino == ino && m_dtsxLibraryCache.size == size &&
++      m_dtsxLibraryCache.mtimeSec == mtimeSec && m_dtsxLibraryCache.mtimeNsec == mtimeNsec)
++  {
++    return m_dtsxLibraryCache.status;
++  }
++
++  const AE::DTSX::LibraryStatus status =
++      AE::DTSX::ValidateLibrary(AE::DTSX::kDefaultLibraryPath);
++  m_dtsxLibraryCache = {};
++  m_dtsxLibraryCache.valid = true;
++  m_dtsxLibraryCache.dev = dev;
++  m_dtsxLibraryCache.ino = ino;
++  m_dtsxLibraryCache.size = size;
++  m_dtsxLibraryCache.mtimeSec = mtimeSec;
++  m_dtsxLibraryCache.mtimeNsec = mtimeNsec;
++  m_dtsxLibraryCache.status = status;
++  return status;
++}
++
++void CActiveAE::SetDtsxLibraryReady(bool ready)
++{
++  std::lock_guard stateLock(m_dtsxStateLock);
++  m_dtsxLibraryReady = ready;
++}
++
+ void CActiveAE::LoadSettings()
+ {
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+ 
++  // Hades: read the DTS:X bridge add-on toggles and refresh the cached library validation state.
++  RefreshDtsxSettings();
++
+   // Hades: a device setting that the user has not chosen takes the output of the display first
+   ChooseOutputsForTheDisplay();
+   // Hades: ... and the display of each setting is kept (INTERNAL::OutputForDisplayInUse())
+@@ -7481,6 +7765,11 @@ bool CActiveAE::UsesDtsCoreFallback()
+       CSettings::SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK);
+ }
+ 
++bool CActiveAE::IsDtsxTranscode() const
++{
++  return m_dtsxTranscodeActive.load(std::memory_order_acquire);
++}
++
+ bool CActiveAE::SupportsSilenceTimeout()
+ {
+   return true;
+@@ -8296,6 +8585,9 @@ IAE::StreamPtr CActiveAE::MakeStream(AEAudioFormat& audioFormat,
+     return nullptr;
+   }
+ 
++  // Hades: sync the DTS:X bridge add-on toggles and cached library validation at stream open.
++  RefreshDtsxSettings();
++
+   if (IsSuspended())
+     return NULL;
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index ad8a441..c76cfa2 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -16,6 +16,7 @@
+ #include "cores/AudioEngine/Interfaces/AEStream.h"
+ #include "cores/AudioEngine/Utils/AEBackCentre.h"
+ #include "cores/AudioEngine/Utils/AEPcmChain.h"
++#include "cores/AudioEngine/Utils/AEDTSXTranscodePolicy.h"
+ #include "guilib/DispResource.h"
+ #include "threads/SystemClock.h"
+ #include "threads/Thread.h"
+@@ -23,6 +24,7 @@
+ 
+ #include <atomic>
+ #include <deque>
++#include <cstdint>
+ #include <list>
+ #include <map>
+ #include <memory>
+@@ -412,6 +414,7 @@ public:
+   bool SupportsRaw(AEAudioFormat &format) override;
+   bool SupportsSilenceTimeout() override;
+   bool UsesDtsCoreFallback() override;
++  bool IsDtsxTranscode() const override;
+   bool HasStereoAudioChannelCount() override;
+   bool HasHDAudioChannelCount() override;
+   bool SupportsQualityLevel(enum AEQuality level) override;
+@@ -603,6 +606,13 @@ protected:
+   //! on after the resume as if there had been no pause
+   bool StartChainFade(const MsgStreamFade& fade);
+   void PlayChainFade(CActiveAEStream* stream, CSoundPacket& packet);
++  void ConfigureInternal(AEAudioFormat* desiredFmt, bool refreshDtsx);
++  //! Hades: read the six DTS:X transcode toggles from the service.multimedia.dtsx-bridge add-on
++  //! and refresh the cached library validation state. Thread-safe; does the I/O without holding
++  //! the state lock so player and engine threads never block each other on it.
++  void RefreshDtsxSettings();
++  AE::DTSX::LibraryStatus ValidateDtsxLibraryCached();
++  void SetDtsxLibraryReady(bool ready);
+   AEAudioFormat GetInputFormat(AEAudioFormat *desiredFmt = NULL);
+   CActiveAEStream* CreateStream(MsgStreamNew *streamMsg);
+   void DiscardStream(CActiveAEStream *stream);
+@@ -739,6 +749,30 @@ protected:
+   int m_channelsSetting{AE_CH_LAYOUT_2_0};
+   //! What DolbyForDisplay() last logged, empty when it was not the case
+   std::string m_dolbyForDisplayTold;
++  //! Input channel layout active on CAEEncoderDTSX, and last logged DTS:X transcode decision
++  CAEChannelInfo m_dtsxInputLayout;
++  std::string m_dtsxTranscodeTold;
++  //! True while ActiveAE is actively encoding to lossless DTS:X / DTS-HD MA via CAEEncoderDTSX.
++  std::atomic<bool> m_dtsxTranscodeActive{false};
++  //! Hades: per-category toggles and library readiness for lossless DTS:X / DTS-HD MA
++  //! transcoding, read from service.multimedia.dtsx-bridge add-on settings (never from the main
++  //! Kodi settings UI). m_dtsxStateLock guards the two values; m_dtsxRefreshLock serialises
++  //! add-on settings access and library validation on player and engine threads.
++  std::mutex m_dtsxStateLock;
++  std::mutex m_dtsxRefreshLock;
++  AE::DTSX::TranscodeToggles m_dtsxToggles;
++  bool m_dtsxLibraryReady{false};
++  struct DtsxLibraryCache
++  {
++    bool valid{false};
++    uint64_t dev{0};
++    uint64_t ino{0};
++    int64_t size{0};
++    int64_t mtimeSec{0};
++    int64_t mtimeNsec{0};
++    AE::DTSX::LibraryStatus status{AE::DTSX::LibraryStatus::MISSING};
++  };
++  DtsxLibraryCache m_dtsxLibraryCache;
+   //! What SayBackCentre() last logged, empty when it was not the case
+   std::string m_backCentreTold;
+   //! EncoderOpens(), by format
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+index c617dc1..6e04d07 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+@@ -12,8 +12,11 @@
+ #include "ActiveAEFollowDisplay.h"
+ 
+ #include "ServiceBroker.h"
++#include "addons/AddonEvents.h"
++#include "addons/AddonManager.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
++#include "cores/AudioEngine/Utils/AEDTSXTranscodePolicy.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/Settings.h"
+@@ -72,10 +75,27 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
+   settings->GetSettingsManager()->RegisterSettingOptionsFiller("audiodevices", SettingOptionsAudioDevicesFiller);
+   settings->GetSettingsManager()->RegisterSettingOptionsFiller("audiodevicespassthrough", SettingOptionsAudioDevicesPassthroughFiller);
+   settings->GetSettingsManager()->RegisterSettingOptionsFiller("audiostreamsilence", SettingOptionsAudioStreamsilenceFiller);
++
++  // Hades: reload the DTS:X bridge add-on toggles when the add-on is enabled, disabled,
++  // reinstalled or uninstalled while Kodi is running. OnSettingsChange() only queues a
++  // reconfigure; the engine thread reads the new add-on settings in LoadSettings().
++  CServiceBroker::GetAddonMgr().Events().Subscribe(
++      this, [this](const ADDON::AddonEvent& event)
++      {
++        if (event.addonId != AE::DTSX::kBridgeAddonId)
++          return;
++        using namespace ADDON::AddonEvents;
++        if (dynamic_cast<const Enabled*>(&event) || dynamic_cast<const Disabled*>(&event) ||
++            dynamic_cast<const ReInstalled*>(&event) ||
++            dynamic_cast<const UnInstalled*>(&event))
++          m_audioEngine.OnSettingsChange();
++      });
+ }
+ 
+ CActiveAESettings::~CActiveAESettings()
+ {
++  CServiceBroker::GetAddonMgr().Events().Unsubscribe(this);
++
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+ 
+   std::unique_lock lock(m_cs);
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index 197d9de..2023ab4 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -258,6 +258,12 @@ public:
+    */
+   virtual bool UsesDtsCoreFallback() { return false; }
+ 
++  /*!
++   * \brief Hades: returns true if ActiveAE is currently transcoding decoded audio to lossless
++   *        DTS:X / DTS-HD MA via CAEEncoderDTSX.
++   */
++  virtual bool IsDtsxTranscode() const { return false; }
++
+   /*!
+    * \brief Returns true if the AudioEngine is currently configured for stereo audio
+    *
+diff --git a/xbmc/cores/AudioEngine/Utils/AEAudioFormat.h b/xbmc/cores/AudioEngine/Utils/AEAudioFormat.h
+index bfa4584..7d9b7b6 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEAudioFormat.h
++++ b/xbmc/cores/AudioEngine/Utils/AEAudioFormat.h
+@@ -48,6 +48,11 @@ struct AEAudioFormat
+    */
+   CAEStreamInfo m_streamInfo;
+ 
++  /**
++   * Original FFmpeg AVCodecID of a decoded stream (0 when unknown or GUI sound)
++   */
++  int m_sourceCodec{0};
++
+   AEAudioFormat()
+   {
+     m_dataFormat = AE_FMT_INVALID;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.cpp b/xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.cpp
+new file mode 100644
+index 0000000..67e6416
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.cpp
+@@ -0,0 +1,419 @@
++/*
++ *  Copyright (C) 2026 Team Kodi / Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEDTSXTranscodePolicy.h"
++
++#include <cstring>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <vector>
++
++#if !defined(KODI_DTSX_STANDALONE_TEST)
++extern "C"
++{
++#include <libavcodec/codec_id.h>
++}
++#endif
++
++namespace AE::DTSX
++{
++
++namespace
++{
++
++#if defined(KODI_DTSX_STANDALONE_TEST)
++// Values from libavcodec/codec_id.h after AV_CODEC_ID_APPLE_APAC (0x1506d).
++constexpr int kCodecIdAc3 = 0x15003;
++constexpr int kCodecIdDts = 0x15004;
++constexpr int kCodecIdFlac = 0x1500c;
++constexpr int kCodecIdEac3 = 0x15028;
++constexpr int kCodecIdTrueHd = 0x1502c;
++constexpr int kCodecIdAv3a = 0x1506e;
++constexpr int kCodecIdDtsxP2 = 0x1506f;
++#else
++constexpr int kCodecIdAc3 = static_cast<int>(AV_CODEC_ID_AC3);
++constexpr int kCodecIdDts = static_cast<int>(AV_CODEC_ID_DTS);
++constexpr int kCodecIdEac3 = static_cast<int>(AV_CODEC_ID_EAC3);
++constexpr int kCodecIdTrueHd = static_cast<int>(AV_CODEC_ID_TRUEHD);
++constexpr int kCodecIdAv3a = static_cast<int>(AV_CODEC_ID_AV3A);
++constexpr int kCodecIdDtsxP2 = static_cast<int>(AV_CODEC_ID_DTSX_P2);
++#endif
++
++struct Elf64Ehdr
++{
++  uint8_t e_ident[16];
++  uint16_t e_type;
++  uint16_t e_machine;
++  uint32_t e_version;
++  uint64_t e_entry;
++  uint64_t e_phoff;
++  uint64_t e_shoff;
++  uint32_t e_flags;
++  uint16_t e_ehsize;
++  uint16_t e_phentsize;
++  uint16_t e_phnum;
++  uint16_t e_shentsize;
++  uint16_t e_shnum;
++  uint16_t e_shstrndx;
++};
++
++struct Elf64Shdr
++{
++  uint32_t sh_name;
++  uint32_t sh_type;
++  uint64_t sh_flags;
++  uint64_t sh_addr;
++  uint64_t sh_offset;
++  uint64_t sh_size;
++  uint32_t sh_link;
++  uint32_t sh_info;
++  uint64_t sh_addralign;
++  uint64_t sh_entsize;
++};
++
++struct Elf64Sym
++{
++  uint32_t st_name;
++  uint8_t st_info;
++  uint8_t st_other;
++  uint16_t st_shndx;
++  uint64_t st_value;
++  uint64_t st_size;
++};
++
++static_assert(sizeof(Elf64Ehdr) == 64, "Elf64Ehdr size mismatch");
++static_assert(sizeof(Elf64Shdr) == 64, "Elf64Shdr size mismatch");
++static_assert(sizeof(Elf64Sym) == 24, "Elf64Sym size mismatch");
++
++constexpr uint8_t kElfClass64 = 2u;
++constexpr uint8_t kElfData2Lsb = 1u;
++constexpr uint16_t kEtDyn = 3u;
++constexpr uint16_t kEmAarch64 = 183u;
++constexpr uint32_t kShtStrtab = 3u;
++constexpr uint32_t kShtDynsym = 11u;
++constexpr uint16_t kShnUndef = 0u;
++constexpr off_t kMaxLibraryBytes = 32 * 1024 * 1024;
++
++bool PreadAll(int fd, void* dst, std::size_t len, uint64_t offset) noexcept
++{
++  auto* out = static_cast<uint8_t*>(dst);
++  std::size_t done = 0;
++  while (done < len)
++  {
++    const ssize_t n = ::pread(fd, out + done, len - done, static_cast<off_t>(offset + done));
++    if (n <= 0)
++      return false;
++    done += static_cast<std::size_t>(n);
++  }
++  return true;
++}
++
++} // namespace
++
++LibraryStatus ValidateLibrary(const std::string& path)
++{
++  if (path.empty())
++    return LibraryStatus::MISSING;
++
++  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
++  if (fd < 0)
++    return LibraryStatus::MISSING;
++
++  struct stat st{};
++  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
++  {
++    ::close(fd);
++    return LibraryStatus::MISSING;
++  }
++
++  if (st.st_size < static_cast<off_t>(sizeof(Elf64Ehdr)) || st.st_size > kMaxLibraryBytes)
++  {
++    ::close(fd);
++    return LibraryStatus::NOT_AARCH64_ELF;
++  }
++  const uint64_t fileSize = static_cast<uint64_t>(st.st_size);
++
++  Elf64Ehdr ehdr{};
++  if (!PreadAll(fd, &ehdr, sizeof(ehdr), 0))
++  {
++    ::close(fd);
++    return LibraryStatus::NOT_AARCH64_ELF;
++  }
++
++  if (ehdr.e_ident[0] != 0x7fu || ehdr.e_ident[1] != 'E' || ehdr.e_ident[2] != 'L' ||
++      ehdr.e_ident[3] != 'F' || ehdr.e_ident[4] != kElfClass64 ||
++      ehdr.e_ident[5] != kElfData2Lsb || ehdr.e_type != kEtDyn || ehdr.e_machine != kEmAarch64)
++  {
++    ::close(fd);
++    return LibraryStatus::NOT_AARCH64_ELF;
++  }
++
++  if (ehdr.e_shoff == 0 || ehdr.e_shnum == 0 || ehdr.e_shentsize < sizeof(Elf64Shdr))
++  {
++    ::close(fd);
++    return LibraryStatus::MISSING_XCODER_SYMBOLS;
++  }
++
++  const uint64_t shTableBytes = static_cast<uint64_t>(ehdr.e_shnum) * ehdr.e_shentsize;
++  if (ehdr.e_shoff > fileSize || shTableBytes > fileSize - ehdr.e_shoff)
++  {
++    ::close(fd);
++    return LibraryStatus::NOT_AARCH64_ELF;
++  }
++
++  std::vector<Elf64Shdr> sections(ehdr.e_shnum);
++  for (uint16_t i = 0; i < ehdr.e_shnum; ++i)
++  {
++    if (!PreadAll(fd, &sections[i], sizeof(Elf64Shdr),
++                  ehdr.e_shoff + static_cast<uint64_t>(i) * ehdr.e_shentsize))
++    {
++      ::close(fd);
++      return LibraryStatus::NOT_AARCH64_ELF;
++    }
++  }
++
++  bool hasGetSizeOf = false;
++  bool hasInit = false;
++  bool hasProcess = false;
++  bool hasDeinit = false;
++
++  for (const auto& sec : sections)
++  {
++    if (sec.sh_type != kShtDynsym || sec.sh_size < sizeof(Elf64Sym))
++      continue;
++    if (sec.sh_link >= sections.size())
++      continue;
++
++    const auto& strSec = sections[sec.sh_link];
++    if (strSec.sh_type != kShtStrtab || strSec.sh_size == 0)
++      continue;
++    if (sec.sh_offset > fileSize || sec.sh_size > fileSize - sec.sh_offset)
++      continue;
++    if (strSec.sh_offset > fileSize || strSec.sh_size > fileSize - strSec.sh_offset)
++      continue;
++
++    const std::size_t entSize =
++        (sec.sh_entsize >= sizeof(Elf64Sym)) ? static_cast<std::size_t>(sec.sh_entsize)
++                                             : sizeof(Elf64Sym);
++    const std::size_t numSyms = static_cast<std::size_t>(sec.sh_size) / entSize;
++
++    std::vector<uint8_t> symBuf(static_cast<std::size_t>(sec.sh_size));
++    std::vector<char> strBuf(static_cast<std::size_t>(strSec.sh_size) + 1u, 0);
++    if (!PreadAll(fd, symBuf.data(), symBuf.size(), sec.sh_offset) ||
++        !PreadAll(fd, strBuf.data(), static_cast<std::size_t>(strSec.sh_size), strSec.sh_offset))
++      continue;
++
++    for (std::size_t idx = 0; idx < numSyms; ++idx)
++    {
++      Elf64Sym sym{};
++      std::memcpy(&sym, symBuf.data() + idx * entSize, sizeof(sym));
++      if (sym.st_shndx == kShnUndef || sym.st_name >= strSec.sh_size)
++        continue;
++
++      const char* name = strBuf.data() + sym.st_name;
++      if (std::strcmp(name, "DTS_Xcoder_Transcode_API_GetSizeOf") == 0)
++        hasGetSizeOf = true;
++      else if (std::strcmp(name, "DTS_Xcoder_Transcode_API_Initialize") == 0)
++        hasInit = true;
++      else if (std::strcmp(name, "DTS_Xcoder_Transcode_API_Process") == 0)
++        hasProcess = true;
++      else if (std::strcmp(name, "DTS_Xcoder_Transcode_API_Deinitialize") == 0)
++        hasDeinit = true;
++    }
++  }
++
++  ::close(fd);
++  if (hasGetSizeOf && hasInit && hasProcess && hasDeinit)
++    return LibraryStatus::OK;
++  return LibraryStatus::MISSING_XCODER_SYMBOLS;
++}
++
++TrackCategory ClassifyTrack(int sourceCodecId, unsigned int channels) noexcept
++{
++  if (sourceCodecId <= 0 || channels == 0)
++    return TrackCategory::NONE;
++
++  if (sourceCodecId == kCodecIdAv3a)
++    return TrackCategory::AV3A;
++  if (sourceCodecId == kCodecIdDtsxP2)
++    return TrackCategory::DTSX_P2;
++  if (sourceCodecId == kCodecIdAc3 || sourceCodecId == kCodecIdEac3 ||
++      sourceCodecId == kCodecIdTrueHd)
++    return TrackCategory::DOLBY;
++  if (sourceCodecId == kCodecIdDts)
++    return TrackCategory::DTS;
++
++  return (channels > 2) ? TrackCategory::MULTICHANNEL : TrackCategory::STEREO;
++}
++
++const char* CategoryName(TrackCategory category) noexcept
++{
++  switch (category)
++  {
++    case TrackCategory::AV3A:
++      return "Audio Vivid (AV3A)";
++    case TrackCategory::DTSX_P2:
++      return "DTS:X Profile 2";
++    case TrackCategory::DOLBY:
++      return "Dolby fallback";
++    case TrackCategory::DTS:
++      return "DTS fallback";
++    case TrackCategory::MULTICHANNEL:
++      return "Multichannel PCM";
++    case TrackCategory::STEREO:
++      return "Stereo PCM";
++    case TrackCategory::NONE:
++      break;
++  }
++  return "None";
++}
++
++bool ShouldTranscodeToDTSX(const TranscodeContext& ctx, TrackCategory* matchedCategory) noexcept
++{
++  if (matchedCategory)
++    *matchedCategory = TrackCategory::NONE;
++
++  if (ctx.isRawPassthrough || !ctx.hasActiveStream)
++    return false;
++  if (!ctx.passthroughEnabled || !ctx.dtshdPassthroughEnabled || !ctx.sinkSupportsDtsHdMa ||
++      !ctx.libraryReady)
++    return false;
++  if (ctx.sampleRate == 0 || ctx.sampleRate > kMaxTranscodeSampleRate || ctx.channels == 0)
++    return false;
++
++  const TrackCategory cat = ClassifyTrack(ctx.sourceCodecId, ctx.channels);
++  bool enabled = false;
++  switch (cat)
++  {
++    case TrackCategory::AV3A:
++      enabled = ctx.toggles.av3a;
++      break;
++    case TrackCategory::DTSX_P2:
++      enabled = ctx.toggles.dtsxP2;
++      break;
++    case TrackCategory::MULTICHANNEL:
++      enabled = ctx.toggles.multichannel;
++      break;
++    case TrackCategory::STEREO:
++      enabled = ctx.toggles.stereo;
++      break;
++    case TrackCategory::DOLBY:
++      enabled = ctx.toggles.fromDolby;
++      break;
++    case TrackCategory::DTS:
++      enabled = ctx.toggles.fromDts;
++      break;
++    case TrackCategory::NONE:
++      return false;
++  }
++
++  if (!enabled)
++    return false;
++
++  if (matchedCategory)
++    *matchedCategory = cat;
++  return true;
++}
++
++SpeakerMapping MapChannelsToDTSXPlanes(const AEChannel* channels, std::size_t count) noexcept
++{
++  SpeakerMapping out{};
++  out.channelToBitPlane.fill(-1);
++
++  if (!channels || count == 0 || count > 16)
++    return out;
++
++  bool hasBL = false;
++  bool hasBR = false;
++  bool hasSL = false;
++  bool hasSR = false;
++  for (std::size_t i = 0; i < count; ++i)
++  {
++    if (channels[i] == AE_CH_BL)
++      hasBL = true;
++    else if (channels[i] == AE_CH_BR)
++      hasBR = true;
++    else if (channels[i] == AE_CH_SL)
++      hasSL = true;
++    else if (channels[i] == AE_CH_SR)
++      hasSR = true;
++  }
++
++  const bool splitSideAndBack = (hasBL && hasBR && hasSL && hasSR);
++
++  uint32_t mask = 0;
++  bool height = false;
++  for (std::size_t i = 0; i < count; ++i)
++  {
++    int bit = -1;
++    switch (channels[i])
++    {
++      case AE_CH_FC:
++        bit = 0;
++        break;
++      case AE_CH_FL:
++        bit = 1;
++        break;
++      case AE_CH_FR:
++        bit = 2;
++        break;
++      case AE_CH_LFE:
++        bit = 5;
++        break;
++      case AE_CH_BC:
++        bit = 6;
++        break;
++      case AE_CH_BL:
++        bit = splitSideAndBack ? 7 : 3;
++        break;
++      case AE_CH_BR:
++        bit = splitSideAndBack ? 8 : 4;
++        break;
++      case AE_CH_SL:
++        bit = splitSideAndBack ? 9 : 3;
++        break;
++      case AE_CH_SR:
++        bit = splitSideAndBack ? 10 : 4;
++        break;
++      case AE_CH_TFL:
++        bit = 13;
++        height = true;
++        break;
++      case AE_CH_TFR:
++        bit = 15;
++        height = true;
++        break;
++      case AE_CH_TBL:
++        bit = 23;
++        height = true;
++        break;
++      case AE_CH_TBR:
++        bit = 24;
++        height = true;
++        break;
++      default:
++        return SpeakerMapping{};
++    }
++
++    const uint32_t bitMask = (1u << static_cast<unsigned int>(bit));
++    if ((mask & bitMask) != 0)
++      return SpeakerMapping{};
++
++    mask |= bitMask;
++    out.channelToBitPlane[i] = bit;
++  }
++
++  out.valid = true;
++  out.hasHeight = height;
++  out.spkrMask = mask;
++  out.numChannels = static_cast<unsigned int>(count);
++  return out;
++}
++
++} // namespace AE::DTSX
+diff --git a/xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.h b/xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.h
+new file mode 100644
+index 0000000..0d2b8ab
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEDTSXTranscodePolicy.h
+@@ -0,0 +1,101 @@
++/*
++ *  Copyright (C) 2026 Team Kodi / Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AEChannelData.h"
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++namespace AE::DTSX
++{
++
++inline constexpr const char* kBridgeAddonId = "service.multimedia.dtsx-bridge";
++inline constexpr const char* kDefaultLibraryPath = "/storage/.config/dtsx/libHwAudio_dtsx.so";
++inline constexpr unsigned int kMaxTranscodeSampleRate = 48000u;
++inline constexpr unsigned int kDtsxFrameSamples = 512u;
++inline constexpr unsigned int kDtsxHbrPeriod = 8192u;
++inline constexpr std::size_t kMaxEncoderPlanes = 31u;
++
++// Add-on setting keys; they must match service.multimedia.dtsx-bridge's
++// resources/settings.xml. The main Kodi settings UI no longer carries these toggles.
++inline constexpr const char* kBridgeSettingAv3a = "dtsx_av3a";
++inline constexpr const char* kBridgeSettingDtsxP2 = "dtsx_p2";
++inline constexpr const char* kBridgeSettingMultichannel = "dtsx_multichannel";
++inline constexpr const char* kBridgeSettingStereo = "dtsx_stereo";
++inline constexpr const char* kBridgeSettingFromDolby = "dtsx_from_dolby";
++inline constexpr const char* kBridgeSettingFromDts = "dtsx_from_dts";
++
++enum class LibraryStatus
++{
++  OK = 0,
++  MISSING,
++  NOT_AARCH64_ELF,
++  MISSING_XCODER_SYMBOLS,
++};
++
++enum class TrackCategory
++{
++  NONE = 0,
++  AV3A,
++  DTSX_P2,
++  DOLBY,
++  DTS,
++  MULTICHANNEL,
++  STEREO,
++};
++
++struct TranscodeToggles
++{
++  bool av3a{false};
++  bool dtsxP2{false};
++  bool multichannel{false};
++  bool stereo{false};
++  bool fromDolby{false};
++  bool fromDts{false};
++
++  constexpr bool AnyEnabled() const noexcept
++  {
++    return av3a || dtsxP2 || multichannel || stereo || fromDolby || fromDts;
++  }
++};
++
++struct TranscodeContext
++{
++  bool isRawPassthrough{false};
++  bool hasActiveStream{false};
++  bool passthroughEnabled{false};
++  bool dtshdPassthroughEnabled{false};
++  bool sinkSupportsDtsHdMa{false};
++  bool libraryReady{false};
++  int sourceCodecId{0};
++  unsigned int channels{0};
++  unsigned int sampleRate{0};
++  TranscodeToggles toggles{};
++};
++
++struct SpeakerMapping
++{
++  bool valid{false};
++  bool hasHeight{false};
++  uint32_t spkrMask{0};
++  unsigned int numChannels{0};
++  std::array<int, 16> channelToBitPlane{};
++};
++
++LibraryStatus ValidateLibrary(const std::string& path = kDefaultLibraryPath);
++TrackCategory ClassifyTrack(int sourceCodecId, unsigned int channels) noexcept;
++const char* CategoryName(TrackCategory category) noexcept;
++bool ShouldTranscodeToDTSX(const TranscodeContext& ctx,
++                           TrackCategory* matchedCategory = nullptr) noexcept;
++SpeakerMapping MapChannelsToDTSXPlanes(const AEChannel* channels, std::size_t count) noexcept;
++
++} // namespace AE::DTSX
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+index 6017bfc..107d171 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+@@ -76,6 +76,7 @@ bool CAudioSinkAE::Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool
+   m_channelLayout = audioframe.format.m_channelLayout;
+   m_dataType = audioframe.format.m_streamInfo.m_type;
+   m_dtsPeriod = audioframe.format.m_streamInfo.m_dtsPeriod; // (Hades)
++  m_sourceCodec = audioframe.format.m_sourceCodec;
+ 
+   return true;
+ }
+@@ -316,6 +317,9 @@ bool CAudioSinkAE::IsValidFormat(const DVDAudioFrame &audioframe)
+       m_channelLayout != audioframe.format.m_channelLayout)
+     return false;
+ 
++  if (m_sourceCodec != audioframe.format.m_sourceCodec)
++    return false;
++
+   if (m_bPassthrough &&
+       m_dataType != audioframe.format.m_streamInfo.m_type)
+     return false;
+@@ -458,6 +462,13 @@ CAEStreamInfo::DataType CAudioSinkAE::GetPassthroughStreamType(AVCodecID codecId
+       format.m_streamInfo.m_sampleRate = samplerate;
+       break;
+ 
++    case AV_CODEC_ID_AV3A:
++    case AV_CODEC_ID_DTSX_P2:
++      // Decoded by FFmpeg into PCM; the ActiveAE transcode policy may encode it to
++      // DTS:X / DTS-HD MA when the user enabled the corresponding toggle.
++      format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_NULL;
++      break;
++
+     default:
+       format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_NULL;
+   }
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.h b/xbmc/cores/VideoPlayer/AudioSinkAE.h
+index 41aa322..aee38b0 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.h
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.h
+@@ -93,6 +93,8 @@ protected:
+   bool m_bPassthrough;
+   CAEChannelInfo m_channelLayout;
+   CAEStreamInfo::DataType m_dataType;
++  //! Hades: original codec of the decoded stream, so a track switching codec is reconfigured
++  int m_sourceCodec{0};
+   //! Hades: the DTS repetition period of the stream passed through (CAEStreamInfo::m_dtsPeriod)
+   unsigned int m_dtsPeriod{0};
+   bool m_bPaused;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+index f3f58a0..64d56e9 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+@@ -95,6 +95,8 @@ bool CDVDAudioCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+   }
+ 
+   m_hint_layout = CAEUtil::GetAVLayoutMask(m_pCodecContext->ch_layout);
++  // Hades: remember the source codec of the decoded stream for the ActiveAE transcode policy
++  m_format.m_sourceCodec = static_cast<int>(hints.codec);
+   m_normalizeMix = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+       CSettings::SETTING_AUDIOOUTPUT_MAINTAINORIGINALVOLUME);
+ 
+@@ -307,10 +309,12 @@ void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
+   m_format.m_streamInfo.m_pcmSource =
+       PcmSourceForRate(m_pCodecContext->codec_id, m_format.m_sampleRate);
+   m_format.m_frameSize = output.layout.Count() * CAEUtil::DataFormatToBits(output.dataFormat) >> 3;
++  m_format.m_sourceCodec = static_cast<int>(m_pCodecContext->codec_id);
+ 
+   frame.passthrough = false;
+   frame.format.m_dataFormat = m_format.m_dataFormat;
+   frame.format.m_channelLayout = m_format.m_channelLayout;
++  frame.format.m_sourceCodec = m_format.m_sourceCodec;
+   frame.framesize = m_format.m_frameSize;
+   frame.nb_frames = output.samples;
+   frame.framesOut = 0;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 47ff9c6..27d5874 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -747,6 +747,7 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool
+         const AVCodecParameters* codecpar = m_pFormatContext->streams[idx]->codecpar;
+         if (codecpar->codec_id == AV_CODEC_ID_HEVC || codecpar->codec_id == AV_CODEC_ID_VVC ||
+             codecpar->codec_id == AV_CODEC_ID_AVS2 || codecpar->codec_id == AV_CODEC_ID_AVS3 ||
++            codecpar->codec_id == AV_CODEC_ID_AV3A || codecpar->codec_id == AV_CODEC_ID_DTSX_P2 ||
+             codecpar->codec_id == AV_CODEC_ID_DTS || codecpar->codec_id == AV_CODEC_ID_TRUEHD)
+         {
+           skipTsOptimization = true;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index cb72027..7971688 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -261,8 +261,13 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+   if (decodeForDiscPip)
+     allowpassthrough = false;
+ 
++  // Hades: Audio Vivid and DTS:X Profile 2 are always decoded to PCM and may be transcoded
++  // by ActiveAE; only standard DTS/TrueHD/Dolby keep their native passthrough path.
++  const bool decodedOnly = hints.codec == AV_CODEC_ID_AV3A || hints.codec == AV_CODEC_ID_DTSX_P2;
+   CAEStreamInfo::DataType streamType =
+-      m_audioSink.GetPassthroughStreamType(hints.codec, hints.samplerate, hints.profile);
++      decodedOnly ? CAEStreamInfo::STREAM_TYPE_NULL
++                  : m_audioSink.GetPassthroughStreamType(hints.codec, hints.samplerate,
++                                                         hints.profile);
+   // Hades: say so when "Sync playback to display" is what keeps this audio from passing through
+   // (as Kodi does it; the player information says it too)
+   const bool syncKeeps = LIVEAUDIO::SyncToDisplayKeepsPassthrough(
+@@ -1383,8 +1388,14 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded(LIVEAUDIO::SETTINGS::CodecCheck chec
+                                 m_synctype == SYNC_RESAMPLE) &&
+       !m_discPip.Decoded(); // (Hades: MixDiscPip())
+ 
+-  CAEStreamInfo::DataType streamType = m_audioSink.GetPassthroughStreamType(
+-      m_streaminfo.codec, m_streaminfo.samplerate, m_streaminfo.profile);
++  // Hades: Audio Vivid and DTS:X Profile 2 are always decoded to PCM and may be transcoded
++  // by ActiveAE; only standard DTS/TrueHD/Dolby keep their native passthrough path.
++  const bool decodedOnly = m_streaminfo.codec == AV_CODEC_ID_AV3A ||
++                           m_streaminfo.codec == AV_CODEC_ID_DTSX_P2;
++  CAEStreamInfo::DataType streamType =
++      decodedOnly ? CAEStreamInfo::STREAM_TYPE_NULL
++                  : m_audioSink.GetPassthroughStreamType(
++                        m_streaminfo.codec, m_streaminfo.samplerate, m_streaminfo.profile);
+   // Hades: the codec is made with the channels that the demuxer gave, and the rate that the stream
+   // gave. m_streaminfo.channels is what the codec gave out last: in passthrough, the count of the
+   // stream parser (DTS-HD MA: its core and 2; DTS passed through as its core: the core; E-AC-3:

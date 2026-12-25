@@ -1,0 +1,62 @@
+From 72e1c08138f94d3371bc7efd0e5e628dfe87c6b9 Mon Sep 17 00:00:00 2001
+From: zhang1yun1 <zhang1yun1@gmail.com>
+Date: Sun, 20 Dec 2026 07:46:31 +0000
+Subject: [PATCH] PeripheralCecAdapter: release m_critSection before
+ RemoveAnnouncer
+
+During suspend/resume, CAnnouncementManager::RemoveAnnouncer() waits for
+any in-flight Announce() call for the same listener to finish. When
+ReopenConnection(false) ran on a JobWorker holding m_critSection while
+DoAnnounce("OnSleep") stopped the CECAdapter thread (which also waits on
+m_critSection), Kodi deadlocked permanently on the loading spinner.
+
+Move RemoveAnnouncer(this) outside m_critSection in ReopenConnection(),
+~CPeripheralCecAdapter(), and Announce("OnQuit") to break the lock-order
+inversion cycle.
+
+Signed-off-by: zhang1yun1 <zhang1yun1@gmail.com>
+---
+ xbmc/peripherals/devices/PeripheralCecAdapter.cpp | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+index 22c0fe7..35c5d1b 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -108,9 +108,10 @@ CPeripheralCecAdapter::~CPeripheralCecAdapter(void)
+ {
+   m_manager.GetInputManager().UnregisterCecInputProvider(this);
+ 
++  CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
++
+   {
+     std::unique_lock lock(m_critSection);
+-    CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
+     m_bStop = true;
+   }
+ 
+@@ -174,9 +175,9 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+   if (flag == ANNOUNCEMENT::System && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
+       message == "OnQuit" && m_bIsReady)
+   {
++    CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
+     std::unique_lock lock(m_critSection);
+     m_iExitCode = static_cast<int>(data["exitcode"].asInteger(EXITCODE_QUIT));
+-    CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
+     StopThread(false);
+   }
+   else if (flag == ANNOUNCEMENT::GUI && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
+@@ -2179,10 +2180,12 @@ bool CPeripheralCecAdapter::ReopenConnection(bool bAsync /* = false */)
+   }
+ 
+   // stop running thread
++  // Remove announcer outside m_critSection: RemoveAnnouncer() waits for any in-flight
++  // Announce() (e.g. OnSleep), which may stop the CEC thread or acquire m_critSection.
++  CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
+   {
+     std::unique_lock lock(m_critSection);
+     m_iExitCode = EXITCODE_RESTARTAPP;
+-    CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
+     StopThread(false);
+   }
+   StopThread();

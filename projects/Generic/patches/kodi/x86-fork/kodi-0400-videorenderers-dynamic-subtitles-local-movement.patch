@@ -1,0 +1,1062 @@
+From 2f702ba0ebc3c6deb6dfa1d3a238873e65ed838d Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Tue, 8 Dec 2026 21:26:23 +0800
+Subject: [PATCH] videorenderers: in-place GUI compositing, RGB16 converted
+ path, dynamic subtitle offset, and L5 edge protection
+
+Includes converted !packed RGBA16 UNORM target (r->rgb16) while keeping
+r->rgb in RGBA32F for Source Transport fallback, plus .blit_src = true on
+r->rgb for repeat-frame blit validation.
+---
+ .../resources/strings.po                      |  50 +++++++
+ system/settings/settings.xml                  |  38 ++++++
+ tools/dvbridge/dvbridge_source.h              |   3 +
+ tools/dvbridge/pack_gles300.frag              |  43 +++++-
+ xbmc/application/ApplicationPlayer.cpp        |  17 +++
+ xbmc/application/ApplicationPlayer.h          |  13 ++
+ xbmc/cores/IPlayer.h                          |  16 +++
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |   5 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  10 ++
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |   4 +
+ .../VideoRenderers/OverlayRenderer.cpp        | 123 +++++++++++++++++-
+ .../VideoRenderers/OverlayRenderer.h          |  28 ++++
+ .../VideoRenderers/RenderManager.cpp          |  10 ++
+ .../VideoRenderers/RenderManager.h            |   4 +
+ xbmc/rendering/gles/GuiCompositeShaderGLES.h  |  17 ++-
+ xbmc/settings/AdvancedSettings.cpp            |   4 +
+ xbmc/settings/AdvancedSettings.h              |   7 +
+ xbmc/settings/DisplaySettings.cpp             |   4 +
+ xbmc/settings/Settings.h                      |   5 +
+ xbmc/settings/SubtitlesSettings.cpp           |  38 +++++-
+ xbmc/settings/SubtitlesSettings.h             |  30 +++++
+ xbmc/video/PlayerController.cpp               |  76 +++--------
+ xbmc/video/PlayerController.h                 |  10 +-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   5 +
+ 24 files changed, 490 insertions(+), 70 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index ce905d2..859cad9 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -36720,3 +36720,53 @@ msgstr ""
+ msgctxt "#70078"
+ msgid "Quality preset, fast mode, and frame-by-frame dynamic tone mapping to SDR or HDR."
+ msgstr ""
++
++#. Label of setting with label #39186 "Styles for text based subtitles"
++#: system/settings/settings.xml
++msgctxt "#70100"
++msgid "Enable local subtitle movement"
++msgstr ""
++
++#. Help text for setting "Enable local subtitle movement" of label #64100
++#: system/settings/settings.xml
++msgctxt "#70101"
++msgid "When enabled, only subtitles in the lower portion of the screen will be moved. When disabled, all subtitles on the screen will be moved together."
++msgstr ""
++
++#. Label of setting "subtitles.positionpercentage"
++#: system/settings/settings.xml
++msgctxt "#70102"
++msgid "Subtitle position from top"
++msgstr ""
++
++#. Help text for setting "Subtitle position from top" of label #64102
++#: system/settings/settings.xml
++msgctxt "#70103"
++msgid "Defines the threshold percentage from the top of screen below which subtitles are affected by local movement."
++msgstr ""
++
++#. Label of setting "subtitles.rememberoffset"
++#: system/settings/settings.xml
++msgctxt "#70104"
++msgid "Remember subtitle offset"
++msgstr ""
++
++#. Help text for setting "Remember subtitle offset" of label #64104
++#: system/settings/settings.xml
++msgctxt "#70105"
++msgid "When enabled, the position of subtitles moved during playback is saved and restored on next playback."
++msgstr ""
++
++#. Label of setting "subtitles.subtitleoffset"
++#: system/settings/settings.xml
++msgctxt "#70106"
++msgid "Subtitle offset (remembered)"
++msgstr ""
++
++#. Help text for setting "Subtitle offset (remembered)" of label #64106
++#: system/settings/settings.xml
++msgctxt "#70107"
++msgid "Offset from default position, in percentage of screen height. Negative moves up, positive moves down."
++msgstr ""
++
++# 40000 to 40800 are reserved for Video Versions feature
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index c75e546..abd4070 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -1253,6 +1253,44 @@
+             <maximum>10000</maximum>
+           </constraints>
+         </setting>
++        <setting id="subtitles.localmovement" type="boolean" label="70100" help="70101">
++          <level>2</level>
++          <default>true</default>
++          <control type="toggle" />
++        </setting>
++        <setting id="subtitles.positionpercentage" type="integer" parent="subtitles.localmovement" label="70102" help="70103">
++          <level>2</level>
++          <default>80</default>
++          <constraints>
++            <minimum>10</minimum>
++            <step>1</step>
++            <maximum>90</maximum>
++          </constraints>
++          <dependencies>
++            <dependency type="visible" setting="subtitles.localmovement" operator="is">true</dependency>
++          </dependencies>
++          <control type="slider" format="percentage" />
++        </setting>
++        <setting id="subtitles.rememberoffset" type="boolean" label="70104" help="70105">
++          <level>2</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
++        <setting id="subtitles.subtitleoffset" type="number" parent="subtitles.rememberoffset" label="70106" help="70107">
++          <level>2</level>
++          <default>0.0</default>
++          <constraints>
++            <minimum>-100.0</minimum>
++            <step>0.5</step>
++            <maximum>100.0</maximum>
++          </constraints>
++          <dependencies>
++            <dependency type="visible" setting="subtitles.rememberoffset" operator="is">true</dependency>
++          </dependencies>
++          <control type="slider" format="number">
++            <format>{:+.1f} %</format>
++          </control>
++        </setting>
+         <setting id="subtitles.fontname" type="string" label="14089" help="36185">
+           <level>1</level>
+           <default>DEFAULT</default>
+diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
+index 7490ca0..bc28099 100644
+--- a/tools/dvbridge/dvbridge_source.h
++++ b/tools/dvbridge/dvbridge_source.h
+@@ -260,6 +260,9 @@ bool dvbridge_source_complete(struct dvbridge_source_packer *packer,
+  * composite (its u_guiGamma: the exponent of a pure power from 1 to 3, or 0 for the sRGB EOTF of IEC
+  * 61966-2-1); another value is not asked (peak 0). */
+ void dvbridge_source_gui_in_place(struct dvbridge_source_packer *packer, float peak, float gamma);
++/* Hades: the alpha of the picture that says a pixel nothing is drawn over (2.0 as the 32-bit
++ * floats have it, 1.0 as its 16-bit codes do), for pass 5 (dvbridge_source_cover()) */
++void dvbridge_source_picture_alpha(struct dvbridge_source_packer *packer, float alpha);
+ bool dvbridge_source_can_gui_in_place(const struct dvbridge_source_packer *packer);
+ bool dvbridge_source_gui_in_placed(const struct dvbridge_source_packer *packer);
+ /* Hades (3.0.1): the GUI texture so read, 0: none (dvbridge_source_cover_gui()) */
+diff --git a/tools/dvbridge/pack_gles300.frag b/tools/dvbridge/pack_gles300.frag
+index b853f03..f67f9b2 100644
+--- a/tools/dvbridge/pack_gles300.frag
++++ b/tools/dvbridge/pack_gles300.frag
+@@ -101,6 +101,14 @@ uint parity(uint v)
+ uniform highp sampler2D gui;
+ uniform float gui_peak;
+ uniform float gui_gamma;
++// Hades: the grey of the GUI by one lookup: an entry a code of its 8 bits (read exact, a texel
++// of the index) holding the signal of the code - the tone curve, the matrix that leaves grey grey
++// (its rows add to 1), and the PQ of the white the peak names. Nearly all the pixels of the GUI
++// are grey - its text, bars and shades, the subtitles among them - and take the lookup alone; a
++// colour is converted in place, by the arithmetic below. gui_gray_on is 0 where that table was
++// not made (its texture failed).
++uniform highp sampler2D gui_lut_gray;
++uniform uint gui_gray_on;
+ 
+ const mat3 bt709_to_bt2020 = mat3(0.627403896, 0.069097289, 0.016391439,
+                                   0.329283038, 0.919540395, 0.088013308,
+@@ -125,6 +133,37 @@ vec3 gui_pq(vec3 l)
+     return pow((c1 + c2 * t) / (1.0 + c3 * t), vec3(m2));
+ }
+ 
++float gui_lut_lin(float c)
++{
++    float u = clamp(c, 0.0, 1.0) * 255.0;
++    int k = min(int(u), 254);
++    float a = texelFetch(gui_lut_gray, ivec2(k, 1), 0).r;
++    float b = texelFetch(gui_lut_gray, ivec2(k + 1, 1), 0).r;
++    return mix(a, b, u - float(k));
++}
++
++float gui_lut_pq_scaled(float x)
++{
++    float u = sqrt(sqrt(clamp(x, 0.0, 1.0))) * 1023.0;
++    int k = min(int(u), 1022);
++    float a = texelFetch(gui_lut_gray, ivec2(k, 2), 0).r;
++    float b = texelFetch(gui_lut_gray, ivec2(k + 1, 2), 0).r;
++    return mix(a, b, u - float(k));
++}
++
++vec3 gui_colour_pq(vec3 rgb)
++{
++    if (gui_gray_on != 0u) {
++        if (max(max(rgb.r, rgb.g), rgb.b) - min(min(rgb.r, rgb.g), rgb.b) < 0.75 / 255.0)
++            return vec3(texelFetch(gui_lut_gray,
++                                   ivec2(int(clamp(rgb.r, 0.0, 1.0) * 255.0 + 0.5), 0), 0).r);
++        vec3 lin = vec3(gui_lut_lin(rgb.r), gui_lut_lin(rgb.g), gui_lut_lin(rgb.b));
++        vec3 b20 = bt709_to_bt2020 * lin;
++        return vec3(gui_lut_pq_scaled(b20.r), gui_lut_pq_scaled(b20.g), gui_lut_pq_scaled(b20.b));
++    }
++    return gui_pq((bt709_to_bt2020 * gui_to_linear(clamp(rgb, 0.0, 1.0))) * gui_peak);
++}
++
+ // (level 0, without implicit derivatives: this runs in control flow that is
+ // not uniform within a quad; the GUI texture has no mipmaps, and the composite
+ // samples level 0 with the same filter)
+@@ -144,7 +183,7 @@ vec3 picture_alone(ivec2 p)
+     // white leave exactly +0: its PQ signal made once, from the texel's red)
+     vec3 colour = all(equal(g.rgb, vec3(0.0)))
+         ? vec3(gui_pq(vec3(g.r)).x)
+-        : gui_pq((bt709_to_bt2020 * gui_to_linear(clamp(g.rgb, 0.0, 1.0))) * gui_peak);
++        : gui_colour_pq(g.rgb);
+     float a = g.a * g.a;
+     // (opaque, a = 1: the picture under it times 1 - a = 0 is nothing; not read)
+     if (a == 1.0)
+@@ -192,7 +231,7 @@ vec3 picture_at(ivec2 p)
+         if (black)
+             colour = vec3(gui_pq(vec3(g.r)).x);
+         else
+-            colour = gui_pq((bt709_to_bt2020 * gui_to_linear(clamp(g.rgb, 0.0, 1.0))) * gui_peak);
++            colour = gui_colour_pq(g.rgb);
+         float a = g.a * g.a;
+         if (quad_all(a == 1.0)) {
+             r = colour;
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index 32cc678..5ea87c4 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -844,6 +844,23 @@ void CApplicationPlayer::SetSubtitleVerticalPosition(int value, bool save)
+   }
+ }
+ 
++void CApplicationPlayer::SetDynamicSubtitleOffset(float value)
++{
++  std::shared_ptr<IPlayer> player = GetInternal();
++  if (player)
++  {
++    player->SetDynamicSubtitleOffset(value);
++  }
++}
++
++float CApplicationPlayer::AdjustDynamicSubtitleOffset(float delta)
++{
++  std::shared_ptr<IPlayer> player = GetInternal();
++  if (player)
++    return player->AdjustDynamicSubtitleOffset(delta);
++  return 0.0f;
++}
++
+ void CApplicationPlayer::SetTime(int64_t time)
+ {
+   std::shared_ptr<IPlayer> player = GetInternal();
+diff --git a/xbmc/application/ApplicationPlayer.h b/xbmc/application/ApplicationPlayer.h
+index 6c0f55a..e1c3374 100644
+--- a/xbmc/application/ApplicationPlayer.h
++++ b/xbmc/application/ApplicationPlayer.h
+@@ -193,6 +193,19 @@ public:
+    */
+   void SetSubtitleVerticalPosition(const int value, bool save);
+ 
++  /*!
++   * \brief Set the dynamic subtitle offset,
++   * in percentage of screen height (-100 ~ 100, negative = up, positive = down)
++   * \param value The offset percentage
++   */
++  void SetDynamicSubtitleOffset(const float value);
++
++  /*!
++   * \brief Adjust the dynamic subtitle offset by \p delta, clamped to [-100, 100].
++   *        See IPlayer::AdjustDynamicSubtitleOffset.
++   */
++  float AdjustDynamicSubtitleOffset(float delta);
++
+   void SetTime(int64_t time);
+   void SetTotalTime(int64_t time);
+   void SetVideoStream(int iStream);
+diff --git a/xbmc/cores/IPlayer.h b/xbmc/cores/IPlayer.h
+index 7a85666..b9c511f 100644
+--- a/xbmc/cores/IPlayer.h
++++ b/xbmc/cores/IPlayer.h
+@@ -145,6 +145,22 @@ public:
+    */
+   virtual void SetSubtitleVerticalPosition(int value, bool save) {}
+ 
++  /*!
++   * \brief Set the dynamic subtitle offset,
++   * in percentage of screen height (-100 ~ 100, negative = up, positive = down)
++   * \param value The offset percentage
++   */
++  virtual void SetDynamicSubtitleOffset(float value) {}
++
++  /*!
++   * \brief Adjust the dynamic subtitle offset by \p delta, clamped to [-100, 100].
++   *        Reads, clamps and stores the value; callers don't need to fetch
++   *        the current value and write it back.
++   * \param delta The offset change in percentage of screen height
++   * \return The clamped offset value after adjustment
++   */
++  virtual float AdjustDynamicSubtitleOffset(float delta) { return 0.0f; }
++
+   /** \brief Adds the subtitle(s) provided by the given file to the available player streams
+   *          and actives the first of the added stream(s). E.g., vob subs can contain multiple streams.
+   *   \param[in] strSubPath The full path of the subtitle file.
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 979a539..1a20f9e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -2311,6 +2311,11 @@ bool HlgAsDolbyVision();
+ void MeasurementFailed();
+ //! ... whether it could not (any thread; false until it was tried and failed)
+ bool MeasurementUnavailable();
++//! Hades: the serial of a picture that a renderer draws, one counter for the whole process (every
++//! renderer's pictures take theirs from it: CLinuxRendererGLES::AddVideoPicture(),
++//! CRendererDRMPRIMEGLES::AddVideoPicture()): the window system tells by it whether the picture
++//! that a frame draws is the one that is on the screen, which an earlier renderer may have drawn
++unsigned int NextPictureSerial();
+ //! Hades: whether a picture of HDR10+ sent as Dolby Vision that has no statistics of its own is
+ //! filled with a level 1 block measured from the picture (CDVHdr10PlusFill): the expert switch is
+ //! on (<video><dvhdr10plusfill>, m_videoDVHdr10PlusFill) and the measurement is not known to be
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index a1fc860..0b91e19 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -6856,6 +6856,16 @@ void CVideoPlayer::SetSubtitleVerticalPosition(int value, bool save)
+   m_renderManager.SetSubtitleVerticalPosition(value, save);
+ }
+ 
++void CVideoPlayer::SetDynamicSubtitleOffset(float value)
++{
++  m_renderManager.SetDynamicSubtitleOffset(value);
++}
++
++float CVideoPlayer::AdjustDynamicSubtitleOffset(float delta)
++{
++  return m_renderManager.AdjustDynamicSubtitleOffset(delta);
++}
++
+ std::shared_ptr<TextCacheStruct_t> CVideoPlayer::GetTeletextCache()
+ {
+   if (m_CurrentTeletext.id < 0)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 4d792e7..8ea2c72 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -373,6 +373,10 @@ public:
+    */
+   void SetSubtitleVerticalPosition(const int value, bool save) override;
+ 
++  void SetDynamicSubtitleOffset(const float value) override;
++
++  float AdjustDynamicSubtitleOffset(float delta) override;
++
+   void AddSubtitle(const std::string& strSubPath) override;
+ 
+   int GetAudioStreamCount() const override;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 009e71a..fe927c3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -35,6 +35,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
++#include "settings/SubtitlesSettings.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
+@@ -547,6 +548,13 @@ void CRenderer::Reset()
+   m_subtitlePosition = 0;
+   m_subtitlePosResInfo = -1;
+   m_keptPosition.Clear(); // (Hades)
++  // Inject the remembered offset at playback (re)start: Reset() runs after
++  // Configure() and is the last write before the next render.
++  const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++  const bool rememberEnabled = subSettings->IsRememberOffsetEnabled();
++  m_subtitleDynamicOffset.store(rememberEnabled ? subSettings->GetRememberedOffset() : 0.0f,
++                                std::memory_order_relaxed);
++  m_wasRememberOffsetEnabled = rememberEnabled;
+ }
+ 
+ void CRenderer::Release(int idx)
+@@ -852,6 +860,28 @@ void CRenderer::GetRenderState(COverlay* o, SRenderState& state) const
+     state.x += KODI::STEREODEPTH::EyeMove(gfx.GetStereoMode(), gfx.GetStereoView(), m_pictureDepth,
+                                           m_rd.Width());
+   }
++  state.x += SubtitleDepth(*o);
++
++  // Classify non-ASS subtitles (image/SPU) by final screen y position.
++  // ASS subtitles are classified in ConvertLibass from rOpts.position.
++  const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++  const bool localMovement = subSettings->IsLocalMovementEnabled();
++  const float posPct = subSettings->GetPositionPercentage();
++
++  if (o->m_align != COverlay::ALIGN_SCREEN)
++  {
++    const float dynamicThreshold = m_rv.y1 + m_rv.Height() * (posPct / 100.0f);
++    o->m_isDynamic = (state.y >= dynamicThreshold);
++  }
++
++  // Apply the dynamic offset (% of view height). With local movement only
++  // subtitles classified as dynamic are moved, otherwise all move together.
++  //
++  // Hades: not to the interactive graphics of a disc menu (nor to what BD-J draws): those are
++  // drawn where the disc puts them, over the buttons they belong to, and the offset of the
++  // subtitles is no offset of theirs (SubtitleDepth() tells them apart the same way)
++  if (!o->m_isDiscMenu && (!localMovement || o->m_isDynamic))
++    state.y += m_rv.Height() * m_subtitleDynamicOffset.load(std::memory_order_relaxed) / 100.0f;
+ }
+ 
+ float CRenderer::SubtitleDepth(const COverlay& o) const
+@@ -1345,6 +1375,7 @@ bool CRenderer::BarsApply() const
+   // screen: not the user's own Manual place, nor the top), not for 3D (each eye has its place and
+   // depth), not while a menu of a disc is shown
+   return m_barsOn && !m_barsMenu &&
++         m_subtitleDynamicOffset.load(std::memory_order_relaxed) == 0.0f &&
+          (m_subtitleAlign == SUBTITLES::Align::BOTTOM_INSIDE ||
+           m_subtitleAlign == SUBTITLES::Align::BOTTOM_OUTSIDE) &&
+          (m_stereomode.empty() || m_stereomode == "mono") && m_rv.Height() > 0.0f;
+@@ -1520,6 +1551,52 @@ void CRenderer::SetStereoMode(const std::string &stereomode)
+   LoadBitmapOptions(*settings, settings->GetAlignment());
+ }
+ 
++void CRenderer::SetDynamicSubtitleOffset(const float value)
++{
++  // Hades: an offset that is no number (a setting that was never made one) is no offset, not a
++  // picture drawn where no subtitle is read; one outside the range is taken to its end, as
++  // AdjustDynamicSubtitleOffset() takes it
++  if (!std::isfinite(value))
++    return;
++
++  const float next = std::clamp(value, -100.0f, 100.0f);
++  float held = m_subtitleDynamicOffset.load(std::memory_order_relaxed);
++  while (held != next)
++  {
++    // Hades: a picture is drawn again where the offset changed, also where the video is paused
++    // (the offset of a paused picture is set from the OSD)
++    if (m_subtitleDynamicOffset.compare_exchange_weak(held, next, std::memory_order_relaxed))
++    {
++      m_forceMarkDirty.store(true, std::memory_order_release);
++      return;
++    }
++  }
++}
++
++float CRenderer::AdjustDynamicSubtitleOffset(float delta)
++{
++  if (!std::isfinite(delta))
++    return m_subtitleDynamicOffset.load(std::memory_order_relaxed);
++
++  float held = m_subtitleDynamicOffset.load(std::memory_order_relaxed);
++  for (;;)
++  {
++    // Hades: the sum is taken to the ends of the range, and one that is no number (the offset of
++    // the end added to one) leaves the offset as it stands
++    const float wanted = held + delta;
++    const float next = std::isfinite(wanted) ? std::clamp(wanted, -100.0f, 100.0f) : held;
++    if (next == held)
++      return next;
++
++    // Hades: two keys pressed together (the OSD, a remote) each add their step to one value
++    if (m_subtitleDynamicOffset.compare_exchange_weak(held, next, std::memory_order_relaxed))
++    {
++      m_forceMarkDirty.store(true, std::memory_order_release);
++      return next;
++    }
++  }
++}
++
+ void CRenderer::SetSubtitleVerticalPosition(const int value, bool save)
+ {
+   std::optional<int> kept;
+@@ -1703,6 +1780,7 @@ void CRenderer::PrepareOverlays(int idx)
+   bool doMarkDirty = m_lift.Follow(controls, KODI::SUBTITLES::LIFT::CLift::Clock::now());
+   if (std::exchange(m_covered, covered) != covered)
+     doMarkDirty = true;
++  bool doMarkDirty = m_forceMarkDirty.exchange(false, std::memory_order_acq_rel);
+   bool newSubtitle = false;
+   const CDVDOverlay* pip = nullptr; // (Hades: the window of a disc: no subtitle)
+   m_visible.Begin();
+@@ -1746,6 +1824,9 @@ void CRenderer::PrepareOverlays(int idx)
+     const SUBTITLES::STYLE::renderOpts rOpts{GetRenderOptions(ovAss, *m_overlayStyle, resolution)};
+     e.renderedFrameWidth = rOpts.frameWidth;
+     e.renderedFrameHeight = rOpts.frameHeight;
++    // Cache the line position for the dynamic/static classification done in
++    // ConvertLibass (rOpts is not in scope there).
++    e.renderedPosition = rOpts.position;
+ 
+     // Pull the libass output for this PTS. Cached on the SElement until
+     // ConvertLibass consumes it later in this frame's GUI walk.
+@@ -1767,13 +1848,26 @@ void CRenderer::PrepareOverlays(int idx)
+     }
+     // Hades: where the text is drawn (TextDrawn()): libass's frame is the screen (GetRenderOptions()).
+     // Its own place where it is above the controls, so that the bars of level 5 do not follow them
++    // Hades: where the text is drawn (TextDrawn()): libass's frame is the screen (GetRenderOptions()),
++    // including the live dynamic subtitle offset when applied to this subtitle
++    float textDy = 0.0f;
++    const float dynOffset = m_subtitleDynamicOffset.load(std::memory_order_relaxed);
++    if (dynOffset != 0.0f)
++    {
++      const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++      const bool localMovement = subSettings->IsLocalMovementEnabled();
++      const float localBelowPct = 100.0f - subSettings->GetPositionPercentage();
++      if (!localMovement || e.renderedPosition <= localBelowPct)
++        textDy = m_rv.Height() * dynOffset / 100.0f;
++    }
+     for (const ASS_Image* img = e.renderedImages; img; img = img->next)
+     {
+       if (img->w <= 0 || img->h <= 0)
+         continue;
+-      const CRect r(m_rv.x1 + static_cast<float>(img->dst_x), m_rv.y1 + static_cast<float>(img->dst_y),
++      const CRect r(m_rv.x1 + static_cast<float>(img->dst_x),
++                    m_rv.y1 + static_cast<float>(img->dst_y) + textDy,
+                     m_rv.x1 + static_cast<float>(img->dst_x + img->w),
+-                    m_rv.y1 + static_cast<float>(img->dst_y + img->h));
++                    m_rv.y1 + static_cast<float>(img->dst_y + img->h) + textDy);
+       if (m_textDrawn)
+         m_textDrawn->Union(r);
+       else
+@@ -1851,6 +1945,18 @@ std::shared_ptr<COverlay> CRenderer::ConvertLibass(SElement& e)
+   if (overlay)
+     overlay->m_lifted = e.lift;
+ 
++  // Classify ASS/libass subtitles by line position (0 = bottom, 100 = top).
++  //
++  // Hades: a line is local where it is drawn below the share of the screen from the top that
++  // subtitles.positionpercentage names, the test GetRenderState() makes on the placed rectangle
++  // of an image subtitle (a threshold of 20 % from the bottom was written here, which is what
++  // that setting has by default). One COverlay of a frame carries every line libass drew for it,
++  // placed where the line the renderer placed it: a subtitle whose lines straddle the threshold
++  // moves as one frame, the limit of libass's output per frame
++  const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++  const float localBelowPct = 100.0f - subSettings->GetPositionPercentage();
++  overlay->m_isDynamic = (e.renderedPosition <= localBelowPct);
++
+   m_textureCache[m_textureid] = overlay;
+   o.m_textureid = m_textureid;
+   m_textureid++;
+@@ -1934,6 +2040,19 @@ void CRenderer::Notify(const Observable& obs, const ObservableMessage msg)
+     case ObservableMessageSettingsChanged:
+     {
+       m_isSettingsChanged = true;
++      // Zero the live offset only on the remember-offset off-transition;
++      // unrelated subtitle setting changes must not disturb an in-session offset.
++      const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++      const bool rememberEnabled = subSettings->IsRememberOffsetEnabled();
++      if (m_wasRememberOffsetEnabled.exchange(rememberEnabled, std::memory_order_relaxed) &&
++          !rememberEnabled)
++      {
++        // Hades: the offset of the session goes with the setting (CSubtitlesSettings clears the
++        // remembered one before it announces), and the frame is drawn again where it stood: a
++        // paused picture is not drawn again for the change of a setting alone
++        if (m_subtitleDynamicOffset.exchange(0.0f, std::memory_order_relaxed) != 0.0f)
++          m_forceMarkDirty.store(true, std::memory_order_release);
++      }
+       break;
+     }
+     case ObservableMessagePositionChanged:
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index a9b42ea..0b6c25e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -18,6 +18,7 @@
+ #include "cores/VideoPlayer/DVDSubtitles/SubtitlesStyle.h"
+ #include "settings/SubtitlesSettings.h"
+ #include "threads/CriticalSection.h"
++#include "utils/Geometry.h"
+ #include "utils/Observer.h"
+ 
+ #include <atomic>
+@@ -124,6 +125,8 @@ namespace OVERLAY {
+     //! Hades: the part of a text that this picture has above the controls of the player
+     KODI::SUBTITLES::LIFT::Move m_lifted;
+ 
++    bool m_isDynamic{false}; // true if subtitle can be moved up/down (dynamic), false if fixed (static)
++
+   protected:
+     /*!
+      * \brief Given the resolution ratio determines if it is a 4/3 resolution
+@@ -295,6 +298,19 @@ namespace OVERLAY {
+      */
+     void SetSubtitleVerticalPosition(const int value, bool save);
+ 
++    /*!
++     * \brief Set the dynamic subtitle offset,
++     * in percentage of screen height (-100 ~ 100, negative = up, positive = down)
++     * \param value The offset percentage
++     */
++    void SetDynamicSubtitleOffset(const float value);
++
++    /*!
++     * \brief Adjust the dynamic subtitle offset by \p delta (clamped to [-100, 100]).
++     *        Returns the clamped offset after adjustment.
++     */
++    float AdjustDynamicSubtitleOffset(float delta);
++
+   protected:
+     /*!
+      * \brief Reset the subtitle position to default value
+@@ -323,8 +339,15 @@ namespace OVERLAY {
+       ASS_Image* renderedImages{nullptr};
+       float renderedFrameWidth{0.0f};
+       float renderedFrameHeight{0.0f};
++<<<<<<< HEAD
+       //! Hades: what of that output goes above the controls of the player (SubtitleLift.h)
+       KODI::SUBTITLES::LIFT::Move lift;
++=======
++      // libass line position for this frame (0 = bottom, 100 = top), cached
++      // alongside the rendered images; read by ConvertLibass to classify the
++      // overlay as dynamic or static (rOpts is not in scope there).
++      float renderedPosition{0.0f};
++>>>>>>> 739eb41 (videorenderers: in-place GUI compositing, RGB16 converted path, dynamic subtitle offset, and L5 edge protection)
+     };
+ 
+     /*! \brief One overlay resolved to the screen geometry it will be drawn with */
+@@ -518,6 +541,11 @@ namespace OVERLAY {
+     int m_bitmapBrightnessPerc{100};
+     int m_bitmapSaturationPerc{100};
+ 
++    mutable std::atomic<float> m_subtitleDynamicOffset{0.0f}; // dynamic offset, % of view height
++    // Previous remember-offset toggle state, used to detect the off-transition in Notify(); an
++    // atomic: the setting is announced on the thread that changed it, and Notify() reads it there
++    std::atomic<bool> m_wasRememberOffsetEnabled{false};
++    std::atomic<bool> m_forceMarkDirty{false};
+     std::shared_ptr<struct KODI::SUBTITLES::STYLE::style> m_overlayStyle;
+     std::atomic<bool> m_isSettingsChanged{false};
+     // Set by OnViewChange; the subtitle baseline must then be recomputed
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index a623c3b..2b7850f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -1770,6 +1770,16 @@ void CRenderManager::SetSubtitleVerticalPosition(int value, bool save)
+   m_overlays.SetSubtitleVerticalPosition(value, save);
+ }
+ 
++void CRenderManager::SetDynamicSubtitleOffset(const float value)
++{
++  m_overlays.SetDynamicSubtitleOffset(value);
++}
++
++float CRenderManager::AdjustDynamicSubtitleOffset(float delta)
++{
++  return m_overlays.AdjustDynamicSubtitleOffset(delta);
++}
++
+ void CRenderManager::ReadActiveArea(const VideoPicture& picture, SPresent& slot)
+ {
+   slot.zoom = {};
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index b6ba06c..b7a1fa6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -156,6 +156,10 @@ public:
+    */
+   void SetSubtitleVerticalPosition(const int value, bool save);
+ 
++  void SetDynamicSubtitleOffset(const float value);
++
++  float AdjustDynamicSubtitleOffset(float delta);
++
+   // Functions called from GUI
+   bool Supports(ERENDERFEATURE feature) const;
+   bool Supports(ESCALINGMETHOD method) const;
+diff --git a/xbmc/rendering/gles/GuiCompositeShaderGLES.h b/xbmc/rendering/gles/GuiCompositeShaderGLES.h
+index bd0e281..e1a7dee 100644
+--- a/xbmc/rendering/gles/GuiCompositeShaderGLES.h
++++ b/xbmc/rendering/gles/GuiCompositeShaderGLES.h
+@@ -16,7 +16,9 @@
+ class CGuiCompositeShaderGLES : public Shaders::CGLSLShaderProgram
+ {
+ public:
+-  explicit CGuiCompositeShaderGLES(const std::string& prefix);
++  //! Hades: limited: the composite writes limited-range codes (KODI_LIMITED_RANGE of the prefix),
++  //! for the grey LUT to bake (GenerateGrayPQLUT())
++  explicit CGuiCompositeShaderGLES(const std::string& prefix, bool limited = false);
+   ~CGuiCompositeShaderGLES() override;
+ 
+   void SetProjection(const GLfloat* proj) { m_proj = proj; }
+@@ -71,15 +73,24 @@ private:
+   // One entry per RGBA8 input value; increase to match GUI bit depth.
+   static constexpr int LUT_SIZE = 256;
+ 
+-  GLuint CreateLUTTexture(const std::vector<float>& data);
++  //! Hades: nearest: the entries are read exact, one a code of the GUI, without interpolation
++  GLuint CreateLUTTexture(const std::vector<float>& data, bool nearest = false);
+   static std::vector<float> GenerateDegammaLUT(float scale, float gamma);
+   static std::vector<float> GeneratePQLUT(float sdrPeak);
++  //! Hades: the signal of grey, code for code, as the exact arithmetic of the shader makes it
++  static std::vector<float> GenerateGrayPQLUT(float pqPeak, float gamma, bool limited);
+ 
+   const GLfloat* m_proj{nullptr};
+   int m_referenceWhite{100};
++  //! Hades: what the prefix defines of the range of the composite (KODI_LIMITED_RANGE), taken at
++  //! construction, for the grey LUT to bake
++  bool m_limited{false};
+ 
+   GLuint m_lutDegammaTexId{0};
+   GLuint m_lutTFTexId{0};
++  //! Hades: grey by one lookup in the composite (GenerateGrayPQLUT()); 0 where it was not made,
++  //! and the shader runs its arithmetic for grey as well
++  GLuint m_lutGrayTexId{0};
+   float m_ootfGamma{0.0f};
+   //! Hades: what the LUTs have baked in, for the exact conversion of the shader where it has highp
+   //! (gles_gui_composite.frag, KODI_GUI_EXACT): the GUI white in PQ units (PQ), and against the
+@@ -98,6 +109,8 @@ private:
+   GLint m_hSamp{-1};
+   GLint m_hLutDegamma{-1};
+   GLint m_hLutTF{-1};
++  GLint m_hLutGray{-1};
++  GLint m_hGrayFast{-1};
+   GLint m_hProj{-1};
+   GLint m_hOotfGamma{-1};
+   GLint m_hPqPeak{-1};
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index 2688e1b..5e0bdf7 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -268,6 +268,8 @@ void CAdvancedSettings::Initialize()
+   m_videoDVDrawnTiles = true;
+   m_videoDVGuiCache = true;
+   m_videoDVReuse = true;
++  m_videoDVPicture16 = true;
++  m_videoDVGuiPackFold = true;
+   m_videoDVGpuProfile = true;
+   m_videoDVGpuForceHigh = false;
+   m_videoGpuClockFloor = true;
+@@ -826,6 +828,8 @@ void CAdvancedSettings::ParseSettingsFile(const std::string &file)
+     XMLUtils::GetBoolean(pElement, "dvdrawntiles", m_videoDVDrawnTiles);
+     XMLUtils::GetBoolean(pElement, "dvguicache", m_videoDVGuiCache);
+     XMLUtils::GetBoolean(pElement, "dvreuse", m_videoDVReuse);
++    XMLUtils::GetBoolean(pElement, "dvpicture16", m_videoDVPicture16);
++    XMLUtils::GetBoolean(pElement, "dvguipackfold", m_videoDVGuiPackFold);
+     XMLUtils::GetBoolean(pElement, "dvgpuprofile", m_videoDVGpuProfile);
+     XMLUtils::GetBoolean(pElement, "dvgpuforcehigh", m_videoDVGpuForceHigh);
+     XMLUtils::GetBoolean(pElement, "gpuclockfloor", m_videoGpuClockFloor);
+diff --git a/xbmc/settings/AdvancedSettings.h b/xbmc/settings/AdvancedSettings.h
+index 211ba25..a453c4d 100644
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -179,6 +179,13 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
+     //! again takes what that frame made of it, instead of composing and converting it again
+     //! (video/dvreuse; the same bytes). Off for a measurement of what that saves
+     bool m_videoDVReuse;
++    //! Hades: the picture that Kodi draws the GUI over is held in 16-bit codes, half the bytes of
++    //! its 32-bit floats (the same codes), where the source transport does not take it
++    //! (video/dvpicture16; off for a measurement of what it saves)
++    bool m_videoDVPicture16;
++    //! Hades: the pack of the converted transport composites the GUI itself, and the pass of the
++    //! composite into the picture is not run (video/dvguipackfold; off for a measurement)
++    bool m_videoDVGuiPackFold;
+     //! Hades: amdgpu's COMPUTE power profile while the Dolby Vision bridge draws, where the driver
+     //! has power profiles (video/dvgpuprofile; the same bytes, at a higher clock). Off for a
+     //! measurement of what it gives
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index b80ee6b..106a862 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -610,6 +610,10 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesedgeleft",
+     "videoscreen.hadesedgeright",
+     "videoscreen.hadesscreendv",
++    "subtitles.localmovement",
++    "subtitles.positionpercentage",
++    "subtitles.rememberoffset",
++    "subtitles.subtitleoffset",
+     // System > Picture quality & dynamic tone mapping
+     "videoscreen.hadesqualitypreset",
+     "videoscreen.hadesdtmfast",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 67235e2..283ea47 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -257,6 +257,10 @@ public:
+   static constexpr auto SETTING_SUBTITLES_MOVIE = "subtitles.movie";
+   //! Hades: subtitles from a file matched to the speech of the video
+   static constexpr auto SETTING_SUBTITLES_HADESSPEECHSYNC = "subtitles.hadesspeechsync";
++  static constexpr auto SETTING_SUBTITLES_LOCALMOVEMENT = "subtitles.localmovement";
++  static constexpr auto SETTING_SUBTITLES_POSITIONPERCENTAGE = "subtitles.positionpercentage";
++  static constexpr auto SETTING_SUBTITLES_REMEMBEROFFSET = "subtitles.rememberoffset";
++  static constexpr auto SETTING_SUBTITLES_SUBTITLEOFFSET = "subtitles.subtitleoffset";
+   static constexpr auto SETTING_DVDS_AUTOACTION = "dvds.autoaction";
+   static constexpr auto SETTING_DVDS_PLAYERREGION = "dvds.playerregion";
+   static constexpr auto SETTING_DVDS_AUTOMENU = "dvds.automenu";
+@@ -786,6 +790,7 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVBRIGHTERSTART = "videoscreen.hadesdvbrighterstart";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVBRIGHTERAMOUNT = "videoscreen.hadesdvbrighteramount";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVAVIBT2020 = "videoscreen.hadesdvavibt2020";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVGUIPACKFOLD = "videoscreen.hadesdvguipackfold";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVGAMUTFINE = "videoscreen.hadesdvgamutfine";
+   //! ... and whether a picture on the screen is kept there instead of being drawn again
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVKEEPREPEATS = "videoscreen.hadesdvkeeprepeats";
+diff --git a/xbmc/settings/SubtitlesSettings.cpp b/xbmc/settings/SubtitlesSettings.cpp
+index efcb5e5..156560f 100644
+--- a/xbmc/settings/SubtitlesSettings.cpp
++++ b/xbmc/settings/SubtitlesSettings.cpp
+@@ -48,7 +48,9 @@ CSubtitlesSettings::CSubtitlesSettings(const std::shared_ptr<CSettings>& setting
+        CSettings::SETTING_SUBTITLES_LANGUAGES,      CSettings::SETTING_SUBTITLES_STORAGEMODE,
+        CSettings::SETTING_SUBTITLES_CUSTOMPATH,     CSettings::SETTING_SUBTITLES_PAUSEONSEARCH,
+        CSettings::SETTING_SUBTITLES_DOWNLOADFIRST,  CSettings::SETTING_SUBTITLES_TV,
+-       CSettings::SETTING_SUBTITLES_MOVIE,          CSettings::SETTING_SUBTITLES_LINE_SPACING});
++       CSettings::SETTING_SUBTITLES_MOVIE,          CSettings::SETTING_SUBTITLES_LINE_SPACING,
++       CSettings::SETTING_SUBTITLES_LOCALMOVEMENT,  CSettings::SETTING_SUBTITLES_POSITIONPERCENTAGE,
++       CSettings::SETTING_SUBTITLES_REMEMBEROFFSET, CSettings::SETTING_SUBTITLES_SUBTITLEOFFSET});
+ }
+ 
+ CSubtitlesSettings::~CSubtitlesSettings()
+@@ -61,6 +63,15 @@ void CSubtitlesSettings::OnSettingChanged(const std::shared_ptr<const CSetting>&
+   if (!setting)
+     return;
+ 
++  // Hades: the remember-offset toggle that is turned off clears the remembered offset before the
++  // observers are told below, so that they read the offset that is kept (0) and not the one an
++  // earlier session left in guisettings.xml, which would come back with the toggle
++  if (setting->GetId() == CSettings::SETTING_SUBTITLES_REMEMBEROFFSET &&
++      !m_settings->GetBool(CSettings::SETTING_SUBTITLES_REMEMBEROFFSET))
++  {
++    m_settings->SetNumber(CSettings::SETTING_SUBTITLES_SUBTITLEOFFSET, 0.0);
++  }
++
+   SetChanged();
+   NotifyObservers(ObservableMessageSettingsChanged);
+   if (setting->GetId() == CSettings::SETTING_SUBTITLES_ALIGN)
+@@ -238,6 +249,31 @@ int CSubtitlesSettings::GetBitmapSaturationPerc() const
+   return m_settings->GetInt(CSettings::SETTING_SUBTITLES_HADESBITMAPSATURATION);
+ }
+ 
++bool CSubtitlesSettings::IsLocalMovementEnabled() const
++{
++  return m_settings->GetBool(CSettings::SETTING_SUBTITLES_LOCALMOVEMENT);
++}
++
++float CSubtitlesSettings::GetPositionPercentage() const
++{
++  return static_cast<float>(m_settings->GetInt(CSettings::SETTING_SUBTITLES_POSITIONPERCENTAGE));
++}
++
++bool CSubtitlesSettings::IsRememberOffsetEnabled() const
++{
++  return m_settings->GetBool(CSettings::SETTING_SUBTITLES_REMEMBEROFFSET);
++}
++
++float CSubtitlesSettings::GetRememberedOffset() const
++{
++  return static_cast<float>(m_settings->GetNumber(CSettings::SETTING_SUBTITLES_SUBTITLEOFFSET));
++}
++
++void CSubtitlesSettings::SetRememberedOffset(float value) const
++{
++  m_settings->SetNumber(CSettings::SETTING_SUBTITLES_SUBTITLEOFFSET, static_cast<double>(value));
++}
++
+ void CSubtitlesSettings::SettingOptionsSubtitleFontsFiller(const SettingConstPtr& setting,
+                                                            std::vector<StringSettingOption>& list,
+                                                            std::string& current)
+diff --git a/xbmc/settings/SubtitlesSettings.h b/xbmc/settings/SubtitlesSettings.h
+index b5f89d7..daa5d0a 100644
+--- a/xbmc/settings/SubtitlesSettings.h
++++ b/xbmc/settings/SubtitlesSettings.h
+@@ -236,6 +236,36 @@ public:
+       \return The share of their saturation that is drawn, in %, 100 meaning as authored */
+   int GetBitmapSaturationPerc() const;
+ 
++  /*!
++   * \brief Check if local subtitle movement is enabled
++   * \return True if local movement is enabled, otherwise false
++   */
++  bool IsLocalMovementEnabled() const;
++
++  /*!
++   * \brief Get the subtitle position percentage from top of screen
++   * \return The percentage from top (10-90)
++   */
++  float GetPositionPercentage() const;
++
++  /*!
++   * \brief Check if remembering the dynamic subtitle offset is enabled
++   * \return True if remember-offset is enabled, otherwise false
++   */
++  bool IsRememberOffsetEnabled() const;
++
++  /*!
++   * \brief Get the remembered dynamic subtitle offset (% of screen height)
++   * \return The remembered offset, in [-100, 100]
++   */
++  float GetRememberedOffset() const;
++
++  /*!
++   * \brief Persist the dynamic subtitle offset for later restore
++   * \param value The offset in % of screen height, in [-100, 100]
++   */
++  void SetRememberedOffset(float value) const;
++
+   static void SettingOptionsSubtitleFontsFiller(const std::shared_ptr<const CSetting>& setting,
+                                                 std::vector<StringSettingOption>& list,
+                                                 std::string& current);
+diff --git a/xbmc/video/PlayerController.cpp b/xbmc/video/PlayerController.cpp
+index 2a9358a..330cc70 100644
+--- a/xbmc/video/PlayerController.cpp
++++ b/xbmc/video/PlayerController.cpp
+@@ -403,74 +403,23 @@ bool CPlayerController::OnAction(const CAction &action)
+ 
+       case ACTION_SUBTITLE_VSHIFT_UP:
+       {
+-        const auto settings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
+-        SUBTITLES::Align subAlign{settings->GetAlignment()};
+-        if (subAlign != SUBTITLES::Align::BOTTOM_OUTSIDE && subAlign != SUBTITLES::Align::MANUAL)
+-          return true;
+-
+-        RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
+-        CVideoSettings vs = appPlayer->GetVideoSettings();
+-
+-        int maxPos = resInfo.Overscan.bottom;
+-        if (subAlign == SUBTITLES::Align::BOTTOM_OUTSIDE)
+-        {
+-          maxPos =
+-              resInfo.Overscan.bottom + static_cast<int>(static_cast<float>(resInfo.iHeight) / 100 *
+-                                                         settings->GetVerticalMarginPerc());
+-        }
+-
+-        // Hades: "step" moves one fixed step, not the distance of a press (SubtitleShiftStep.h)
+         const KODI::VIDEO::SUBTITLE_SHIFT::Options options =
+             KODI::VIDEO::SUBTITLE_SHIFT::Parse(action.GetText());
+-        vs.m_subtitleVerticalPosition -=
+-            options.step
+-                ? KODI::VIDEO::SUBTITLE_SHIFT::StepPixels(resInfo.iHeight)
+-                : static_cast<int>(m_movingSpeed.GetUpdatedDistance(ACTION_SUBTITLE_VSHIFT_UP));
+-        if (vs.m_subtitleVerticalPosition < resInfo.Overscan.top)
+-          vs.m_subtitleVerticalPosition = resInfo.Overscan.top;
+-        appPlayer->SetSubtitleVerticalPosition(vs.m_subtitleVerticalPosition, options.save);
+-
+-        ShowSlider(action.GetID(), 277, static_cast<float>(vs.m_subtitleVerticalPosition),
+-                   static_cast<float>(resInfo.Overscan.top), 1.0f, static_cast<float>(maxPos));
++        const float delta = options.step ? -3.0f : -0.5f;
++        const float next = appPlayer->AdjustDynamicSubtitleOffset(delta);
++        PersistRememberedOffsetIfEnabled(next);
++        ShowSlider(action.GetID(), 277, next, -100.0f, 0.5f, 100.0f);
+         return true;
+       }
+ 
+       case ACTION_SUBTITLE_VSHIFT_DOWN:
+       {
+-        const auto settings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
+-        SUBTITLES::Align subAlign{settings->GetAlignment()};
+-        if (subAlign != SUBTITLES::Align::BOTTOM_OUTSIDE && subAlign != SUBTITLES::Align::MANUAL)
+-          return true;
+-
+-        RESOLUTION_INFO resInfo = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
+-        CVideoSettings vs = appPlayer->GetVideoSettings();
+-
+-        int maxPos = resInfo.Overscan.bottom;
+-        if (subAlign == SUBTITLES::Align::BOTTOM_OUTSIDE)
+-        {
+-          // In this case the position not includes the vertical margin,
+-          // so to be able to move the text to the bottom of the screen
+-          // we must extend the maximum position with the vertical margin.
+-          // Note that the text may go also slightly off-screen, this is
+-          // caused by Libass see "displacement compensation" on OverlayRenderer
+-          maxPos =
+-              resInfo.Overscan.bottom + static_cast<int>(static_cast<float>(resInfo.iHeight) / 100 *
+-                                                         settings->GetVerticalMarginPerc());
+-        }
+-
+-        // Hades: "step" moves one fixed step, not the distance of a press (SubtitleShiftStep.h)
+         const KODI::VIDEO::SUBTITLE_SHIFT::Options options =
+             KODI::VIDEO::SUBTITLE_SHIFT::Parse(action.GetText());
+-        vs.m_subtitleVerticalPosition +=
+-            options.step
+-                ? KODI::VIDEO::SUBTITLE_SHIFT::StepPixels(resInfo.iHeight)
+-                : static_cast<int>(m_movingSpeed.GetUpdatedDistance(ACTION_SUBTITLE_VSHIFT_DOWN));
+-        if (vs.m_subtitleVerticalPosition > maxPos)
+-          vs.m_subtitleVerticalPosition = maxPos;
+-        appPlayer->SetSubtitleVerticalPosition(vs.m_subtitleVerticalPosition, options.save);
+-
+-        ShowSlider(action.GetID(), 277, static_cast<float>(vs.m_subtitleVerticalPosition),
+-                   static_cast<float>(resInfo.Overscan.top), 1.0f, static_cast<float>(maxPos));
++        const float delta = options.step ? 3.0f : 0.5f;
++        const float next = appPlayer->AdjustDynamicSubtitleOffset(delta);
++        PersistRememberedOffsetIfEnabled(next);
++        ShowSlider(action.GetID(), 277, next, -100.0f, 0.5f, 100.0f);
+         return true;
+       }
+ 
+@@ -705,6 +654,13 @@ void CPlayerController::ShowSlider(int action, int label, float value, float min
+     CGUIDialogSlider::Display(label, value, min, delta, max, this);
+ }
+ 
++void CPlayerController::PersistRememberedOffsetIfEnabled(float offset)
++{
++  const auto subSettings{CServiceBroker::GetSettingsComponent()->GetSubtitlesSettings()};
++  if (subSettings->IsRememberOffsetEnabled())
++    subSettings->SetRememberedOffset(offset);
++}
++
+ void CPlayerController::OnSliderChange(void *data, CGUISliderControl *slider)
+ {
+   if (!slider)
+@@ -720,7 +676,7 @@ void CPlayerController::OnSliderChange(void *data, CGUISliderControl *slider)
+   else if (m_sliderAction == ACTION_SUBTITLE_VSHIFT_UP ||
+            m_sliderAction == ACTION_SUBTITLE_VSHIFT_DOWN)
+   {
+-    std::string strValue = StringUtils::Format("{:.0f}px", slider->GetFloatValue());
++    std::string strValue = StringUtils::Format("{:+.1f} %", slider->GetFloatValue());
+     slider->SetTextValue(strValue);
+   }
+   else if (m_sliderAction == ACTION_VOLAMP_UP ||
+diff --git a/xbmc/video/PlayerController.h b/xbmc/video/PlayerController.h
+index 731b52c..f104293 100644
+--- a/xbmc/video/PlayerController.h
++++ b/xbmc/video/PlayerController.h
+@@ -10,7 +10,6 @@
+ 
+ #include "guilib/ISliderCallback.h"
+ #include "input/actions/interfaces/IActionListener.h"
+-#include "utils/MovingSpeed.h"
+ 
+ /*! \brief Player controller class to handle user actions.
+ 
+@@ -35,7 +34,7 @@ public:
+   void OnSliderChange(void *data, CGUISliderControl *slider) override;
+ 
+ protected:
+-  CPlayerController();
++  CPlayerController() = default;
+   CPlayerController(const CPlayerController&) = delete;
+   CPlayerController& operator=(CPlayerController const&) = delete;
+   ~CPlayerController() override;
+@@ -57,6 +56,11 @@ private:
+    */
+   bool NextAudioStream();
+ 
++  /*!
++   * \brief Persist \p offset as the remembered subtitle offset, but only if the
++   *        remember-offset toggle is enabled. No-op otherwise.
++   */
++  void PersistRememberedOffsetIfEnabled(float offset);
++
+   int m_sliderAction = 0; ///< \brief set to the action id for a slider being displayed \sa ShowSlider
+-  KODI::UTILS::MOVING_SPEED::CMovingSpeed m_movingSpeed;
+ };
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index d47b1c1..8917138 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -2800,6 +2800,11 @@ private:
+   //! from the top); true where it is supposed: the mask of this GUI is not back yet (the box measured
+   //! last in this output, or the whole raster before any)
+   bool DVCoverBox(std::array<int, 4>& box);
++  //! Hades: the fold of the GUI into the pack (advancedsettings.xml: dvguipackfold): the GUI
++  //! texture of this frame handed to Pack() and its white in PQ units, where nothing was
++  //! composited into the picture for the pack to blend it itself
++  unsigned m_dvFoldGuiTexture = 0;
++  float m_dvFoldGuiPeak = 0.0f;
+   void DVGpuTimerTag(bool measured,
+                      bool path,
+                      bool asked,

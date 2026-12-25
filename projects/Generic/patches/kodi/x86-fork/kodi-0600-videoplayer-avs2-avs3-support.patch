@@ -1,0 +1,423 @@
+From a69b8889f15728f5a6465aa642443a60ab87c72d Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Thu, 24 Dec 2026 08:00:33 +0800
+Subject: [PATCH] videoplayer: AVS2/AVS3 multithread, zero-copy P016,
+ progressive, anti-stall
+
+---
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   | 18 ++++++-
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  1 +
+ .../Process/gbm/ProcessInfoGBM.cpp            |  1 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 41 +++++++++++++--
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  2 +
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   | 13 ++---
+ .../VideoRenderers/BaseRenderer.cpp           |  2 +
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 51 +++++++++++++------
+ xbmc/settings/AdvancedSettings.cpp            |  2 +-
+ xbmc/utils/ProgressiveVideo.cpp               | 21 ++++++++
+ 10 files changed, 124 insertions(+), 28 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index c0fcef9..204dd89 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -940,13 +940,15 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+   }
+   else if (!(hints.codecOptions & CODEC_FORCE_SOFTWARE))
+   {
+-    if (m_decoderState == STATE_NONE)
++    const bool swOnly = (hints.codec == AV_CODEC_ID_AVS2 || hints.codec == AV_CODEC_ID_AVS3);
++    if (m_decoderState == STATE_NONE && !swOnly)
+     {
+       m_decoderState = STATE_HW_SINGLE;
+     }
+     else
+     {
+-      int num_threads = CServiceBroker::GetCPUInfo()->GetCPUCount() * 3 / 2;
++      int num_threads = swOnly ? CServiceBroker::GetCPUInfo()->GetCPUCount()
++                               : CServiceBroker::GetCPUInfo()->GetCPUCount() * 3 / 2;
+       num_threads = std::max(1, std::min(num_threads, 16));
+       m_pCodecContext->thread_count = num_threads;
+       m_decoderState = STATE_SW_MULTI;
+@@ -3409,6 +3411,12 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+     pVideoPicture->m_originalColorPrimaries = pVideoPicture->color_primaries;
+   const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(pVideoPicture->pixelFormat);
+   pVideoPicture->colorBits = desc ? desc->comp[0].depth : 8;
++  // Low-bit 10-bit semi-planar AVS3 frames are carried zero-copy as AV_PIX_FMT_P016
++  // with bits_per_raw_sample set to 10 by libuavs3d.
++  if (m_pCodecContext->codec_id == AV_CODEC_ID_AVS3 &&
++      pVideoPicture->pixelFormat == AV_PIX_FMT_P016 && m_pCodecContext->bits_per_raw_sample > 8 &&
++      m_pCodecContext->bits_per_raw_sample < 16)
++    pVideoPicture->colorBits = m_pCodecContext->bits_per_raw_sample;
+ 
+   AVColorRange range = m_hints.colorRange;
+   if (m_pCodecContext->color_range == AVCOL_RANGE_JPEG ||
+@@ -4119,6 +4127,12 @@ void CDVDVideoCodecFFmpeg::SetCodecControl(int flags)
+     {
+       m_pCodecContext->skip_frame = AVDISCARD_NONREF;
+       m_pCodecContext->skip_idct = AVDISCARD_NONREF;
++      m_pCodecContext->skip_loop_filter = AVDISCARD_ALL;
++    }
++    else if (flags & DVD_CODEC_CTRL_HURRY)
++    {
++      m_pCodecContext->skip_frame = AVDISCARD_DEFAULT;
++      m_pCodecContext->skip_idct = AVDISCARD_DEFAULT;
+       m_pCodecContext->skip_loop_filter = AVDISCARD_NONREF;
+     }
+     else
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 269999c..47ff9c6 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -746,6 +746,7 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool
+       {
+         const AVCodecParameters* codecpar = m_pFormatContext->streams[idx]->codecpar;
+         if (codecpar->codec_id == AV_CODEC_ID_HEVC || codecpar->codec_id == AV_CODEC_ID_VVC ||
++            codecpar->codec_id == AV_CODEC_ID_AVS2 || codecpar->codec_id == AV_CODEC_ID_AVS3 ||
+             codecpar->codec_id == AV_CODEC_ID_DTS || codecpar->codec_id == AV_CODEC_ID_TRUEHD)
+         {
+           skipTsOptimization = true;
+diff --git a/xbmc/cores/VideoPlayer/Process/gbm/ProcessInfoGBM.cpp b/xbmc/cores/VideoPlayer/Process/gbm/ProcessInfoGBM.cpp
+index 9fd4f73..ae4f83f 100644
+--- a/xbmc/cores/VideoPlayer/Process/gbm/ProcessInfoGBM.cpp
++++ b/xbmc/cores/VideoPlayer/Process/gbm/ProcessInfoGBM.cpp
+@@ -72,6 +72,7 @@ std::vector<AVPixelFormat> CProcessInfoGBM::GetRenderFormats()
+   if (CGLExtensions::IsExtensionSupported(CGLExtensions::EXT_texture_norm16))
+ #endif
+   {
++    formats.push_back(AV_PIX_FMT_P016);
+     formats.push_back(AV_PIX_FMT_YUV420P9);
+     formats.push_back(AV_PIX_FMT_YUV420P10);
+     formats.push_back(AV_PIX_FMT_YUV420P12);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 0b91e19..c4c6a1a 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -2323,6 +2323,8 @@ void CVideoPlayer::Prepare()
+   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
+   m_CurrentAudio.dispTime = 0;
+   m_CurrentVideo.dispTime = 0;
++  m_videoSawKeyframe = false;
++  m_waitVideoKeyframe = false;
+ 
+   // Hades: another file asked for already: the loop opens that one, and this one is not opened at
+   // all (its state is clear: no position of it is saved when it is replaced)
+@@ -2742,12 +2744,22 @@ void CVideoPlayer::PlayLoop()
+ 
+     // If the queues are full, no need to read more, unless the full queue belongs
+     // to a stream that replays: its replayed packets are dropped and never reach it
+-    const auto queuesFull = [this]
++    // Keep reading when video decode lags behind realtime and starves audio, so audio
++    // stays fed and excess video packets resync cleanly at the next keyframe.
++    const bool audioStarvingForVideo =
++        m_caching == CACHESTATE_DONE && m_playSpeed == DVD_PLAYSPEED_NORMAL &&
++        m_CurrentAudio.id >= 0 && m_CurrentAudio.inited &&
++        m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC && !m_CurrentAudio.replaying &&
++        m_VideoPlayerAudio->AcceptsData() && m_VideoPlayerAudio->GetLevel() < 20 &&
++        m_CurrentVideo.id >= 0 && m_CurrentVideo.inited &&
++        m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC && !m_CurrentVideo.replaying &&
++        !m_VideoPlayerVideo->AcceptsData() && m_videoSawKeyframe;
++    const auto queuesFull = [this, audioStarvingForVideo]
+     {
+       return (!m_VideoPlayerAudio->AcceptsData() && m_CurrentAudio.id >= 0 &&
+               !m_CurrentAudio.replaying) ||
+-             (!m_VideoPlayerVideo->AcceptsData() && m_CurrentVideo.id >= 0 &&
+-              !m_CurrentVideo.replaying);
++             (!audioStarvingForVideo && !m_VideoPlayerVideo->AcceptsData() &&
++              m_CurrentVideo.id >= 0 && !m_CurrentVideo.replaying);
+     };
+     if (queuesFull())
+     {
+@@ -3396,6 +3408,25 @@ void CVideoPlayer::ProcessAudioData(CDemuxStream* pStream, DemuxPacket* pPacket)
+ void CVideoPlayer::ProcessVideoData(CDemuxStream* pStream, DemuxPacket* pPacket)
+ {
+   CheckStreamChanges(m_CurrentVideo, pStream);
++  if (pPacket->keyFrame)
++    m_videoSawKeyframe = true;
++  if (!m_VideoPlayerVideo->AcceptsData() && m_CurrentVideo.inited &&
++      m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC && !m_CurrentVideo.replaying &&
++      m_caching == CACHESTATE_DONE && m_playSpeed == DVD_PLAYSPEED_NORMAL && m_videoSawKeyframe)
++  {
++    m_waitVideoKeyframe = true;
++    CDVDDemuxUtils::FreeDemuxPacket(pPacket);
++    return;
++  }
++  if (m_waitVideoKeyframe)
++  {
++    if (!pPacket->keyFrame)
++    {
++      CDVDDemuxUtils::FreeDemuxPacket(pPacket);
++      return;
++    }
++    m_waitVideoKeyframe = false;
++  }
+   bool checkcont = false;
+ 
+   if( pPacket->iSize != 4) //don't check the EOF_SEQUENCE of stillframes
+@@ -3965,7 +3996,8 @@ void CVideoPlayer::HandlePlaySpeed()
+           }
+           else if (m_CurrentAudio.id >= 0 && m_CurrentAudio.inited &&
+                    m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC &&
+-                   m_VideoPlayerAudio->GetLevel() == 0)
++                   m_VideoPlayerAudio->GetLevel() == 0 &&
++                   m_VideoPlayerVideo->AcceptsData())
+           {
+             CLog::Log(LOGDEBUG,"CVideoPlayer::HandlePlaySpeed - audio stream stalled, triggering re-sync");
+             CDVDMsgPlayerSeek::CMode mode;
+@@ -8277,6 +8309,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+   m_CurrentVideo.replaying = false;
+   m_CurrentVideo.startpts    = startpts;
+   m_CurrentVideo.packets = 0;
++  m_waitVideoKeyframe = false;
+ 
+   m_CurrentSubtitle.dts      = DVD_NOPTS_VALUE;
+   m_CurrentSubtitle.startpts = startpts;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 8ea2c72..4e0f2ff 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -1203,4 +1203,6 @@ protected:
+   {
+     return packet.titleShift != DVD_NOPTS_VALUE ? packet.titleShift + packet.m_ptsOffset : 0.0;
+   }
++  bool m_videoSawKeyframe{false};
++  bool m_waitVideoKeyframe{false};
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index e48a3bd..3ad36b0 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -713,9 +713,10 @@ void CVideoPlayerVideo::Process()
+       iDropDirective = CalcDropRequirement(pts);
+ 
+       // Framerate calibration exists to avoid dropping frames during normal playback before we're
+-      // confident what the real framerate is. That doesn't apply during trick-play and
+-      // DROP_VERYlATE must not be silently disabled.
+-      if ((iDropDirective & DROP_VERYLATE) && (m_bAllowDrop || m_speed > DVD_PLAYSPEED_NORMAL) &&
++      // confident what the real framerate is. That doesn't apply during trick-play or when
++      // container framerate is known, and DROP_VERYLATE must not be silently disabled.
++      if ((iDropDirective & DROP_VERYLATE) &&
++          (m_bAllowDrop || m_speed > DVD_PLAYSPEED_NORMAL || (!m_bFpsInvalid && m_fFrameRate > 0)) &&
+           !bPacketDrop)
+       {
+         bRequestDrop = true;
+@@ -1482,10 +1483,10 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
+   if (buffer < 0)
+   {
+     // The render buffer pool can fill up in trick-play FF, with more new pictures decoded than
+-    // are taken out at the display rate.
+-    // Drop the picture to let the renderer naturally drain the pool and make room for next iteration.
++    // are taken out at the display rate, or during extreme software decoding lag.
++    // Drop the late picture to let the renderer naturally drain the pool and make room for next iteration.
+     // It will receive the most current new picture instead of whatever was decoded first (likely stale)
+-    if (m_speed > DVD_PLAYSPEED_NORMAL)
++    if (m_speed > DVD_PLAYSPEED_NORMAL || (m_bAllowDrop && pPicture->pts < iPlayingClock))
+     {
+       m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
+       return OUTPUT_DROPPED;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+index cb50965..ee5a44d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+@@ -666,6 +666,8 @@ EShaderFormat CBaseRenderer::GetShaderFormat()
+     ret = SHADER_YV12_16;
+   else if (m_format == AV_PIX_FMT_NV12)
+     ret = SHADER_NV12;
++  else if (m_format == AV_PIX_FMT_P016)
++    ret = SHADER_NV12_RRG;
+   else if (m_format == AV_PIX_FMT_YUYV422)
+     ret = SHADER_YUY2;
+   else if (m_format == AV_PIX_FMT_UYVY422)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 0af0024..f4b989e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -2747,6 +2747,8 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+   buf.m_srcColTransfer = picture.color_transfer;
+   buf.m_srcFullRange = picture.color_range == 1;
+   buf.m_srcBits = picture.colorBits;
++  if (m_format == AV_PIX_FMT_P016)
++    buf.m_srcTextureBits = picture.colorBits;
+ 
+   buf.hasDisplayMetadata = picture.hasDisplayMetadata;
+   buf.displayMetadata = picture.displayMetadata;
+@@ -3925,7 +3927,7 @@ void CLinuxRendererGLES::UnInit()
+ 
+ bool CLinuxRendererGLES::CreateTexture(int index)
+ {
+-  if (m_format == AV_PIX_FMT_NV12)
++  if (m_format == AV_PIX_FMT_NV12 || m_format == AV_PIX_FMT_P016)
+     return CreateNV12Texture(index);
+   else if (m_format == AV_PIX_FMT_YUYV422 || m_format == AV_PIX_FMT_UYVY422)
+     return CreatePackedYUVTexture(index);
+@@ -3937,7 +3939,7 @@ void CLinuxRendererGLES::DeleteTexture(int index)
+ {
+   ReleaseBuffer(index);
+ 
+-  if (m_format == AV_PIX_FMT_NV12)
++  if (m_format == AV_PIX_FMT_NV12 || m_format == AV_PIX_FMT_P016)
+     DeleteNV12Texture(index);
+   else if (m_format == AV_PIX_FMT_YUYV422 || m_format == AV_PIX_FMT_UYVY422)
+     DeletePackedYUVTexture(index);
+@@ -3977,7 +3979,7 @@ bool CLinuxRendererGLES::UploadTexture(int index)
+   if (apart && !dst.plane[0]) // (no memory for the picture of both)
+     return false;
+ 
+-  if (m_format == AV_PIX_FMT_NV12)
++  if (m_format == AV_PIX_FMT_NV12 || m_format == AV_PIX_FMT_P016)
+   {
+     ret = UploadNV12Texture(index);
+   }
+@@ -5028,6 +5030,9 @@ bool CLinuxRendererGLES::UploadNV12Texture(int source)
+ {
+   CPictureBuffer& buf = m_buffers[source];
+   YuvImage* im = &buf.image;
++  const bool is16 = (m_format == AV_PIX_FMT_P016);
++  const GLenum yFmt = is16 ? GL_RED : GL_LUMINANCE;
++  const GLenum uvFmt = is16 ? GL_RG : GL_LUMINANCE_ALPHA;
+ 
+   bool deinterlacing;
+   if (m_currentField == FIELD_FULL)
+@@ -5046,22 +5051,22 @@ bool CLinuxRendererGLES::UploadNV12Texture(int source)
+   if (deinterlacing)
+   {
+     // Load Odd Y field
+-    LoadPlane(buf.fields[FIELD_TOP][0] , GL_LUMINANCE,
++    LoadPlane(buf.fields[FIELD_TOP][0] , yFmt,
+               im->width, im->height >> 1,
+               im->stride[0]*2, im->bpp, im->plane[0]);
+ 
+     // Load Even Y field
+-    LoadPlane(buf.fields[FIELD_BOT][0], GL_LUMINANCE,
++    LoadPlane(buf.fields[FIELD_BOT][0], yFmt,
+               im->width, im->height >> 1,
+-              im->stride[0]*2, im->bpp, im->plane[0] + im->stride[0]) ;
++              im->stride[0]*2, im->bpp, im->plane[0] + im->stride[0]);
+ 
+     // Load Odd UV Fields
+-    LoadPlane(buf.fields[FIELD_TOP][1], GL_LUMINANCE_ALPHA,
++    LoadPlane(buf.fields[FIELD_TOP][1], uvFmt,
+               im->width >> im->cshift_x, im->height >> (im->cshift_y + 1),
+               im->stride[1]*2, im->bpp, im->plane[1]);
+ 
+     // Load Even UV Fields
+-    LoadPlane(buf.fields[FIELD_BOT][1], GL_LUMINANCE_ALPHA,
++    LoadPlane(buf.fields[FIELD_BOT][1], uvFmt,
+               im->width >> im->cshift_x, im->height >> (im->cshift_y + 1),
+               im->stride[1]*2, im->bpp, im->plane[1] + im->stride[1]);
+ 
+@@ -5069,12 +5074,12 @@ bool CLinuxRendererGLES::UploadNV12Texture(int source)
+   else
+   {
+     // Load Y plane
+-    LoadPlane(buf. fields[FIELD_FULL][0], GL_LUMINANCE,
++    LoadPlane(buf.fields[FIELD_FULL][0], yFmt,
+               im->width, im->height,
+               im->stride[0], im->bpp, im->plane[0]);
+ 
+     // Load UV plane
+-    LoadPlane(buf.fields[FIELD_FULL][1], GL_LUMINANCE_ALPHA,
++    LoadPlane(buf.fields[FIELD_FULL][1], uvFmt,
+               im->width >> im->cshift_x, im->height >> im->cshift_y,
+               im->stride[1], im->bpp, im->plane[1]);
+   }
+@@ -5095,14 +5100,16 @@ bool CLinuxRendererGLES::CreateNV12Texture(int index)
+   // Delete any old texture
+   DeleteNV12Texture(index);
+ 
++  const bool is16 = (m_format == AV_PIX_FMT_P016);
+   im.height = m_sourceHeight;
+   im.width  = m_sourceWidth;
+   im.cshift_x = 1;
+   im.cshift_y = 1;
+-  im.bpp = 1;
++  im.bpp = is16 ? 2 : 1;
++  buf.m_srcTextureBits = is16 ? 16 : 8;
+ 
+-  im.stride[0] = im.width;
+-  im.stride[1] = im.width;
++  im.stride[0] = im.width * im.bpp;
++  im.stride[1] = im.width * im.bpp;
+   im.stride[2] = 0;
+ 
+   im.plane[0] = nullptr;
+@@ -5167,11 +5174,25 @@ bool CLinuxRendererGLES::CreateNV12Texture(int index)
+ 
+       if (p == 1)
+       {
+-        glTexImage2D(m_textureTarget, 0, GL_LUMINANCE_ALPHA, plane.texwidth, plane.texheight, 0, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, nullptr);
++#if defined(GL_RG16_EXT)
++        if (is16)
++          glTexImage2D(m_textureTarget, 0, GL_RG16_EXT, plane.texwidth, plane.texheight, 0, GL_RG,
++                       GL_UNSIGNED_SHORT, nullptr);
++        else
++#endif
++          glTexImage2D(m_textureTarget, 0, GL_LUMINANCE_ALPHA, plane.texwidth, plane.texheight, 0,
++                       GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, nullptr);
+       }
+       else
+       {
+-        glTexImage2D(m_textureTarget, 0, GL_LUMINANCE, plane.texwidth, plane.texheight, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, nullptr);
++#if defined(GL_R16_EXT)
++        if (is16)
++          glTexImage2D(m_textureTarget, 0, GL_R16_EXT, plane.texwidth, plane.texheight, 0, GL_RED,
++                       GL_UNSIGNED_SHORT, nullptr);
++        else
++#endif
++          glTexImage2D(m_textureTarget, 0, GL_LUMINANCE, plane.texwidth, plane.texheight, 0,
++                       GL_LUMINANCE, GL_UNSIGNED_BYTE, nullptr);
+       }
+ 
+       glTexParameteri(m_textureTarget, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
+index 5e0bdf7..6443f0b 100644
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -631,7 +631,7 @@ void CAdvancedSettings::Initialize()
+   m_pictureExtensions =
+       ".png|.jpg|.jpeg|.bmp|.gif|.ico|.tif|.tiff|.tga|.pcx|.cbz|.zip|.rss|.webp|.jp2|.apng|.avif|.heif|.heic";
+   m_musicExtensions = ".b4s|.nsv|.m4a|.flac|.aac|.strm|.pls|.rm|.rma|.mpa|.wav|.wma|.ogg|.mp3|.mp2|.m3u|.gdm|.imf|.m15|.sfx|.uni|.ac3|.dts|.cue|.aif|.aiff|.wpl|.xspf|.ape|.mac|.mpc|.mp+|.mpp|.shn|.zip|.wv|.dsp|.xsp|.xwav|.waa|.wvs|.wam|.gcm|.idsp|.mpdsp|.mss|.spt|.rsd|.sap|.cmc|.cmr|.dmc|.mpt|.mpd|.rmt|.tmc|.tm8|.tm2|.oga|.url|.pxml|.tta|.rss|.wtv|.mka|.tak|.opus|.dff|.dsf|.m4b|.dtshd";
+-  m_videoExtensions = ".m4v|.3g2|.3gp|.nsv|.tp|.ts|.ty|.strm|.pls|.rm|.rmvb|.mpd|.m3u|.m3u8|.ifo|.mov|.qt|.divx|.xvid|.bivx|.vob|.nrg|.img|.iso|.udf|.pva|.wmv|.asf|.asx|.ogm|.m2v|.avi|.bin|.dat|.mpg|.mpeg|.mp4|.mkv|.mk3d|.avc|.vp3|.svq3|.nuv|.viv|.dv|.fli|.flv|.001|.wpl|.xspf|.zip|.vdr|.dvr-ms|.xsp|.mts|.m2t|.m2ts|.evo|.ogv|.sdp|.avs|.rec|.url|.pxml|.vc1|.h264|.rcv|.rss|.mpls|.mpl|.webm|.bdmv|.bdm|.wtv|.trp|.f4v";
++  m_videoExtensions = ".m4v|.3g2|.3gp|.nsv|.tp|.ts|.ty|.strm|.pls|.rm|.rmvb|.mpd|.m3u|.m3u8|.ifo|.mov|.qt|.divx|.xvid|.bivx|.vob|.nrg|.img|.iso|.udf|.pva|.wmv|.asf|.asx|.ogm|.m2v|.avi|.bin|.dat|.mpg|.mpeg|.mp4|.mkv|.mk3d|.avc|.vp3|.svq3|.nuv|.viv|.dv|.fli|.flv|.001|.wpl|.xspf|.zip|.vdr|.dvr-ms|.xsp|.mts|.m2t|.m2ts|.evo|.ogv|.sdp|.avs|.avs2|.avs3|.rec|.url|.pxml|.vc1|.h264|.rcv|.rss|.mpls|.mpl|.webm|.bdmv|.bdm|.wtv|.trp|.f4v";
+   m_subtitlesExtensions = ".utf|.utf8|.utf-8|.sub|.srt|.smi|.rt|.txt|.ssa|.text|.ssa|.aqt|.jss|."
+                           "ass|.vtt|.idx|.ifo|.zip|.sup";
+   m_archiveExtensions = ".tgz|.tbz2|.xz|.7z|.bz2|.gz|.tar|.rar|.zip";
+diff --git a/xbmc/utils/ProgressiveVideo.cpp b/xbmc/utils/ProgressiveVideo.cpp
+index 5800c01..1b7551c 100644
+--- a/xbmc/utils/ProgressiveVideo.cpp
++++ b/xbmc/utils/ProgressiveVideo.cpp
+@@ -789,6 +789,24 @@ void ReadSeiPictureTiming(std::span<const uint8_t> nal, PROGRESSIVE_VIDEO::Pictu
+     pos += size;
+   }
+ }
++Result CheckAvs(std::span<const uint8_t> data)
++{
++  // MP4 av3c/avs2 boxes carry a 3-byte header before the Annex B sequence start code.
++  if (data.size() >= 7 && data[0] == 1 && data[3] == 0 && data[4] == 0 && data[5] == 1)
++    data = data.subspan(3);
++
++  for (const auto& nal : AnnexBNals(data))
++  {
++    if (nal.size() < 4 || nal[0] != 0xB0)
++      continue;
++    const bool progressive = (nal[3] & 0x80) != 0;
++    const bool fieldCoded = (nal[3] & 0x40) != 0;
++    if (progressive && !fieldCoded)
++      return {true, "AVS: progressive_sequence is 1 and field_coded_sequence is 0"};
++    return {false, "AVS: sequence allows interlaced coding"};
++  }
++  return {false, "AVS: no sequence header in the extradata"};
++}
+ } // namespace
+ 
+ namespace PROGRESSIVE_VIDEO
+@@ -803,6 +821,9 @@ Result Check(AVCodecID codec, const uint8_t* extradata, size_t size)
+     case AV_CODEC_ID_VP8:
+     case AV_CODEC_ID_VP9:
+       return {true, "codec without interlaced coding"};
++    case AV_CODEC_ID_AVS2:
++    case AV_CODEC_ID_AVS3:
++      return CheckAvs(data);
+     case AV_CODEC_ID_H264:
+       return CheckH264(data);
+     case AV_CODEC_ID_HEVC:

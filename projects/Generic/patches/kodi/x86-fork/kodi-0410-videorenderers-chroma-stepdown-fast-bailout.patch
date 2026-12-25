@@ -1,0 +1,92 @@
+From e02e21f0ab69fd63ab6d75c44c77c9beef98913b Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Wed, 23 Dec 2026 21:41:49 +0800
+Subject: [PATCH] videorenderers: fast ChromaStepDown bailout on 4K50/60 and
+ SITED start on >4K
+
+---
+ .../VideoRenderers/ChromaStepDown.h           | 28 +++++++++++++++++--
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  2 ++
+ 2 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
+index d999126..e8441f3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h
+@@ -182,11 +182,14 @@ inline const char* LocationName(int location)
+ class CStepDown
+ {
+ public:
+-  static constexpr unsigned int SKIP = 48;
++  static constexpr unsigned int SKIP = 8;
+   static constexpr unsigned int WINDOW = 48;
++  static constexpr unsigned int FAST_WINDOW = 8;
+   static constexpr double LOADED = 0.8; //!< CDVStepDown::LOADED_WAITING
+   static constexpr double PART = 0.05; //!< CDVStepDown::LOST_PART
+   static constexpr unsigned int MIN_OVER = 3;
++  static constexpr double FAST_OVER = 1.5;
++  static constexpr double SKIP_OVER = 2.0;
+ 
+   //! How the pictures of a video are measured
+   enum class Measure
+@@ -227,6 +230,16 @@ public:
+     Restart();
+   }
+ 
++  //! Cap the starting filter (e.g. >4K video) without marking it forced.
++  void CapInitial(Filter filter)
++  {
++    if (!m_forced && static_cast<int>(m_filter) < static_cast<int>(filter))
++    {
++      m_filter = filter;
++      Restart();
++    }
++  }
++
+   Filter Current() const { return m_filter; }
+   //! Whether the edges are to be cleaned where the filter is LANCZOS3 (kept from one video to the next)
+   void WantEdges(bool wanted) { m_edgesWanted = wanted; }
+@@ -296,8 +309,10 @@ public:
+       // Allow for rounding in the full sum and the subtraction of its largest
+       // term. A tie must not be decided by rounding the shorter expression up.
+       constexpr double margin = 1.0 + 2 * WINDOW * std::numeric_limits<double>::epsilon();
+-      if (m_frames < WINDOW / 4 ||
+-          (m_frames - 1) * m_startMinMs <= margin * (WINDOW - 1) * periodMs)
++      const double earlyAvg = m_frames > 1 ? (m_sumMs - m_maxMs) / (m_frames - 1) : ms;
++      const bool severe = m_frames >= FAST_WINDOW && earlyAvg > FAST_OVER * m_periodMs;
++      if (!severe && (m_frames < WINDOW / 4 ||
++          (m_frames - 1) * m_startMinMs <= margin * (WINDOW - 1) * periodMs))
+         return false;
+     }
+ 
+@@ -311,10 +326,17 @@ public:
+     w.behind = m_over >= std::max(MIN_OVER, part);
+     const bool cannot = w.averageMs > m_periodMs;
+     m_last = w;
++    const bool severe = w.frames >= FAST_WINDOW && w.averageMs > FAST_OVER * m_periodMs;
+     m_frames = 0;
+     ++m_windows;
+     const bool down = cannot || (w.behind && m_behindBefore);
+     m_behindBefore = w.behind;
++    if (down && severe && w.averageMs > SKIP_OVER * m_periodMs)
++    {
++      m_filter = Filter::SITED;
++      Restart();
++      return true;
++    }
+     return Ended(down);
+   }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index a169ad4..0af0024 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -420,6 +420,8 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+ #endif
+   m_chroma.Start(CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoChromaStep,
+                  ChromaMeasure());
++  if (picture.iWidth > 4096 || picture.iHeight > 2304)
++    m_chroma.CapInitial(KODI::CHROMA::Filter::SITED);
+   m_chromaTold = false;
+   m_chromaTimed = 0;
+   m_chromaSumMs = 0;

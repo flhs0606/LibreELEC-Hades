@@ -8,7 +8,7 @@ PKG_SHA256="12cfbc208d6041304e9ea332faf4daba78d6e7336339674e2b71bcd4eaa47d7c"
 PKG_LICENSE="GPL-3.0-or-later"
 PKG_SITE="http://www.kodi.tv"
 PKG_URL="https://github.com/xbmc/xbmc/archive/${PKG_VERSION}.tar.gz"
-PKG_DEPENDS_TARGET="toolchain plymouth-lite hades-picture libplacebo JsonSchemaBuilder:host TexturePacker:host Python3 zlib systemd lzo pcre2 swig:host libass curl exiv2 fontconfig fribidi tinyxml tinyxml2 libjpeg-turbo freetype libcdio taglib libxml2 libxslt nlohmann-json sqlite ffmpeg crossguid libdvdnav libfmt libfstrcmp flatbuffers:host flatbuffers libudfread spdlog libxkbcommon libfvad"
+PKG_DEPENDS_TARGET="toolchain plymouth-lite hades-picture libplacebo JsonSchemaBuilder:host TexturePacker:host Python3 zlib systemd lzo pcre2 swig:host libass curl exiv2 fontconfig fribidi tinyxml tinyxml2 libjpeg-turbo freetype libcdio taglib libxml2 libxslt nlohmann-json sqlite ffmpeg crossguid libdvdnav libfmt libfstrcmp flatbuffers:host flatbuffers libudfread spdlog libxkbcommon libfvad onnxruntime pgs-ocr-model"
 PKG_DEPENDS_HOST="toolchain"
 # Hades: the test patterns of System > Picture calibration (settings: videoscreen.hadespatterns)
 PKG_DEPENDS_TARGET+=" hades-patterns"
@@ -169,7 +169,7 @@ configure_package() {
   # x86-4 is full at kodi-9999 (2.0); the series goes on in x86-5 from kodi-9001, applied after it.
   # x86-5 is full at kodi-9995 (3.0); the series goes on in x86-6 from kodi-9001, applied after it.
   if [ "${TARGET_ARCH}" = "x86_64" ]; then
-    PKG_PATCH_DIRS+=" x86-2 x86-3 x86-4 x86-5 x86-6"
+    PKG_PATCH_DIRS+=" x86-2 x86-3 x86-4 x86-5 x86-6 x86-fork"
   fi
 
   if [ "${KODI_OPTICAL_SUPPORT}" = yes ]; then
@@ -319,6 +319,7 @@ configure_package() {
                          -DENABLE_BLUETOOTH=OFF \
                          -DENABLE_LCMS2=ON \
                          -DENABLE_FVAD=ON \
+                         -DENABLE_ONNXRUNTIME=ON \
                          -DADDONS_CONFIGURE_AT_STARTUP=OFF \
                          -DPCRE2_USE_STATIC_LIBS=ON \
                          ${PKG_KODI_USE_LTO} \

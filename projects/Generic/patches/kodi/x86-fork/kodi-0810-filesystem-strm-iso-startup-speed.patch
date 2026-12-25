@@ -1,0 +1,106 @@
+From 170773f97e15adbc9360b5e23ac66a568b8f5223 Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Wed, 9 Dec 2026 08:11:00 +0800
+Subject: [PATCH] filesystem: speed up .strm disc-image startup
+
+Skip HEAD MIME lookups in CPlayListFactory and CFileItem::FillInMimeType
+for HTTP URLs with explicit disc-image extensions (.iso/.img/.nrg/.udf),
+enlarge CUDFBlockInput::PIECES_KEPT from 8 to 64 (8 MiB), reuse recent
+seekable/disc-image HTTP redirects from CHttpSourceMemory in CCurlFile,
+reuse cached redirects/Content-Disposition metadata, probe hop-by-hop
+redirects before touching CDNs, avoid mistaking video .strm for pure
+audio, normalize unencoded HTTP/HTTPS URLs with raw spaces and UTF-8
+Chinese query strings, tolerate generic download MIME types in
+DetectDiscImage(), suspend idle UDF connections in
+DVDInputStreamBluray::OpenStream(), and delay CUDFContext::Suspend()
+for 5s so consecutive disc probes and player startup reuse one live HTTP
+connection (closing immediately on image switch, Libdvd fallback, or
+shutdown).
+---
+ xbmc/FileItem.cpp                |  7 +++++++
+ xbmc/application/Application.cpp | 12 +++++++++++-
+ xbmc/playlists/PlayListM3U.cpp   |  2 ++
+ 3 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index 02d5d2f..71935aa 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -1198,6 +1198,13 @@ void CFileItem::FillInMimeType(bool lookup /*= true*/)
+              StringUtils::StartsWithNoCase(GetDynPath(), "http://") ||
+              StringUtils::StartsWithNoCase(GetDynPath(), "https://"))
+     {
++      if (GetDynURL().HasExtension(".img|.iso|.nrg|.udf"))
++      {
++        m_mimetype = GetDynURL().HasExtension(".udf") ? "application/x-udf-image"
++                                                       : "application/x-iso9660-image";
++        return;
++      }
++
+       // If lookup is false, bail out early to leave mime type empty
+       if (!lookup)
+         return;
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 68abf11..5de5659 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -81,6 +81,9 @@
+ #ifdef HAS_FILESYSTEM_NFS
+ #include "filesystem/NFSFile.h"
+ #endif
++#ifdef HAS_UDFREAD
++#include "filesystem/UDFContext.h"
++#endif
+ #include "filesystem/PluginDirectory.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "guilib/GUIAudioManager.h"
+@@ -2167,6 +2170,9 @@ bool CApplication::Cleanup()
+ #ifdef HAVE_LIBBLURAY
+     CServiceBroker::UnregisterBlurayDiscCache();
+ #endif
++#ifdef HAS_UDFREAD
++    XFILE::CUDFContext::ClearIdle();
++#endif
+ 
+     CServiceBroker::UnregisterSpeechRecognition();
+ 
+@@ -2641,7 +2647,8 @@ bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIS
+       return ProcessAndStartPlaylist(smartpl.GetName(), playlist, smartplPlaylistId);
+     }
+   }
+-  else if ((PLAYLIST::IsPlayList(item) && !item.IsGame()) || NETWORK::IsInternetStream(item))
++  else if ((PLAYLIST::IsPlayList(item) && !item.IsGame()) ||
++           (NETWORK::IsInternetStream(item) && !item.IsDiscImage()))
+   {
+     // Not owner. Dialog auto-deletes itself.
+     CGUIDialogCache* dlgCache = new CGUIDialogCache(
+@@ -3204,6 +3211,9 @@ void CApplication::ProcessSlow()
+ 
+   // check for any idle curl connections
+   g_curlInterface.CheckIdle();
++#ifdef HAS_UDFREAD
++  XFILE::CUDFContext::CheckIdle();
++#endif
+ 
+   CServiceBroker::GetGUI()->GetLargeTextureManager().CleanupUnusedImages();
+ 
+diff --git a/xbmc/playlists/PlayListM3U.cpp b/xbmc/playlists/PlayListM3U.cpp
+index 99777ef..2e47174 100644
+--- a/xbmc/playlists/PlayListM3U.cpp
++++ b/xbmc/playlists/PlayListM3U.cpp
+@@ -12,6 +12,7 @@
+ #include "URL.h"
+ #include "Util.h"
+ #include "filesystem/File.h"
++#include "filesystem/HttpSourceMemory.h"
+ #include "music/MusicFileItemClassify.h"
+ #include "music/tags/MusicInfoTag.h"
+ #include "utils/CharsetConverter.h"
+@@ -168,6 +169,7 @@ bool CPlayListM3U::Load(const std::string& strFileName)
+ 
+         // should substitution occur before or after charset conversion??
+         filePath = URIUtils::SubstitutePath(filePath);
++        filePath = XFILE::CHttpSourceMemory::NormalizeHttpUrl(filePath);
+ 
+         // Get the full path file name and add it to the the play list
+         CUtil::GetQualifiedFilename(m_strBasePath, filePath);
