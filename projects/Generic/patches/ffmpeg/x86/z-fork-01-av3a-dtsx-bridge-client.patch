@@ -1,0 +1,1383 @@
+From f6be4e65d7744c820105e911ac76ff2d891d6e61 Mon Sep 17 00:00:00 2001
+From: Hades <hades@localhost>
+Date: Fri, 18 Dec 2026 18:29:04 +0800
+Subject: [PATCH] ffmpeg: add Audio Vivid (av3a) and DTS:X Profile 2 bridge
+ client
+
+---
+ libavcodec/Makefile          |   3 +
+ libavcodec/allcodecs.c       |   2 +
+ libavcodec/av3a_dlopen_dec.c | 314 ++++++++++++++++++++++
+ libavcodec/av3a_parser.c     | 329 +++++++++++++++++++++++
+ libavcodec/codec_desc.c      |  14 +
+ libavcodec/codec_id.h        |   2 +
+ libavcodec/dtsx_p2_dec.c     | 507 +++++++++++++++++++++++++++++++++++
+ libavcodec/parsers.c         |   1 +
+ libavformat/demux.c          |  19 ++
+ libavformat/isom_tags.c      |   2 +
+ libavformat/matroska.c       |   2 +
+ libavformat/mov.c            |  19 ++
+ libavformat/mpegts.c         |   2 +
+ 13 files changed, 1216 insertions(+)
+ create mode 100644 libavcodec/av3a_dlopen_dec.c
+ create mode 100644 libavcodec/av3a_parser.c
+ create mode 100644 libavcodec/dtsx_p2_dec.c
+
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index cd82cf7..4d3910b 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -328,6 +328,8 @@ OBJS-$(CONFIG_CPIA_DECODER)            += cpia.o
+ OBJS-$(CONFIG_CRI_DECODER)             += cri.o
+ OBJS-$(CONFIG_CSCD_DECODER)            += cscd.o
+ OBJS-$(CONFIG_CYUV_DECODER)            += cyuv.o
++OBJS-$(CONFIG_DTSX_P2_DECODER)         += dtsx_p2_dec.o
++OBJS-$(CONFIG_AV3A_DECODER)            += av3a_dlopen_dec.o
+ OBJS-$(CONFIG_DCA_DECODER)             += dcadec.o dca.o dcadata.o dcahuff.o \
+                                           dca_core.o dca_exss.o dca_xll.o dca_lbr.o \
+                                           dcadsp.o dcadct.o dca_sample_rate_tab.o \
+@@ -1269,6 +1271,7 @@ OBJS-$(CONFIG_BMP_PARSER)              += bmp_parser.o
+ OBJS-$(CONFIG_CAVSVIDEO_PARSER)        += cavs_parser.o
+ OBJS-$(CONFIG_COOK_PARSER)             += cook_parser.o
+ OBJS-$(CONFIG_CRI_PARSER)              += cri_parser.o
++OBJS-$(CONFIG_AV3A_PARSER)             += av3a_parser.o
+ OBJS-$(CONFIG_DCA_PARSER)              += dca_parser.o dca_exss.o dca.o \
+                                           dca_sample_rate_tab.o
+ OBJS-$(CONFIG_DIRAC_PARSER)            += dirac_parser.o
+diff --git a/libavcodec/allcodecs.c b/libavcodec/allcodecs.c
+index 8963831..9e9f855 100644
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -458,6 +458,8 @@ extern const FFCodec ff_bonk_decoder;
+ extern const FFCodec ff_cook_decoder;
+ extern const FFCodec ff_dca_encoder;
+ extern const FFCodec ff_dca_decoder;
++extern const FFCodec ff_av3a_decoder;
++extern const FFCodec ff_dtsx_p2_decoder;
+ extern const FFCodec ff_dfpwm_encoder;
+ extern const FFCodec ff_dfpwm_decoder;
+ extern const FFCodec ff_dolby_e_decoder;
+diff --git a/libavcodec/av3a_dlopen_dec.c b/libavcodec/av3a_dlopen_dec.c
+new file mode 100644
+index 0000000..25009ad
+--- /dev/null
++++ b/libavcodec/av3a_dlopen_dec.c
+@@ -0,0 +1,314 @@
++/*
++ * Audio Vivid (AVS3-P3 / T/UWA 009.2) decoder loading libavs3a at runtime
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <stdint.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "libavutil/channel_layout.h"
++#include "libavutil/common.h"
++#include "libavutil/samplefmt.h"
++#include "avcodec.h"
++#include "codec_id.h"
++#include "codec_internal.h"
++#include "decode.h"
++
++#define AVS3A_MAX_OUT_CHANNELS  16
++#define AVS3A_MAX_FRAME_SAMPLES 2048
++
++typedef enum Avs3aOutputLayout {
++    AVS3A_LAYOUT_UNKNOWN = 0,
++    AVS3A_LAYOUT_MONO    = 1,
++    AVS3A_LAYOUT_STEREO  = 2,
++    AVS3A_LAYOUT_4_0     = 3,
++    AVS3A_LAYOUT_5_1     = 4,
++    AVS3A_LAYOUT_7_1     = 5,
++    AVS3A_LAYOUT_5_1_2   = 6,
++    AVS3A_LAYOUT_5_1_4   = 7,
++    AVS3A_LAYOUT_7_1_2   = 8,
++    AVS3A_LAYOUT_7_1_4   = 9,
++} Avs3aOutputLayout;
++
++typedef struct Avs3aFrameInfo {
++    int sample_rate;
++    int channels;
++    int nb_samples;
++    int bit_depth;
++    int bitrate;
++    int has_objects;
++    int num_objects;
++    int has_height;
++    Avs3aOutputLayout layout;
++} Avs3aFrameInfo;
++
++typedef struct Avs3aDecoderContext Avs3aDecoderContext;
++
++typedef struct AV3AApi {
++    Avs3aDecoderContext *(*decoder_create)(const char *model_path);
++    void (*decoder_destroy)(Avs3aDecoderContext *ctx);
++    void (*decoder_flush)(Avs3aDecoderContext *ctx);
++    int (*probe_frame_header)(const uint8_t *buf, int buf_size, Avs3aFrameInfo *info);
++    int (*decoder_decode_frame)(Avs3aDecoderContext *ctx,
++                                const uint8_t *pkt_data,
++                                int pkt_size,
++                                float *const *out_planes,
++                                int max_planes,
++                                int max_samples,
++                                Avs3aFrameInfo *out_info);
++} AV3AApi;
++
++typedef struct AV3ADecodeContext {
++    void *dl_handle;
++    AV3AApi api;
++    Avs3aDecoderContext *dec;
++} AV3ADecodeContext;
++
++static const char *const kAvs3aLibraryPaths[] = {
++    "/storage/.kodi/addons/service.multimedia.dtsx-bridge/lib/libavs3a.so",
++    "/storage/.config/avs3a/libavs3a.so",
++};
++
++static const char *const kAvs3aModelPaths[] = {
++    "/storage/.kodi/addons/service.multimedia.dtsx-bridge/share/avs3a/model.bin",
++    "/storage/.config/avs3a/model.bin",
++};
++
++static const char *find_existing_model(void)
++{
++    int i;
++
++    for (i = 0; i < FF_ARRAY_ELEMS(kAvs3aModelPaths); i++) {
++        if (access(kAvs3aModelPaths[i], R_OK) == 0)
++            return kAvs3aModelPaths[i];
++    }
++    return NULL;
++}
++
++static int load_api(AV3ADecodeContext *s, const char *path)
++{
++    void *handle = dlopen(path, RTLD_LOCAL | RTLD_NOW);
++    void *sym;
++    const char *missing = NULL;
++
++    if (!handle)
++        return -1;
++
++    memset(&s->api, 0, sizeof(s->api));
++
++    sym = dlsym(handle, "avs3a_decoder_create");
++    if (!sym) { missing = "avs3a_decoder_create"; goto fail; }
++    memcpy(&s->api.decoder_create, &sym, sizeof(sym));
++
++    sym = dlsym(handle, "avs3a_decoder_destroy");
++    if (!sym) { missing = "avs3a_decoder_destroy"; goto fail; }
++    memcpy(&s->api.decoder_destroy, &sym, sizeof(sym));
++
++    sym = dlsym(handle, "avs3a_decoder_flush");
++    if (!sym) { missing = "avs3a_decoder_flush"; goto fail; }
++    memcpy(&s->api.decoder_flush, &sym, sizeof(sym));
++
++    sym = dlsym(handle, "avs3a_probe_frame_header");
++    if (!sym) { missing = "avs3a_probe_frame_header"; goto fail; }
++    memcpy(&s->api.probe_frame_header, &sym, sizeof(sym));
++
++    sym = dlsym(handle, "avs3a_decoder_decode_frame");
++    if (!sym) { missing = "avs3a_decoder_decode_frame"; goto fail; }
++    memcpy(&s->api.decoder_decode_frame, &sym, sizeof(sym));
++
++    s->dl_handle = handle;
++    return 0;
++
++fail:
++    av_log(NULL, AV_LOG_DEBUG, "libavs3a at %s has no symbol %s\n", path, missing);
++    dlclose(handle);
++    return -1;
++}
++
++static void av3a_apply_layout(AVChannelLayout *dst, Avs3aOutputLayout layout, int channels)
++{
++    av_channel_layout_uninit(dst);
++    switch (layout) {
++    case AVS3A_LAYOUT_MONO:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
++        break;
++    case AVS3A_LAYOUT_STEREO:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
++        break;
++    case AVS3A_LAYOUT_4_0:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_QUAD;
++        break;
++    case AVS3A_LAYOUT_5_1:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_5POINT1_BACK;
++        break;
++    case AVS3A_LAYOUT_7_1:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_7POINT1;
++        break;
++    case AVS3A_LAYOUT_5_1_2:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_5POINT1POINT2;
++        break;
++    case AVS3A_LAYOUT_5_1_4:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_5POINT1POINT4;
++        break;
++    case AVS3A_LAYOUT_7_1_2:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_7POINT1POINT2;
++        break;
++    case AVS3A_LAYOUT_7_1_4:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_7POINT1POINT4;
++        break;
++    default:
++        av_channel_layout_default(dst, channels > 0 ? channels : 2);
++        break;
++    }
++}
++
++static av_cold int av3a_decode_init(AVCodecContext *avctx)
++{
++    AV3ADecodeContext *s = avctx->priv_data;
++    const char *model;
++
++    s->dl_handle = NULL;
++    s->dec = NULL;
++    memset(&s->api, 0, sizeof(s->api));
++
++    for (int i = 0; i < FF_ARRAY_ELEMS(kAvs3aLibraryPaths); i++) {
++        if (load_api(s, kAvs3aLibraryPaths[i]) == 0)
++            break;
++    }
++    if (!s->dl_handle) {
++        av_log(avctx, AV_LOG_WARNING,
++               "Audio Vivid decoder unavailable: place libavs3a.so in "
++               "/storage/.kodi/addons/service.multimedia.dtsx-bridge/lib/ or "
++               "/storage/.config/avs3a/\n");
++        return AVERROR(ENOSYS);
++    }
++
++    model = find_existing_model();
++    s->dec = s->api.decoder_create(model);
++    if (!s->dec) {
++        av_log(avctx, AV_LOG_WARNING,
++               "libavs3a failed to create the Audio Vivid decoder (model: %s)\n",
++               model ? model : "default");
++        dlclose(s->dl_handle);
++        s->dl_handle = NULL;
++        memset(&s->api, 0, sizeof(s->api));
++        return AVERROR(ENOSYS);
++    }
++
++    avctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
++    if (avctx->sample_rate <= 0)
++        avctx->sample_rate = 48000;
++    return 0;
++}
++
++static int av3a_decode_frame(AVCodecContext *avctx, AVFrame *frame,
++                             int *got_frame_ptr, AVPacket *avpkt)
++{
++    AV3ADecodeContext *s = avctx->priv_data;
++    Avs3aFrameInfo probe = { 0 };
++    Avs3aFrameInfo out_info = { 0 };
++    float *planes[AVS3A_MAX_OUT_CHANNELS] = { 0 };
++    int sample_rate, channels, nb_samples, frame_bytes, consumed, ret;
++
++    if (!avpkt->data || avpkt->size < 7)
++        return AVERROR_INVALIDDATA;
++
++    frame_bytes = s->api.probe_frame_header(avpkt->data, avpkt->size, &probe);
++    if (frame_bytes <= 0 || frame_bytes > avpkt->size)
++        return AVERROR_INVALIDDATA;
++
++    sample_rate = probe.sample_rate > 0 ? probe.sample_rate : avctx->sample_rate;
++    if (sample_rate <= 0)
++        sample_rate = 48000;
++    channels = probe.channels > 0 ? probe.channels : 2;
++    if (channels > AVS3A_MAX_OUT_CHANNELS)
++        return AVERROR_INVALIDDATA;
++    nb_samples = probe.nb_samples > 0 ? probe.nb_samples : 1024;
++    if (nb_samples > AVS3A_MAX_FRAME_SAMPLES)
++        return AVERROR_INVALIDDATA;
++
++    avctx->sample_rate = sample_rate;
++    avctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
++    if (probe.bitrate > 0)
++        avctx->bit_rate = probe.bitrate;
++    av3a_apply_layout(&avctx->ch_layout, probe.layout, channels);
++
++    frame->nb_samples = nb_samples;
++    frame->sample_rate = sample_rate;
++    frame->format = AV_SAMPLE_FMT_FLTP;
++
++    ret = ff_get_buffer(avctx, frame, 0);
++    if (ret < 0)
++        return ret;
++
++    for (int c = 0; c < channels; c++)
++        planes[c] = (float *)frame->extended_data[c];
++
++    consumed = s->api.decoder_decode_frame(s->dec, avpkt->data, frame_bytes, planes,
++                                           channels, nb_samples, &out_info);
++    if (consumed <= 0)
++        return AVERROR_INVALIDDATA;
++
++    if (out_info.channels > 0 && out_info.channels != channels)
++        av_log(avctx, AV_LOG_WARNING,
++               "libavs3a decoded %d channels, header declared %d\n",
++               out_info.channels, channels);
++
++    *got_frame_ptr = 1;
++    return consumed;
++}
++
++static av_cold void av3a_decode_flush(AVCodecContext *avctx)
++{
++    AV3ADecodeContext *s = avctx->priv_data;
++
++    if (s->dec && s->api.decoder_flush)
++        s->api.decoder_flush(s->dec);
++}
++
++static av_cold int av3a_decode_close(AVCodecContext *avctx)
++{
++    AV3ADecodeContext *s = avctx->priv_data;
++
++    if (s->dec && s->api.decoder_destroy) {
++        s->api.decoder_destroy(s->dec);
++        s->dec = NULL;
++    }
++    if (s->dl_handle) {
++        dlclose(s->dl_handle);
++        s->dl_handle = NULL;
++    }
++    memset(&s->api, 0, sizeof(s->api));
++    return 0;
++}
++
++const FFCodec ff_av3a_decoder = {
++    .p.name         = "av3a",
++    CODEC_LONG_NAME("Audio Vivid (AVS3-P3 3D Audio)"),
++    .p.type         = AVMEDIA_TYPE_AUDIO,
++    .p.id           = AV_CODEC_ID_AV3A,
++    .priv_data_size = sizeof(AV3ADecodeContext),
++    .init           = av3a_decode_init,
++    .close          = av3a_decode_close,
++    .flush          = av3a_decode_flush,
++    FF_CODEC_DECODE_CB(av3a_decode_frame),
++    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_CHANNEL_CONF,
++};
+diff --git a/libavcodec/av3a_parser.c b/libavcodec/av3a_parser.c
+new file mode 100644
+index 0000000..a5ae94d
+--- /dev/null
++++ b/libavcodec/av3a_parser.c
+@@ -0,0 +1,329 @@
++/*
++ * Audio Vivid (AVS3-P3 / T/UWA 009.2) AATF parser
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <stdint.h>
++
++#include "libavutil/channel_layout.h"
++#include "libavutil/common.h"
++#include "avcodec.h"
++#include "codec_id.h"
++#include "get_bits.h"
++#include "parser.h"
++#include "parser_internal.h"
++
++#define AV3A_HEADER_BYTES      9
++#define AV3A_MAX_FRAME_BYTES   16384
++#define AV3A_MIN_PAYLOAD_BYTES 16
++#define AV3A_MAX_TOTAL_BITRATE 20000000
++
++static const int32_t av3a_sample_rates[9] = {
++    192000, 96000, 48000, 44100, 32000, 24000, 22050, 16000, 8000
++};
++
++static const int32_t av3a_bitrate_tab[14][16] = {
++    { 16000, 32000, 44000, 56000, 64000, 72000, 80000, 96000, 128000, 144000, 164000, 192000 },
++    { 24000, 32000, 48000, 64000, 80000, 96000, 128000, 144000, 192000, 256000, 320000 },
++    { 192000, 256000, 320000, 384000, 448000, 512000, 640000, 720000, 144000, 96000, 128000, 160000 },
++    { 192000, 480000, 256000, 384000, 576000, 640000, 128000, 160000 },
++    { 0 },
++    { 0 },
++    { 48000, 96000, 128000, 192000, 256000 },
++    { 152000, 320000, 480000, 576000 },
++    { 176000, 384000, 576000, 704000, 256000, 448000 },
++    { 216000, 480000, 576000, 384000, 768000 },
++    { 240000, 608000, 384000, 512000, 832000 },
++    { 48000, 96000, 128000, 192000, 256000 },
++    { 192000, 256000, 320000, 384000, 480000, 512000, 640000 },
++    { 256000, 320000, 384000, 512000, 640000, 896000 },
++};
++
++static const int av3a_mc_channels[11] = {
++    1, 2, 6, 8, 12, 24, 4, 8, 10, 10, 12
++};
++
++typedef struct AV3AHeader {
++    int sample_rate;
++    int channels;
++    int nb_samples;
++    int frame_bytes;
++    int64_t bit_rate;
++} AV3AHeader;
++
++typedef struct AV3AParseContext {
++    ParseContext pc;
++} AV3AParseContext;
++
++static int av3a_parse_header(const uint8_t *buf, AV3AHeader *info)
++{
++    GetBitContext gb;
++    int coding_profile, fs_idx, fs, out_ch = 2, hdr_bits = 56;
++    int64_t total_br = 0;
++    uint64_t total_bits, payload_bytes;
++    int hdr_bytes, frame_bytes;
++
++    if (init_get_bits8(&gb, buf, AV3A_HEADER_BYTES) < 0)
++        return -1;
++    if (get_bits(&gb, 12) != 0xFFFu)
++        return -1;
++    if (get_bits(&gb, 4) != 2u)
++        return -1;
++    if (get_bits1(&gb) != 0u)
++        return -1;
++    if (get_bits(&gb, 3) > 2u)
++        return -1;
++
++    coding_profile = get_bits(&gb, 3);
++    fs_idx = get_bits(&gb, 4);
++    if (fs_idx >= FF_ARRAY_ELEMS(av3a_sample_rates))
++        return -1;
++    fs = av3a_sample_rates[fs_idx];
++    if (fs <= 0)
++        return -1;
++    skip_bits(&gb, 8);
++
++    if (coding_profile == 0) {
++        int ch_idx = get_bits(&gb, 7);
++        int br_idx;
++
++        if (ch_idx < 0 || ch_idx > 10 || ch_idx == 4 || ch_idx == 5)
++            return -1;
++        skip_bits(&gb, 2);
++        br_idx = get_bits(&gb, 4);
++        skip_bits(&gb, 8);
++        total_br = av3a_bitrate_tab[ch_idx][br_idx];
++        if (total_br <= 0)
++            return -1;
++        out_ch = av3a_mc_channels[ch_idx];
++        hdr_bits = 56;
++    } else if (coding_profile == 1) {
++        unsigned bed_type = get_bits(&gb, 2);
++
++        if (bed_type == 0u) {
++            int num_objs = (int)get_bits(&gb, 7) + 1;
++            int br_idx = get_bits(&gb, 4);
++            int obj_br;
++
++            skip_bits(&gb, 2 + 8);
++            obj_br = av3a_bitrate_tab[0][br_idx];
++            if (obj_br <= 0 || num_objs > 16)
++                return -1;
++            total_br = (int64_t)obj_br * num_objs;
++            out_ch = 10;
++            hdr_bits = 64;
++        } else if (bed_type == 1u) {
++            int ch_idx = get_bits(&gb, 7);
++            int bed_br_idx, num_objs, obj_br_idx, bed_br, obj_br;
++
++            if (ch_idx < 1 || ch_idx > 10 || ch_idx == 4 || ch_idx == 5)
++                return -1;
++            bed_br_idx = get_bits(&gb, 4);
++            num_objs = (int)get_bits(&gb, 7) + 1;
++            obj_br_idx = get_bits(&gb, 4);
++            skip_bits(&gb, 2 + 8);
++            bed_br = av3a_bitrate_tab[ch_idx][bed_br_idx];
++            obj_br = av3a_bitrate_tab[0][obj_br_idx];
++            if (bed_br <= 0 || obj_br <= 0 || num_objs > 16)
++                return -1;
++            total_br = bed_br + (int64_t)obj_br * num_objs;
++            out_ch = (ch_idx == 3 || ch_idx == 9 || ch_idx == 10) ? 12 : 10;
++            hdr_bits = 72;
++        } else {
++            return -1;
++        }
++    } else if (coding_profile == 2) {
++        int hoa_order = (int)get_bits(&gb, 4) + 1;
++        int br_idx, tab_idx;
++
++        if (hoa_order < 1 || hoa_order > 4)
++            return -1;
++        skip_bits(&gb, 2);
++        br_idx = get_bits(&gb, 4);
++        skip_bits(&gb, 8);
++        tab_idx = 11 + (hoa_order - 1);
++        if (tab_idx > 13)
++            tab_idx = 13;
++        total_br = av3a_bitrate_tab[tab_idx][br_idx];
++        if (total_br <= 0)
++            return -1;
++        out_ch = 10;
++        hdr_bits = 56;
++    } else {
++        return -1;
++    }
++
++    if (total_br <= 0 || total_br > AV3A_MAX_TOTAL_BITRATE || out_ch <= 0 ||
++        out_ch > 16)
++        return -1;
++
++    total_bits = (uint64_t)total_br * 1024u / (uint64_t)fs;
++    if (total_bits <= (uint64_t)hdr_bits)
++        return -1;
++    payload_bytes = (total_bits - (uint64_t)hdr_bits + 7u) / 8u;
++    if (payload_bytes < AV3A_MIN_PAYLOAD_BYTES)
++        return -1;
++    hdr_bytes = (hdr_bits + 7) / 8;
++    if (payload_bytes > (uint64_t)(AV3A_MAX_FRAME_BYTES - hdr_bytes))
++        return -1;
++    frame_bytes = hdr_bytes + (int)payload_bytes;
++    if (frame_bytes < AV3A_HEADER_BYTES || frame_bytes > AV3A_MAX_FRAME_BYTES)
++        return -1;
++
++    if (info) {
++        info->sample_rate = fs;
++        info->channels = out_ch;
++        info->nb_samples = 1024;
++        info->frame_bytes = frame_bytes;
++        info->bit_rate = total_br;
++    }
++    return frame_bytes;
++}
++
++static inline uint8_t av3a_combined_byte(const ParseContext *pc, const uint8_t *buf, int idx)
++{
++    return idx < pc->index ? pc->buffer[idx] : buf[idx - pc->index];
++}
++
++/*
++ * Find the end of the frame starting in the buffer made of the parser's pending bytes
++ * followed by the current input.  Returns the number of bytes to take from the current
++ * input to complete the frame, END_NOT_FOUND while more data is needed, or sets skip to
++ * the number of leading bytes to discard from the combined frame (before the sync).
++ */
++static int av3a_find_frame_end(AV3AParseContext *ctx, const uint8_t *buf, int buf_size,
++                               int *skip)
++{
++    ParseContext *pc = &ctx->pc;
++    const int total = pc->index + buf_size;
++    int p = 0;
++
++    *skip = 0;
++    if (buf_size == 0)
++        return END_NOT_FOUND;
++
++    while (p + AV3A_HEADER_BYTES <= total) {
++        if (av3a_combined_byte(pc, buf, p) == 0xFF &&
++            av3a_combined_byte(pc, buf, p + 1) == 0xF2) {
++            uint8_t hdr[AV3A_HEADER_BYTES];
++            AV3AHeader info;
++            int i, frame_end, remain;
++            int ok = 1;
++
++            for (i = 0; i < AV3A_HEADER_BYTES; i++)
++                hdr[i] = av3a_combined_byte(pc, buf, p + i);
++
++            if (av3a_parse_header(hdr, &info) > 0) {
++                frame_end = p + info.frame_bytes;
++                if (frame_end > total)
++                    return END_NOT_FOUND;
++
++                /* Check the next frame's header when enough of it is present, so that a
++                 * stray 0xFFF2 in payload data is not mistaken for the start of a frame. */
++                remain = total - frame_end;
++                if (remain >= AV3A_HEADER_BYTES) {
++                    uint8_t next_hdr[AV3A_HEADER_BYTES];
++                    for (i = 0; i < AV3A_HEADER_BYTES; i++)
++                        next_hdr[i] = av3a_combined_byte(pc, buf, frame_end + i);
++                    if (av3a_parse_header(next_hdr, NULL) < 0)
++                        ok = 0;
++                } else if (remain >= 2) {
++                    if (av3a_combined_byte(pc, buf, frame_end) != 0xFF ||
++                        av3a_combined_byte(pc, buf, frame_end + 1) != 0xF2)
++                        ok = 0;
++                }
++
++                if (ok) {
++                    *skip = p;
++                    return frame_end - pc->index;
++                }
++            }
++        }
++        p++;
++    }
++
++    return END_NOT_FOUND;
++}
++
++static int av3a_parse(AVCodecParserContext *s1, AVCodecContext *avctx,
++                      const uint8_t **poutbuf, int *poutbuf_size,
++                      const uint8_t *buf, int buf_size)
++{
++    AV3AParseContext *ctx = s1->priv_data;
++    ParseContext *pc = &ctx->pc;
++    AV3AHeader info;
++    const int in_size = buf_size;
++    int next, skip = 0;
++
++    if (s1->flags & PARSER_FLAG_COMPLETE_FRAMES) {
++        next = in_size;
++    } else if (in_size == 0) {
++        next = END_NOT_FOUND;
++        if (ff_combine_frame(pc, next, &buf, &buf_size) < 0) {
++            *poutbuf = NULL;
++            *poutbuf_size = 0;
++            return 0;
++        }
++        next = 0;
++        if (buf_size <= 0) {
++            *poutbuf = NULL;
++            *poutbuf_size = 0;
++            return 0;
++        }
++    } else {
++        next = av3a_find_frame_end(ctx, buf, in_size, &skip);
++        if (ff_combine_frame(pc, next, &buf, &buf_size) < 0) {
++            *poutbuf = NULL;
++            *poutbuf_size = 0;
++            return in_size;
++        }
++        if (skip > 0) {
++            if (skip >= buf_size) {
++                *poutbuf = NULL;
++                *poutbuf_size = 0;
++                return in_size;
++            }
++            buf += skip;
++            buf_size -= skip;
++        }
++        if (next < 0)
++            next = 0;
++    }
++
++    if (buf && buf_size >= AV3A_HEADER_BYTES && av3a_parse_header(buf, &info) > 0) {
++        avctx->sample_rate = info.sample_rate;
++        avctx->bit_rate = info.bit_rate;
++        avctx->frame_size = info.nb_samples;
++        s1->duration = info.nb_samples;
++        if (avctx->ch_layout.nb_channels <= 0 && info.channels > 0) {
++            av_channel_layout_uninit(&avctx->ch_layout);
++            av_channel_layout_default(&avctx->ch_layout, info.channels);
++        }
++    }
++
++    *poutbuf = buf;
++    *poutbuf_size = buf_size;
++    return next;
++}
++
++const FFCodecParser ff_av3a_parser = {
++    PARSER_CODEC_LIST(AV_CODEC_ID_AV3A),
++    .priv_data_size = sizeof(AV3AParseContext),
++    .parse          = av3a_parse,
++    .close          = ff_parse_close,
++};
+diff --git a/libavcodec/codec_desc.c b/libavcodec/codec_desc.c
+index 733317f..11b7e4a 100644
+--- a/libavcodec/codec_desc.c
++++ b/libavcodec/codec_desc.c
+@@ -3603,6 +3603,20 @@ static const AVCodecDescriptor codec_descriptors[] = {
+         .long_name = NULL_IF_CONFIG_SMALL("Apple Positional Audio Codec"),
+         .props     = AV_CODEC_PROP_LOSSY,
+     },
++    {
++        .id        = AV_CODEC_ID_AV3A,
++        .type      = AVMEDIA_TYPE_AUDIO,
++        .name      = "av3a",
++        .long_name = NULL_IF_CONFIG_SMALL("Audio Vivid (AVS3-P3 3D Audio)"),
++        .props     = AV_CODEC_PROP_LOSSY,
++    },
++    {
++        .id        = AV_CODEC_ID_DTSX_P2,
++        .type      = AVMEDIA_TYPE_AUDIO,
++        .name      = "dtsx_p2",
++        .long_name = NULL_IF_CONFIG_SMALL("DTS:X Profile 2 (DTS-UHD)"),
++        .props     = AV_CODEC_PROP_LOSSY,
++    },
+ 
+     /* subtitle codecs */
+     {
+diff --git a/libavcodec/codec_id.h b/libavcodec/codec_id.h
+index a4e8e30..153fe1c 100644
+--- a/libavcodec/codec_id.h
++++ b/libavcodec/codec_id.h
+@@ -565,6 +565,8 @@ enum AVCodecID {
+     AV_CODEC_ID_G728,
+     AV_CODEC_ID_AHX,
+     AV_CODEC_ID_APPLE_APAC,
++    AV_CODEC_ID_AV3A,
++    AV_CODEC_ID_DTSX_P2,
+ 
+     /* subtitle codecs */
+     AV_CODEC_ID_FIRST_SUBTITLE = 0x17000,          ///< A dummy ID pointing at the start of subtitle codecs.
+diff --git a/libavcodec/dtsx_p2_dec.c b/libavcodec/dtsx_p2_dec.c
+new file mode 100644
+index 0000000..10272f4
+--- /dev/null
++++ b/libavcodec/dtsx_p2_dec.c
+@@ -0,0 +1,507 @@
++/*
++ * DTS:X Profile 2 (DTS-UHD) shared-memory bridge decoder
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#define _GNU_SOURCE
++
++#include <errno.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "libavutil/channel_layout.h"
++#include "libavutil/common.h"
++#include "libavutil/samplefmt.h"
++#include "avcodec.h"
++#include "codec_id.h"
++#include "codec_internal.h"
++#include "decode.h"
++
++struct DtsxBridgeShm;
++
++struct DtsxP2DecodeContext {
++#if defined(__linux__)
++    struct DtsxBridgeShm *shm;
++    uint32_t generation;
++    uint32_t request_seq;
++#else
++    int dummy;
++#endif
++};
++typedef struct DtsxP2DecodeContext DtsxP2DecodeContext;
++
++#if defined(__linux__)
++#include <fcntl.h>
++#include <linux/futex.h>
++#include <semaphore.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <unistd.h>
++
++#define DTSX_SHM_NAME          "/dtsx_bridge"
++#define DTSX_SHM_MAGIC         0x44545832u
++#define DTSX_SHM_ABI_VERSION   2u
++
++#define DTSX_CAP_DECODER_P2    (1u << 0)
++#define DTSX_CAP_XCODER_XLL    (1u << 1)
++
++#define DTSX_CMD_NONE          0u
++#define DTSX_CMD_PROCESS       1u
++#define DTSX_CMD_RESET         2u
++#define DTSX_CMD_SHUTDOWN      99u
++
++#define DTSX_MAX_PACKET_BYTES  65536u
++#define DTSX_MAX_XLL_BYTES     65536u
++#define DTSX_MAX_DEC_CHANNELS  16u
++#define DTSX_MAX_DEC_SAMPLES   2048u
++#define DTSX_MAX_ENC_PLANES    31u
++#define DTSX_MAX_ENC_SAMPLES   1024u
++
++#define DTSX_LOCK_TIMEOUT_MS   500
++#define DTSX_REQUEST_TIMEOUT_MS 1500
++#define DTSX_RESET_TIMEOUT_MS  500
++#define DTSX_LOG_INTERVAL_MS   5000
++
++typedef union DtsxAlignedSem {
++    sem_t   sem;
++    uint8_t pad[64];
++} __attribute__((aligned(64))) DtsxAlignedSem;
++
++typedef struct DtsxDecChannel {
++    DtsxAlignedSem    sem_req;
++    DtsxAlignedSem    sem_resp;
++    volatile uint32_t client_lock;
++    volatile uint32_t cmd;
++    volatile int32_t  status;
++    uint32_t          in_bytes;
++    uint32_t          out_sample_rate;
++    uint32_t          out_channels;
++    uint32_t          out_samples;
++    uint32_t          out_spkr_mask;
++    uint32_t          request_seq;
++    uint32_t          response_seq;
++    uint32_t          generation;
++    uint32_t          timeout_ms;
++    uint32_t          status_ms;
++    uint32_t          reserved[3];
++    uint8_t           in_data[DTSX_MAX_PACKET_BYTES];
++    int16_t           out_pcm[DTSX_MAX_DEC_CHANNELS][DTSX_MAX_DEC_SAMPLES];
++} __attribute__((aligned(64))) DtsxDecChannel;
++
++typedef struct DtsxEncChannel {
++    DtsxAlignedSem    sem_req;
++    DtsxAlignedSem    sem_resp;
++    volatile uint32_t client_lock;
++    volatile uint32_t cmd;
++    volatile int32_t  status;
++    uint32_t          bit_width;
++    uint32_t          sample_rate;
++    uint32_t          spkr_mask;
++    uint32_t          num_channels;
++    uint32_t          num_samples;
++    uint32_t          out_total_bytes;
++    uint32_t          out_sub_sizes[2];
++    uint32_t          request_seq;
++    uint32_t          response_seq;
++    uint32_t          generation;
++    uint32_t          status_ms;
++    uint32_t          timeout_ms;
++    int32_t           in_pcm_planes[DTSX_MAX_ENC_PLANES][DTSX_MAX_ENC_SAMPLES];
++    uint8_t           out_xll[DTSX_MAX_XLL_BYTES];
++} __attribute__((aligned(64))) DtsxEncChannel;
++
++typedef struct DtsxBridgeShm {
++    uint32_t          magic;
++    uint32_t          abi_version;
++    volatile uint32_t worker_ready;
++    volatile int32_t  worker_error;
++    uint32_t          worker_pid;
++    uint32_t          capabilities;
++    uint32_t          generation;
++    uint32_t          heartbeat_ms;
++    uint32_t          status_ms;
++    uint32_t          request_seq;
++    uint32_t          response_seq;
++    uint8_t           reserved_hdr[20];
++    DtsxDecChannel    dec;
++    DtsxEncChannel    enc;
++} __attribute__((aligned(64))) DtsxBridgeShm;
++
++_Static_assert(sizeof(DtsxAlignedSem) == 64, "DtsxAlignedSem size mismatch");
++_Static_assert(offsetof(DtsxDecChannel, in_data) == 192, "DtsxDecChannel in_data offset mismatch");
++_Static_assert(offsetof(DtsxDecChannel, out_pcm) == 65728, "DtsxDecChannel out_pcm offset mismatch");
++_Static_assert(sizeof(DtsxDecChannel) == 131264, "DtsxDecChannel size mismatch");
++_Static_assert(offsetof(DtsxEncChannel, in_pcm_planes) == 192, "DtsxEncChannel planes offset mismatch");
++_Static_assert(offsetof(DtsxEncChannel, out_xll) == 127168, "DtsxEncChannel out_xll offset mismatch");
++_Static_assert(sizeof(DtsxEncChannel) == 192704, "DtsxEncChannel size mismatch");
++_Static_assert(offsetof(DtsxBridgeShm, dec) == 64, "DtsxBridgeShm dec offset mismatch");
++_Static_assert(offsetof(DtsxBridgeShm, enc) == 131328, "DtsxBridgeShm enc offset mismatch");
++_Static_assert(sizeof(DtsxBridgeShm) == 324032, "DtsxBridgeShm size mismatch");
++
++static int64_t dtsx_now_ms(clockid_t clock_id)
++{
++    struct timespec ts;
++    if (clock_gettime(clock_id, &ts) != 0)
++        return 0;
++    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static int64_t g_last_probe_log_ms;
++
++static void dtsx_log_unavailable(AVCodecContext *avctx, const char *reason)
++{
++    int64_t now = dtsx_now_ms(CLOCK_MONOTONIC);
++
++    if (g_last_probe_log_ms != 0 && now - g_last_probe_log_ms < DTSX_LOG_INTERVAL_MS)
++        return;
++    g_last_probe_log_ms = now;
++    av_log(avctx, AV_LOG_WARNING,
++           "DTS:X Profile 2 bridge unavailable (%s): start service.multimedia.dtsx-bridge "
++           "with libHwAudio_dtsx.so in /storage/.config/dtsx/\n", reason);
++}
++
++static int dtsx_lock_timeout(volatile uint32_t *lock, int timeout_ms)
++{
++    uint32_t c = 0;
++    int64_t deadline;
++
++    if (__atomic_compare_exchange_n(lock, &c, 1u, 0, __ATOMIC_ACQUIRE,
++                                    __ATOMIC_RELAXED))
++        return 0;
++    if (c != 2u)
++        c = __atomic_exchange_n(lock, 2u, __ATOMIC_ACQUIRE);
++
++    deadline = dtsx_now_ms(CLOCK_MONOTONIC) + timeout_ms;
++    while (c != 0u) {
++        int64_t left = deadline - dtsx_now_ms(CLOCK_MONOTONIC);
++        struct timespec rel;
++
++        if (left <= 0)
++            return AVERROR(ETIMEDOUT);
++        rel.tv_sec = left / 1000;
++        rel.tv_nsec = (left % 1000) * 1000000L;
++        syscall(SYS_futex, (uint32_t *)lock, FUTEX_WAIT, 2u, &rel, NULL, 0);
++        c = __atomic_exchange_n(lock, 2u, __ATOMIC_ACQUIRE);
++    }
++    return 0;
++}
++
++static void dtsx_unlock(volatile uint32_t *lock)
++{
++    if (__atomic_fetch_sub(lock, 1u, __ATOMIC_RELEASE) != 1u) {
++        __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
++        syscall(SYS_futex, (uint32_t *)lock, FUTEX_WAKE, 1, NULL, NULL, 0);
++    }
++}
++
++static int dtsx_sem_wait_ms(sem_t *sem, int timeout_ms)
++{
++    struct timespec ts;
++
++    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
++        return AVERROR(errno);
++    ts.tv_sec += timeout_ms / 1000;
++    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
++    if (ts.tv_nsec >= 1000000000L) {
++        ts.tv_sec += 1;
++        ts.tv_nsec -= 1000000000L;
++    }
++    while (sem_timedwait(sem, &ts) != 0) {
++        if (errno == EINTR)
++            continue;
++        return AVERROR(errno);
++    }
++    return 0;
++}
++
++static DtsxBridgeShm *dtsx_attach_shm(void)
++{
++    int fd;
++    void *mapped;
++    DtsxBridgeShm *shm;
++
++    fd = shm_open(DTSX_SHM_NAME, O_RDWR, 0);
++    if (fd < 0)
++        return NULL;
++
++    mapped = mmap(NULL, sizeof(DtsxBridgeShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (mapped == MAP_FAILED)
++        return NULL;
++
++    shm = mapped;
++    if (shm->magic != DTSX_SHM_MAGIC ||
++        shm->abi_version != DTSX_SHM_ABI_VERSION ||
++        __atomic_load_n(&shm->worker_ready, __ATOMIC_ACQUIRE) != 1u ||
++        (shm->capabilities & DTSX_CAP_DECODER_P2) == 0) {
++        munmap(mapped, sizeof(DtsxBridgeShm));
++        return NULL;
++    }
++    return shm;
++}
++
++static void dtsx_detach_shm(DtsxP2DecodeContext *s)
++{
++    if (s->shm) {
++        munmap(s->shm, sizeof(DtsxBridgeShm));
++        s->shm = NULL;
++    }
++}
++
++static void apply_dtsx_p2_layout(AVChannelLayout *dst, uint32_t channels)
++{
++    av_channel_layout_uninit(dst);
++    switch (channels) {
++    case 1:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
++        break;
++    case 2:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
++        break;
++    case 6:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_5POINT1_BACK;
++        break;
++    case 8:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_7POINT1;
++        break;
++    case 10:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_5POINT1POINT4;
++        break;
++    case 12:
++        *dst = (AVChannelLayout)AV_CHANNEL_LAYOUT_7POINT1POINT4;
++        break;
++    default:
++        av_channel_layout_default(dst, (int)channels);
++        break;
++    }
++}
++#endif
++
++static av_cold int dtsx_p2_decode_init(AVCodecContext *avctx)
++{
++    DtsxP2DecodeContext *s = avctx->priv_data;
++
++    avctx->sample_fmt = AV_SAMPLE_FMT_S16P;
++    if (avctx->sample_rate <= 0)
++        avctx->sample_rate = 48000;
++
++#if defined(__linux__)
++    s->shm = NULL;
++    s->generation = 0;
++    s->request_seq = 0;
++    s->shm = dtsx_attach_shm();
++    if (!s->shm) {
++        dtsx_log_unavailable(avctx, "shared memory not present or worker not ready");
++        return AVERROR(ENOSYS);
++    }
++    s->generation = s->shm->generation;
++#endif
++    return 0;
++}
++
++static int dtsx_p2_decode_frame(AVCodecContext *avctx, AVFrame *frame,
++                                int *got_frame_ptr, AVPacket *avpkt)
++{
++#if !defined(__linux__)
++    (void)avctx; (void)frame; (void)got_frame_ptr; (void)avpkt;
++    return AVERROR(ENOSYS);
++#else
++    DtsxP2DecodeContext *s = avctx->priv_data;
++    DtsxBridgeShm *shm;
++    DtsxDecChannel *ch;
++    uint32_t out_ch, out_samples, out_sr, seq;
++    uint32_t in_bytes;
++    int32_t status;
++    int ret;
++
++    if (!avpkt->data || avpkt->size <= 0) {
++        *got_frame_ptr = 0;
++        return 0;
++    }
++    if ((uint32_t)avpkt->size > DTSX_MAX_PACKET_BYTES)
++        return AVERROR_INVALIDDATA;
++    in_bytes = (uint32_t)avpkt->size;
++
++    if (!s->shm) {
++        s->shm = dtsx_attach_shm();
++        if (!s->shm) {
++            dtsx_log_unavailable(avctx, "shared memory not present or worker not ready");
++            return AVERROR(EIO);
++        }
++        s->generation = s->shm->generation;
++    }
++
++    shm = s->shm;
++    if (__atomic_load_n(&shm->worker_ready, __ATOMIC_ACQUIRE) != 1u ||
++        shm->magic != DTSX_SHM_MAGIC ||
++        shm->abi_version != DTSX_SHM_ABI_VERSION ||
++        (shm->capabilities & DTSX_CAP_DECODER_P2) == 0 ||
++        shm->generation != s->generation) {
++        dtsx_log_unavailable(avctx, "worker restarted or stopped");
++        dtsx_detach_shm(s);
++        return AVERROR(EIO);
++    }
++
++    ch = &shm->dec;
++    if (dtsx_lock_timeout(&ch->client_lock, DTSX_LOCK_TIMEOUT_MS) < 0) {
++        dtsx_log_unavailable(avctx, "bridge lock timeout");
++        dtsx_detach_shm(s);
++        return AVERROR(EIO);
++    }
++
++    if (__atomic_load_n(&shm->worker_ready, __ATOMIC_ACQUIRE) != 1u ||
++        shm->generation != s->generation) {
++        dtsx_unlock(&ch->client_lock);
++        dtsx_detach_shm(s);
++        return AVERROR(EIO);
++    }
++
++    seq = ++s->request_seq;
++    if (seq == 0)
++        seq = ++s->request_seq;
++
++    memcpy(ch->in_data, avpkt->data, in_bytes);
++    ch->in_bytes = in_bytes;
++    ch->request_seq = seq;
++    ch->response_seq = 0;
++    ch->generation = s->generation;
++    ch->timeout_ms = DTSX_REQUEST_TIMEOUT_MS;
++    ch->status_ms = (uint32_t)dtsx_now_ms(CLOCK_MONOTONIC);
++    __atomic_store_n(&ch->status, 0, __ATOMIC_RELAXED);
++    __atomic_store_n(&ch->cmd, DTSX_CMD_PROCESS, __ATOMIC_RELEASE);
++    sem_post(&ch->sem_req.sem);
++
++    ret = dtsx_sem_wait_ms(&ch->sem_resp.sem, DTSX_REQUEST_TIMEOUT_MS);
++    if (ret < 0) {
++        dtsx_unlock(&ch->client_lock);
++        dtsx_log_unavailable(avctx, "decode request timed out");
++        dtsx_detach_shm(s);
++        return AVERROR(EIO);
++    }
++
++    if (__atomic_load_n(&ch->response_seq, __ATOMIC_ACQUIRE) != seq ||
++        ch->generation != s->generation) {
++        dtsx_unlock(&ch->client_lock);
++        dtsx_log_unavailable(avctx, "stale or mismatched decode response");
++        dtsx_detach_shm(s);
++        return AVERROR(EIO);
++    }
++
++    status = __atomic_load_n(&ch->status, __ATOMIC_ACQUIRE);
++    if (status != 0) {
++        dtsx_unlock(&ch->client_lock);
++        av_log(avctx, AV_LOG_DEBUG, "dtsx-bridge decode failed (status %d)\n", status);
++        *got_frame_ptr = 0;
++        return AVERROR_INVALIDDATA;
++    }
++
++    out_ch = ch->out_channels;
++    out_samples = ch->out_samples;
++    out_sr = ch->out_sample_rate > 0 ? ch->out_sample_rate : 48000u;
++    if (out_ch == 0 || out_ch > DTSX_MAX_DEC_CHANNELS ||
++        out_samples == 0 || out_samples > DTSX_MAX_DEC_SAMPLES) {
++        dtsx_unlock(&ch->client_lock);
++        *got_frame_ptr = 0;
++        return AVERROR_INVALIDDATA;
++    }
++
++    avctx->sample_rate = (int)out_sr;
++    avctx->sample_fmt = AV_SAMPLE_FMT_S16P;
++    apply_dtsx_p2_layout(&avctx->ch_layout, out_ch);
++
++    frame->nb_samples = (int)out_samples;
++    frame->sample_rate = (int)out_sr;
++    frame->format = AV_SAMPLE_FMT_S16P;
++
++    ret = ff_get_buffer(avctx, frame, 0);
++    if (ret < 0) {
++        dtsx_unlock(&ch->client_lock);
++        return ret;
++    }
++
++    for (uint32_t c = 0; c < out_ch; c++)
++        memcpy(frame->extended_data[c], ch->out_pcm[c], out_samples * sizeof(int16_t));
++
++    dtsx_unlock(&ch->client_lock);
++    *got_frame_ptr = 1;
++    return (int)in_bytes;
++#endif
++}
++
++static av_cold void dtsx_p2_decode_flush(AVCodecContext *avctx)
++{
++#if defined(__linux__)
++    DtsxP2DecodeContext *s = avctx->priv_data;
++    DtsxDecChannel *ch;
++    uint32_t seq;
++
++    if (!s->shm ||
++        __atomic_load_n(&s->shm->worker_ready, __ATOMIC_ACQUIRE) != 1u)
++        return;
++    ch = &s->shm->dec;
++    if (dtsx_lock_timeout(&ch->client_lock, DTSX_LOCK_TIMEOUT_MS) < 0) {
++        dtsx_detach_shm(s);
++        return;
++    }
++    seq = ++s->request_seq;
++    if (seq == 0)
++        seq = ++s->request_seq;
++    ch->request_seq = seq;
++    ch->response_seq = 0;
++    ch->generation = s->generation;
++    ch->timeout_ms = DTSX_RESET_TIMEOUT_MS;
++    __atomic_store_n(&ch->cmd, DTSX_CMD_RESET, __ATOMIC_RELEASE);
++    sem_post(&ch->sem_req.sem);
++    if (dtsx_sem_wait_ms(&ch->sem_resp.sem, DTSX_RESET_TIMEOUT_MS) < 0 ||
++        __atomic_load_n(&ch->response_seq, __ATOMIC_ACQUIRE) != seq) {
++        dtsx_unlock(&ch->client_lock);
++        dtsx_detach_shm(s);
++        return;
++    }
++    dtsx_unlock(&ch->client_lock);
++#else
++    (void)avctx;
++#endif
++}
++
++static av_cold int dtsx_p2_decode_close(AVCodecContext *avctx)
++{
++#if defined(__linux__)
++    DtsxP2DecodeContext *s = avctx->priv_data;
++    dtsx_detach_shm(s);
++#else
++    (void)avctx;
++#endif
++    return 0;
++}
++
++const FFCodec ff_dtsx_p2_decoder = {
++    .p.name         = "dtsx_p2",
++    CODEC_LONG_NAME("DTS:X Profile 2 (DTS-UHD) Bridge Decoder"),
++    .p.type         = AVMEDIA_TYPE_AUDIO,
++    .p.id           = AV_CODEC_ID_DTSX_P2,
++    .priv_data_size = sizeof(DtsxP2DecodeContext),
++    .init           = dtsx_p2_decode_init,
++    .close          = dtsx_p2_decode_close,
++    .flush          = dtsx_p2_decode_flush,
++    FF_CODEC_DECODE_CB(dtsx_p2_decode_frame),
++    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_CHANNEL_CONF,
++};
+diff --git a/libavcodec/parsers.c b/libavcodec/parsers.c
+index 263b606..9928d20 100644
+--- a/libavcodec/parsers.c
++++ b/libavcodec/parsers.c
+@@ -30,6 +30,7 @@ extern const FFCodecParser ff_amr_parser;
+ extern const FFCodecParser ff_apv_parser;
+ extern const FFCodecParser ff_av1_parser;
+ extern const FFCodecParser ff_avs2_parser;
++extern const FFCodecParser ff_av3a_parser;
+ extern const FFCodecParser ff_avs3_parser;
+ extern const FFCodecParser ff_bmp_parser;
+ extern const FFCodecParser ff_cavsvideo_parser;
+diff --git a/libavformat/demux.c b/libavformat/demux.c
+index c48628b..7f90aa3 100644
+--- a/libavformat/demux.c
++++ b/libavformat/demux.c
+@@ -1286,6 +1286,25 @@ static int parse_packet(AVFormatContext *s, AVPacket *pkt,
+         sti->avctx->extradata_size = sd->size;
+     }
+ 
++    /* DTS:X Profile 2 is delivered as DTS with FTOC sync frames in front (MP4, Matroska
++     * and MPEG-TS). Switching the stream to DTSX_P2 here must not skip the fail: cleanup
++     * that restores the extradata pointer replaced above, and the first packet has to go
++     * through compute_pkt_fields() so that its timestamps and key flag are set. */
++    if (!flush && st->codecpar->codec_id == AV_CODEC_ID_DTS && size >= 4) {
++        uint32_t sync_be = AV_RB32(data);
++        if (sync_be == 0x40411BF2u || sync_be == 0x71C442E8u) {
++            st->codecpar->codec_id = AV_CODEC_ID_DTSX_P2;
++            sti->avctx->codec_id   = AV_CODEC_ID_DTSX_P2;
++            sti->codec_desc        = avcodec_descriptor_get(AV_CODEC_ID_DTSX_P2);
++            sti->need_parsing      = AVSTREAM_PARSE_NONE;
++            av_parser_close(sti->parser);
++            sti->parser            = NULL;
++            compute_pkt_fields(s, st, NULL, pkt, AV_NOPTS_VALUE, AV_NOPTS_VALUE);
++            ret = ff_packet_list_put(&fci->parse_queue, pkt, NULL, 0);
++            goto fail;
++        }
++    }
++
+     while (size > 0 || (flush && got_output)) {
+         int64_t next_pts = pkt->pts;
+         int64_t next_dts = pkt->dts;
+diff --git a/libavformat/isom_tags.c b/libavformat/isom_tags.c
+index 06166c0..613fc05 100644
+--- a/libavformat/isom_tags.c
++++ b/libavformat/isom_tags.c
+@@ -318,6 +318,8 @@ const AVCodecTag ff_codec_movaudio_tags[] = {
+     { AV_CODEC_ID_DTS,             MKTAG('d', 't', 's', 'h') }, /* DTS-HD audio formats */
+     { AV_CODEC_ID_DTS,             MKTAG('d', 't', 's', 'l') }, /* DTS-HD Lossless formats */
+     { AV_CODEC_ID_DTS,             MKTAG('d', 't', 's', 'e') }, /* DTS Express */
++    { AV_CODEC_ID_DTSX_P2,         MKTAG('d', 't', 's', 'x') }, /* DTS:X Profile 2 (DTS-UHD) */
++    { AV_CODEC_ID_AV3A,            MKTAG('a', 'v', '3', 'a') }, /* Audio Vivid (AVS3-P3) */
+     { AV_CODEC_ID_DTS,             MKTAG('D', 'T', 'S', ' ') }, /* non-standard */
+     { AV_CODEC_ID_EAC3,            MKTAG('e', 'c', '-', '3') }, /* ETSI TS 102 366 Annex F (only valid in ISOBMFF) */
+     { AV_CODEC_ID_DVAUDIO,         MKTAG('v', 'd', 'v', 'a') },
+diff --git a/libavformat/matroska.c b/libavformat/matroska.c
+index 60584e2..34afe54 100644
+--- a/libavformat/matroska.c
++++ b/libavformat/matroska.c
+@@ -29,6 +29,8 @@ const CodecTags ff_mkv_codec_tags[]={
+     {"A_AC3"            , AV_CODEC_ID_AC3},
+     {"A_ALAC"           , AV_CODEC_ID_ALAC},
+     {"A_ATRAC/AT1"      , AV_CODEC_ID_ATRAC1},
++    {"A_AV3A"           , AV_CODEC_ID_AV3A},
++    {"A_DTS/UHD"        , AV_CODEC_ID_DTSX_P2},
+     {"A_DTS"            , AV_CODEC_ID_DTS},
+     {"A_EAC3"           , AV_CODEC_ID_EAC3},
+     {"A_FLAC"           , AV_CODEC_ID_FLAC},
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 9c48ed5..e68914b 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -3936,6 +3936,25 @@ static int mov_read_stts(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+ 
+     sc->stts_count = i;
+ 
++    /* Streaming packs of Audio Vivid and DTS:X Profile 2 carry a stts table with a
++     * sample_duration of 1 for more than 100 samples: use the 1024-sample frame size. */
++    if ((st->codecpar->codec_id == AV_CODEC_ID_AV3A ||
++         st->codecpar->codec_id == AV_CODEC_ID_DTSX_P2) &&
++        sc->stts_count >= 1 && sc->stts_data[0].duration == 1 &&
++        sc->stts_data[0].count > 100) {
++        av_log(c->fc, AV_LOG_WARNING,
++               "Correcting broken stts sample_duration=1 to 1024 for immersive audio st:%d\n",
++               st->index);
++        duration = 0;
++        for (unsigned int k = 0; k < sc->stts_count; k++) {
++            if (sc->stts_data[k].duration == 1)
++                sc->stts_data[k].duration = 1024;
++            duration += (int64_t)sc->stts_data[k].duration * sc->stts_data[k].count;
++        }
++        av_freep(&sc->elst_data);
++        sc->elst_count = 0;
++    }
++
+     if (duration > 0 &&
+         duration <= INT64_MAX - sc->duration_for_fps &&
+         total_sample_count <= INT_MAX - sc->nb_frames_for_fps) {
+diff --git a/libavformat/mpegts.c b/libavformat/mpegts.c
+index b3b13dc..07b01c6 100644
+--- a/libavformat/mpegts.c
++++ b/libavformat/mpegts.c
+@@ -914,6 +914,7 @@ static const StreamType MISC_types[] = {
+     { STREAM_TYPE_ATSC_AUDIO_AC3,   AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_AC3 },
+     { STREAM_TYPE_ATSC_AUDIO_EAC3,  AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_EAC3 },
+     { 0x8a, AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_DTS },
++    { 0xd5, AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_AV3A },
+     { 0 },
+ };
+ 
+@@ -934,6 +935,7 @@ static const StreamType REGD_types[] = {
+     { MKTAG('D', 'T', 'S', '1'), AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_DTS   },
+     { MKTAG('D', 'T', 'S', '2'), AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_DTS   },
+     { MKTAG('D', 'T', 'S', '3'), AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_DTS   },
++    { MKTAG('a', 'v', '3', 'a'), AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_AV3A },
+     { MKTAG('E', 'A', 'C', '3'), AVMEDIA_TYPE_AUDIO, AV_CODEC_ID_EAC3  },
+     { MKTAG('H', 'E', 'V', 'C'), AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_HEVC  },
+     { MKTAG('V', 'V', 'C', ' '), AVMEDIA_TYPE_VIDEO, AV_CODEC_ID_VVC   },

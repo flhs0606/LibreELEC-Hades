@@ -156,6 +156,7 @@ pre_configure_target() {
                          -Dmusepack=disabled \
                          -Dneon=disabled \
                          -Dnvcodec=disabled \
+                         -Donnx=disabled \
                          -Dopenal=disabled \
                          -Dopenexr=disabled \
                          -Dopenh264=disabled \

@@ -1,0 +1,264 @@
+avcodec/libdavs2: zero-copy DPB output with refcounted decoder
+
+Replace per-frame av_image_copy_plane with zero-copy AVFrames that point
+directly at davs2 DPB planes. A per-buffer reference keeps the decoder alive
+until the last AVFrame is freed, so late render-thread destruction is safe.
+Non-direct output (e.g. 10->8 bit) keeps the ff_get_buffer copy path.
+
+diff --git a/libavcodec/libdavs2.c b/libavcodec/libdavs2.c
+index af2a1c9..9fbdf90 100644
+--- a/libavcodec/libdavs2.c
++++ b/libavcodec/libdavs2.c
+@@ -22,14 +22,57 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
++#include <stdatomic.h>
++
++#include "libavutil/mem.h"
++#include "libavutil/buffer.h"
+ #include "libavutil/cpu.h"
++#include "libavutil/imgutils.h"
+ #include "avcodec.h"
+ #include "codec_internal.h"
++#include "decode.h"
+ #include "avs2.h"
+ #include "davs2.h"
+ 
++/* Decoder handle wrapper. A zero-copy AVFrame may outlive davs2_end(), so the
++ * native decoder must stay alive until the last buffer referencing it is freed. */
++typedef struct DAVS2Dec {
++    void       *dec;
++    atomic_int  refcount;
++} DAVS2Dec;
++
++static void davs2_dec_unref(DAVS2Dec **pdec)
++{
++    DAVS2Dec *d = *pdec;
++    if (!d)
++        return;
++    if (atomic_fetch_sub(&d->refcount, 1) == 1) {
++        davs2_decoder_close(d->dec);
++        av_free(d);
++    }
++    *pdec = NULL;
++}
++
++/* Per-AVFrame private buffer payload: one ref on the decoder plus the picture
++ * descriptor whose magic points at the davs2 output slot to recycle. */
++typedef struct DAVS2ZeroCopy {
++    DAVS2Dec        *dec;
++    davs2_picture_t  pic;
++} DAVS2ZeroCopy;
++
++static void davs2_free_zero_copy(void *opaque, uint8_t *data)
++{
++    DAVS2ZeroCopy *zc = opaque;
++    if (!zc)
++        return;
++    davs2_decoder_frame_unref(zc->dec->dec, &zc->pic);
++    davs2_dec_unref(&zc->dec);
++    av_free(zc);
++}
++
+ typedef struct DAVS2Context {
+     void *decoder;
++    DAVS2Dec *dec;
+ 
+     AVFrame *frame;
+     davs2_param_t    param;      // decoding parameters
+@@ -57,6 +100,15 @@ static av_cold int davs2_init(AVCodecContext *avctx)
+         return AVERROR_EXTERNAL;
+     }
+ 
++    cad->dec = av_mallocz(sizeof(*cad->dec));
++    if (!cad->dec) {
++        davs2_decoder_close(cad->decoder);
++        cad->decoder = NULL;
++        return AVERROR(ENOMEM);
++    }
++    cad->dec->dec = cad->decoder;
++    atomic_init(&cad->dec->refcount, 1);
++
+     if (avctx->extradata_size >= 4 && avctx->extradata &&
+         avctx->extradata[0] == 0x00 && avctx->extradata[1] == 0x00 &&
+         avctx->extradata[2] == 0x01) {
+@@ -75,20 +127,28 @@ static int davs2_dump_frames(AVCodecContext *avctx, davs2_picture_t *pic, int *g
+                              davs2_seq_info_t *headerset, int ret_type, AVFrame *frame)
+ {
+     DAVS2Context *cad    = avctx->priv_data;
++    enum AVPixelFormat pix_fmt;
++    enum AVPictureType pict_type;
++    int is_key = 0;
+     int bytes_per_sample = pic->bytes_per_sample;
+     int plane = 0;
+-    int line  = 0;
++    int ret;
++    AVBufferRef *buf;
++    DAVS2ZeroCopy *zc;
+ 
+     if (!headerset) {
+         *got_frame = 0;
+         return 0;
+     }
+ 
++    pix_fmt = headerset->output_bit_depth == 10 ?
++              AV_PIX_FMT_YUV420P10 : AV_PIX_FMT_YUV420P;
++
+     if (!pic || ret_type == DAVS2_GOT_HEADER) {
+-        avctx->width     = headerset->width;
+-        avctx->height    = headerset->height;
+-        avctx->pix_fmt   = headerset->output_bit_depth == 10 ?
+-                           AV_PIX_FMT_YUV420P10 : AV_PIX_FMT_YUV420P;
++        ret = ff_set_dimensions(avctx, headerset->width, headerset->height);
++        if (ret < 0)
++            return ret;
++        avctx->pix_fmt   = pix_fmt;
+         /* It should be picture_reorder_delay, but libdavs2 doesn't export that
+          * info.
+          * Use FFMAX since has_b_frames could be set by AVS2 parser in theory,
+@@ -105,49 +165,96 @@ static int davs2_dump_frames(AVCodecContext *avctx, davs2_picture_t *pic, int *g
+     switch (pic->type) {
+     case DAVS2_PIC_I:
+     case DAVS2_PIC_G:
+-        frame->pict_type = AV_PICTURE_TYPE_I;
+-        frame->flags    |= AV_FRAME_FLAG_KEY;
++        pict_type = AV_PICTURE_TYPE_I;
++        is_key    = 1;
+         break;
+     case DAVS2_PIC_P:
+     case DAVS2_PIC_S:
+-        frame->pict_type = AV_PICTURE_TYPE_P;
+-        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        pict_type = AV_PICTURE_TYPE_P;
+         break;
+     case DAVS2_PIC_B:
+-        frame->pict_type = AV_PICTURE_TYPE_B;
+-        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        pict_type = AV_PICTURE_TYPE_B;
+         break;
+     case DAVS2_PIC_F:
+-        frame->pict_type = AV_PICTURE_TYPE_S;
+-        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        pict_type = AV_PICTURE_TYPE_S;
+         break;
+     default:
+         av_log(avctx, AV_LOG_ERROR, "Decoder error: unknown frame type\n");
+         return AVERROR_EXTERNAL;
+     }
+ 
+-    for (plane = 0; plane < 3; ++plane) {
+-        int size_line = pic->widths[plane] * bytes_per_sample;
+-        frame->buf[plane]  = av_buffer_alloc(size_line * pic->lines[plane]);
++    if (avctx->width != headerset->width || avctx->height != headerset->height ||
++        avctx->pix_fmt != pix_fmt) {
++        ret = ff_set_dimensions(avctx, headerset->width, headerset->height);
++        if (ret < 0)
++            return ret;
++        avctx->pix_fmt = pix_fmt;
++    }
+ 
+-        if (!frame->buf[plane]){
+-            av_log(avctx, AV_LOG_ERROR, "Decoder error: allocation failure, can't dump frames.\n");
++    /* Zero-copy path: davs2's 8/10-bit DPB output already points at contiguous
++     * 3-plane data with cacheable strides. Keep the native decoder alive through
++     * a per-frame reference so late AVFrame destruction cannot hit a closed DPB. */
++    zc = NULL;
++    buf = NULL;
++    if (pic->dec_frame && pic->num_planes == 3 &&
++        avctx->pix_fmt == pix_fmt &&
++        (pic->bytes_per_sample == 1 || pic->bytes_per_sample == 2)) {
++        zc = av_mallocz(sizeof(*zc));
++        if (!zc)
+             return AVERROR(ENOMEM);
++        zc->dec = cad->dec;
++        atomic_fetch_add(&zc->dec->refcount, 1);
++        zc->pic = *pic;
++        buf = av_buffer_create((uint8_t *)zc->pic.planes[0], 0,
++                               davs2_free_zero_copy, zc,
++                               AV_BUFFER_FLAG_READONLY);
++        if (!buf) {
++            atomic_fetch_sub(&zc->dec->refcount, 1);
++            av_free(zc);
++            zc = NULL;
+         }
++    }
+ 
+-        frame->data[plane]     = frame->buf[plane]->data;
+-        frame->linesize[plane] = size_line;
+-
+-        for (line = 0; line < pic->lines[plane]; ++line)
+-            memcpy(frame->data[plane] + line * size_line,
+-                   pic->planes[plane] + line * pic->strides[plane],
+-                   pic->widths[plane] * bytes_per_sample);
++    if (buf) {
++        /* Ownership of the davs2 output reference transfers to zc: the caller
++         * (davs2_decode_frame / send_delayed_frame) still calls
++         * davs2_decoder_frame_unref() on pic after we return, so clear its
++         * magic to make that second unref a no-op. zc->pic keeps the original
++         * magic and is recycled once by davs2_free_zero_copy(). */
++        pic->magic = NULL;
++
++        frame->buf[0]     = buf;
++        frame->data[0]    = zc->pic.planes[0];
++        frame->data[1]    = zc->pic.planes[1];
++        frame->data[2]    = zc->pic.planes[2];
++        frame->linesize[0] = zc->pic.strides[0];
++        frame->linesize[1] = zc->pic.strides[1];
++        frame->linesize[2] = zc->pic.strides[2];
++        frame->extended_data = frame->data;
++        frame->width      = headerset->width;
++        frame->height     = headerset->height;
++        frame->format     = avctx->pix_fmt;
++    } else {
++        ret = ff_get_buffer(avctx, frame, 0);
++        if (ret < 0) {
++            av_log(avctx, AV_LOG_ERROR, "Decoder error: allocation failure, can't dump frames.\n");
++            return ret;
++        }
++        for (plane = 0; plane < 3; ++plane) {
++            av_image_copy_plane(frame->data[plane], frame->linesize[plane],
++                                pic->planes[plane], pic->strides[plane],
++                                pic->widths[plane] * bytes_per_sample,
++                                pic->lines[plane]);
++        }
+     }
+ 
+-    frame->width     = cad->headerset.width;
+-    frame->height    = cad->headerset.height;
++    frame->pict_type = pict_type;
++    if (is_key)
++        frame->flags |= AV_FRAME_FLAG_KEY;
++    else
++        frame->flags &= ~AV_FRAME_FLAG_KEY;
++
+     frame->pts       = cad->out_frame.pts;
+-    frame->format    = avctx->pix_fmt;
+ 
+     *got_frame = 1;
+     return 0;
+@@ -189,12 +296,13 @@ static av_cold int davs2_end(AVCodecContext *avctx)
+ {
+     DAVS2Context *cad = avctx->priv_data;
+ 
+-    /* close the decoder */
++    /* Flush buffered frames, then drop our own reference. Zero-copy AVFrames
++     * hold their own references and keep the decoder alive until they are freed. */
+     if (cad->decoder) {
+         davs2_flush(avctx);
+-        davs2_decoder_close(cad->decoder);
+         cad->decoder = NULL;
+     }
++    davs2_dec_unref(&cad->dec);
+ 
+     return 0;
+ }
+@@ -245,7 +353,7 @@ const FFCodec ff_libdavs2_decoder = {
+     .close          = davs2_end,
+     FF_CODEC_DECODE_CB(davs2_decode_frame),
+     .flush          = davs2_flush,
+-    .p.capabilities =  AV_CODEC_CAP_DELAY | AV_CODEC_CAP_OTHER_THREADS,
++    .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_OTHER_THREADS,
+     .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE |
+                       FF_CODEC_CAP_AUTO_THREADS,
+     .p.wrapper_name = "libdavs2",
