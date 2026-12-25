@@ -1,0 +1,283 @@
+From 8f1a396a48c4c6b0cdaa76c0f70b633e7b052120 Mon Sep 17 00:00:00 2001
+From: Hades Sync <sync@libreelec.local>
+Date: Fri, 25 Dec 2026 23:30:00 +0800
+Subject: [PATCH] kodi: bundle Simplified Chinese translations for fork custom
+ IDs
+
+---
+ .../resource.language.zh_cn/strings.po        |   8 +
+ .../resource.language.zh_cn/strings.po        | 248 ++++++++++++++++++
+ 2 files changed, 256 insertions(+)
+
+diff --git a/addons/skin.estuary/language/resource.language.zh_cn/strings.po b/addons/skin.estuary/language/resource.language.zh_cn/strings.po
+index f0a78c5..b31584a 100644
+--- a/addons/skin.estuary/language/resource.language.zh_cn/strings.po
++++ b/addons/skin.estuary/language/resource.language.zh_cn/strings.po
+@@ -8677,3 +8677,11 @@ msgstr "画面是否与声音同时从本设备送出。电视或功放对两者
+ msgctxt "#65762"
+ msgid "What each eye gets on the screen of a 3D video and, in brackets, what it has in the video. Side by side and top and bottom share the screen between both eyes; frame packing gives each one a whole picture."
+ msgstr "3D 视频中每只眼睛在屏幕上得到的分辨率，括号内是视频中的分辨率。左右格式和上下格式是两眼分享屏幕；帧封装则给每只眼睛一幅完整画面。"
++
++msgctxt "#75000"
++msgid "Dolby Vision made from its HDR Vivid metadata"
++msgstr "由其 HDR Vivid 元数据生成的杜比视界"
++
++msgctxt "#75001"
++msgid "made from the HDR Vivid metadata"
++msgstr "由 HDR Vivid 元数据生成"
+diff --git a/system/language-overlay/resource.language.zh_cn/strings.po b/system/language-overlay/resource.language.zh_cn/strings.po
+index 297ad3f..c4832a0 100644
+--- a/system/language-overlay/resource.language.zh_cn/strings.po
++++ b/system/language-overlay/resource.language.zh_cn/strings.po
+@@ -3914,3 +3914,251 @@ msgstr "开始时或跳转后：{0:d}"
+ msgctxt "#67441"
+ msgid "It shows the light and the colours of the film over the video, and does not change the picture. It is off now. Turn it on?"
+ msgstr "在视频上显示影片的亮度和颜色，不会改变画面。现在已关闭。要打开吗？"
++
++msgctxt "#70000"
++msgid "Simplified Chinese"
++msgstr "简体中文"
++
++msgctxt "#70001"
++msgid "Traditional Chinese"
++msgstr "繁体中文"
++
++msgctxt "#70002"
++msgid "Simplified Chinese and English"
++msgstr "简体中文和英文"
++
++msgctxt "#70003"
++msgid "Traditional Chinese and English"
++msgstr "繁体中文和英文"
++
++msgctxt "#70004"
++msgid "Chinese and English"
++msgstr "中文和英文"
++
++msgctxt "#70005"
++msgid "Identify Chinese PGS subtitles"
++msgstr "识别中文PGS字幕"
++
++msgctxt "#70006"
++msgid "Reads a few subtitle events of each PGS track with a local OCR model, tells simplified from traditional Chinese, and labels the track in the subtitle list. The model runs on this machine; nothing is uploaded."
++msgstr "用本地OCR模型读取每条PGS轨道的前几条字幕，判断简体还是繁体，并在字幕列表里标注。模型在本机运行，全程不联网。"
++
++msgctxt "#70007"
++msgid "Mixed simplified and traditional"
++msgstr "简繁混排"
++
++msgctxt "#70008"
++msgid "Script not identified"
++msgstr "未能识别简繁"
++
++msgctxt "#70012"
++msgid "Signs and songs"
++msgstr "屏幕文字与歌曲"
++
++msgctxt "#70013"
++msgid "Forced"
++msgstr "强制"
++
++msgctxt "#70014"
++msgid "Switch to the preferred PGS subtitle"
++msgstr "自动切换到首选PGS字幕"
++
++msgctxt "#70015"
++msgid "Once the tracks are identified, selects the one that matches the preferred type below. A track you selected yourself is never replaced."
++msgstr "轨道识别完成后，选中符合下方首选类型的一条。你自己选过的轨道不会被替换。"
++
++msgctxt "#70016"
++msgid "Preferred PGS subtitle type"
++msgstr "首选PGS字幕类型"
++
++msgctxt "#70017"
++msgid "Which track identification selects when a video has more than one Chinese PGS track: simplified or traditional, with or without the English line."
++msgstr "一个视频有多条中文PGS轨道时，识别后按这里选中的类型挑一条：简体或繁体，带不带英文行。"
++
++msgctxt "#70020"
++msgid "Dolby Vision made from its HDR Vivid metadata"
++msgstr "由其 HDR Vivid 元数据生成的杜比视界"
++
++msgctxt "#70021"
++msgid "HDR Vivid as Dolby Vision"
++msgstr "将HDR Vivid视频转换为杜比视界输出"
++
++msgctxt "#70022"
++msgid "For a display that takes Dolby Vision. An HDR Vivid video is sent as Dolby Vision, with metadata made from its own HDR Vivid MaxRGB metadata, scene by scene: the minimum, average, and maximum brightness of each scene. The picture is the same HDR10 picture. Tone curves are left to Dolby Vision display management. Dolby Vision and HDR10+ videos are not affected. Applies from the next video."
++msgstr "专为支持杜比视界的显示设备设计。将包含HDR Vivid动态元数据的视频转换为杜比视界格式输出，其中动态元数据直接由片源中的HDR Vivid MaxRGB动态元数据逐场景提取转换（包含各场景的最小亮度、平均亮度与最大峰值）。底层画面保持原始HDR10画质不变。动态色调曲线交由杜比视界显示管理系统（Display Management）自主处理。原生杜比视界及HDR10+视频不受影响。下一部视频生效。"
++
++msgctxt "#70040"
++msgid "Dynamic tone mapping"
++msgstr "动态色调映射"
++
++msgctxt "#70041"
++msgid "Picture quality"
++msgstr "画质"
++
++msgctxt "#70042"
++msgid "Map every frame to SDR"
++msgstr "逐帧映射至SDR"
++
++msgctxt "#70043"
++msgid "The picture of every HDR video is measured frame by frame and mapped to the white, the gamma and the gamut chosen below, whatever the TV or projector takes. HDR videos then play with the lights of the room in mind instead of the mastering display's: on an SDR display, with HDR turned off, and on an HDR display by choice. While this is on, it takes the place of Dolby Vision output, HDR10 output and Kodi's own tone mapping."
++msgstr "每段HDR视频的画面都会被逐帧测量，并按下方选定的白点、Gamma和色域重新映射，无论电视机或投影仪接收的是什么。HDR视频由此按房间光线而非制作监视器来呈现：SDR显示器（关闭HDR）与HDR显示器（按需开启）皆可。开启期间，它取代杜比视界输出、HDR10输出和Kodi自身的色调映射。"
++
++msgctxt "#70044"
++msgid "Target white"
++msgstr "目标白点"
++
++msgctxt "#70045"
++msgid "The white that the mapped picture is made for, in cd/m². 500 suits a bright room; a dark one takes 100 to 200. Takes effect from the next video."
++msgstr "映射画面的目标白点，单位cd/m²。明亮的房间适合500，昏暗的房间取100至200。自下一部视频起生效。"
++
++msgctxt "#70046"
++msgid "Target gamma"
++msgstr "目标Gamma"
++
++msgctxt "#70047"
++msgid "The gamma of the mapped picture, 1.8 to 2.4. 2.4 is the BT.1886 of a dark room, which is what the mapping is made for; a bright room takes 2.2, or 1.8 where daylight falls on the screen. Takes effect from the next video."
++msgstr "映射画面的Gamma，1.8至2.4。2.4为暗室观看的BT.1886，也是映射的本意；明亮的房间取2.2，日光落在屏幕上时取1.8。自下一部视频起生效。"
++
++msgctxt "#70048"
++msgid "Target colour gamut"
++msgstr "目标色域"
++
++msgctxt "#70049"
++msgid "The gamut that the mapped picture is made for: BT.709 leaves the colours of an SDR picture as they are; BT.2020 and DCI-P3 (D65) make a wider gamut of them, which the display is then to be locked to, as the output does not say which gamut its SDR picture has. Takes effect from the next video."
++msgstr "映射画面的目标色域：BT.709让SDR画面的色彩保持原样；BT.2020与DCI-P3 (D65)给出更广的色域，此时须在显示端锁定对应色域，因为输出不会说明其SDR画面用的是哪一个色域。自下一部视频起生效。"
++
++msgctxt "#70050"
++msgid "Tone curve"
++msgstr "色调曲线"
++
++msgctxt "#70051"
++msgid "The curve that maps the picture: BT.2390 as Dolby Vision maps it, BT.2390 with libplacebo's knee, or the spline of the ITU's reference display. Takes effect from the next video."
++msgstr "映射所用的曲线：BT.2390（杜比视界的映射方式）、带libplacebo拐点的BT.2390，或ITU基准显示器的样条曲线。自下一部视频起生效。"
++
++msgctxt "#70052"
++msgid "Contrast recovery"
++msgstr "对比度恢复"
++
++msgctxt "#70053"
++msgid "How much of the contrast that the frame-by-frame mapping takes from a dark scene is given back to it, in percent. 0 leaves the frame as the curve maps it, which is what the mapping is made for; 20 keeps most of the life of a night scene. Takes effect from the next video."
++msgstr "逐帧映射从暗场收走的对比度，按百分比归还多少给它。0表示完全按曲线映射，也是映射的本意；20能保住夜景大部分的生气。自下一部视频起生效。"
++
++msgctxt "#70054"
++msgid "Map every frame to HDR"
++msgstr "逐帧映射至HDR"
++
++msgctxt "#70055"
++msgid "The picture of every HDR video is measured frame by frame and mapped to the peak and the gamut chosen below: an HDR10 output whose picture follows what the video shows, frame by frame, where its own metadata say less. While this is on, it takes the place of Dolby Vision output, HDR10 output and Kodi's own tone mapping."
++msgstr "每段HDR视频的画面都会被逐帧测量，并按下方选定的峰值和色域重新映射：得到一部画面随内容逐帧变化的HDR10输出，在其自身元数据说得较少之处补足。开启期间，它取代杜比视界输出、HDR10输出和Kodi自身的色调映射。"
++
++msgctxt "#70056"
++msgid "Target display peak"
++msgstr "目标显示峰值"
++
++msgctxt "#70057"
++msgid "The peak that the mapped picture is made for, in cd/m², where the display's own peak is not taken: 800 suits a bright room. Takes effect from the next video."
++msgstr "映射画面的目标峰值，单位cd/m²，用于不采用显示器自身峰值之处：明亮的房间适合800。自下一部视频起生效。"
++
++msgctxt "#70058"
++msgid "Target colour gamut"
++msgstr "目标色域"
++
++msgctxt "#70059"
++msgid "The gamut that the mapped picture is made for: that of the display, or a wider one where its screen shows it. Takes effect from the next video."
++msgstr "映射画面的目标色域：显示器的色域，或其面板能呈现的更广色域。自下一部视频起生效。"
++
++msgctxt "#70060"
++msgid "Tone curve"
++msgstr "色调曲线"
++
++msgctxt "#70061"
++msgid "The curve that maps the picture: BT.2390 as Dolby Vision maps it, BT.2390 with libplacebo's knee, or the spline of the ITU's reference display. Takes effect from the next video."
++msgstr "映射所用的曲线：BT.2390（杜比视界的映射方式）、带libplacebo拐点的BT.2390，或ITU基准显示器的样条曲线。自下一部视频起生效。"
++
++msgctxt "#70062"
++msgid "Contrast recovery"
++msgstr "对比度恢复"
++
++msgctxt "#70063"
++msgid "How much of the contrast that the frame-by-frame mapping takes from a dark scene is given back to it, in percent. 0 leaves the frame as the curve maps it, which is what the mapping is made for; 20 keeps most of the life of a night scene. Takes effect from the next video."
++msgstr "逐帧映射从暗场收走的对比度，按百分比归还多少给它。0表示完全按曲线映射，也是映射的本意；20能保住夜景大部分的生气。自下一部视频起生效。"
++
++msgctxt "#70064"
++msgid "Picture quality mode"
++msgstr "画质模式"
++
++msgctxt "#70065"
++msgid "How much of the graphics card's power is spent on the picture: Standard keeps a small card in step with the film, High spends more of a faster one, and Ultra takes a card of its own. Standard is what Hades plays without this setting."
++msgstr "显卡的算力有多少用在画面上：标准让小显卡跟得上影片，高让更快的显卡多投入一些，极致则需要一块独当一面的显卡。标准就是Hades不动这项设置时的播放方式。"
++
++msgctxt "#70066"
++msgid "Standard"
++msgstr "标准"
++
++msgctxt "#70067"
++msgid "High"
++msgstr "高"
++
++msgctxt "#70068"
++msgid "Ultra"
++msgstr "极致"
++
++msgctxt "#70069"
++msgid "Fast mode"
++msgstr "快速模式（动态色调映射）"
++
++msgctxt "#70070"
++msgid "Optimises frame-by-frame dynamic tone mapping for lower-powered GPUs while keeping the full Dolby Vision enhancement layer (FEL) and ETSI GS CCM 001 composition: uses matrix gamut mapping instead of the 3D gamut table, 16-bit half-float rendering buffers, bilinear chroma upscaling on both Dolby Vision and HDR10/HDR10+/HLG, fidelity step-down level 3 on Dolby Vision reconstruction, and subsampled every-other-frame GPU L1 measurement. Does nothing while frame-by-frame dynamic tone mapping is off; takes effect from the next video."
++msgstr "面向入门核显优化逐帧动态色调映射性能，同时完整保留杜比视界增强层（FEL）与ETSI GS CCM 001规范合成：色域映射改用轻量矩阵折叠（免除24MB 3D色域表缓存抖动）、渲染管线改用16位半精度浮点缓冲、杜比视界与HDR10/HDR10+/HLG统一启用双线性色度上采样、杜比视界重建启用保真降级3级，并对HDR10的GPU逐帧L1测算启用隔帧+抽稀采样。仅在逐帧动态色调映射开启期间生效；自下一部视频起生效。"
++
++msgctxt "#70071"
++msgid "Off"
++msgstr "关闭"
++
++msgctxt "#70072"
++msgid "Fast, no enhancement layer"
++msgstr "快速（无增强层）"
++
++msgctxt "#70073"
++msgid "Fast, full enhancement layer"
++msgstr "快速（完整增强层）"
++
++msgctxt "#70077"
++msgid "Picture quality & dynamic tone mapping"
++msgstr "画质与动态映射"
++
++msgctxt "#70078"
++msgid "Quality preset, fast mode, and frame-by-frame dynamic tone mapping to SDR or HDR."
++msgstr "画质预设、快速模式，以及向 SDR 或 HDR 逐帧动态色调映射。"
++
++msgctxt "#70100"
++msgid "Enable local subtitle movement"
++msgstr "启用字幕局部位置调整"
++
++msgctxt "#70101"
++msgid "When enabled, only subtitles in the lower portion of the screen will be moved. When disabled, all subtitles on the screen will be moved together."
++msgstr "开启时，仅移动位于屏幕下半部分区域的字幕。关闭时，屏幕上的所有字幕（包括顶部注释说明字幕）将整体一同移动。"
++
++msgctxt "#70102"
++msgid "Subtitle position from top"
++msgstr "字幕顶部判定阈值"
++
++msgctxt "#70103"
++msgid "Defines the threshold percentage from the top of screen below which subtitles are affected by local movement."
++msgstr "设定相对于屏幕顶部的垂直百分比阈值。仅当字幕出现的位置低于此阈值时，才会响应局部字幕位置调整。"
++
++msgctxt "#70104"
++msgid "Remember subtitle offset"
++msgstr "记忆字幕偏移量"
++
++msgctxt "#70105"
++msgid "When enabled, the position of subtitles moved during playback is saved and restored on next playback."
++msgstr "开启时，在视频播放期间手动调整过的字幕垂直偏移位置将被自动保存，并在下次重新播放该视频时自动恢复。"
++
++msgctxt "#70106"
++msgid "Subtitle offset (remembered)"
++msgstr "字幕偏移量(已保存)"
++
++msgctxt "#70107"
++msgid "Offset from default position, in percentage of screen height. Negative moves up, positive moves down."
++msgstr "相对于默认字幕位置的垂直偏移量，以屏幕高度百分比表示。负值向上移动，正值向下移动。"
