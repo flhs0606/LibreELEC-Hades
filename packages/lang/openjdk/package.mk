@@ -51,8 +51,17 @@ HADES_OPENJDK_BUILD="4"
 
 # The boot JDK: OpenJDK 26 of the build host (Ubuntu 26.04, universe, signed by its archive), at the
 # version that was reviewed for it (the supply-chain manifest); an update of the host stops the
-# build until the new one is reviewed.
-HADES_OPENJDK_BOOT_JDK="/usr/lib/jvm/java-26-openjdk-amd64"
+# build until the new one is reviewed. Override HADES_OPENJDK_BOOT_JDK or provide a prebuilt JDK 26
+# in ${HOME}/.local/jvm/java-26 when the host lacks Ubuntu 26.04's openjdk-26-jdk-headless.
+if [ -z "${HADES_OPENJDK_BOOT_JDK:-}" ]; then
+  if [ -x "/usr/lib/jvm/java-26-openjdk-amd64/bin/javac" ]; then
+    HADES_OPENJDK_BOOT_JDK="/usr/lib/jvm/java-26-openjdk-amd64"
+  elif [ -n "${HOME:-}" -a -x "${HOME}/.local/jvm/java-26/bin/javac" ]; then
+    HADES_OPENJDK_BOOT_JDK="${HOME}/.local/jvm/java-26"
+  else
+    HADES_OPENJDK_BOOT_JDK="/usr/lib/jvm/java-26-openjdk-amd64"
+  fi
+fi
 HADES_OPENJDK_HOST_DEBS="openjdk-26-jdk-headless=26.0.2+10-2~26.04.2 openjdk-26-jre-headless=26.0.2+10-2~26.04.2"
 
 # The modules of the runtime: those libbluray's two jars use (jdeps) and those its JVM options name
@@ -72,18 +81,25 @@ HADES_OPENJDK_HOME="/usr/lib/hades-bdj/jre"
 # tested with || or && would run its commands without it, so none is.)
 
 pre_configure_target() {
-  local deb have
-  for deb in ${HADES_OPENJDK_HOST_DEBS}; do
-    have="$(dpkg-query -W -f='${Version}' "${deb%%=*}" 2>/dev/null || :)"
-    [ "${have}" = "${deb#*=}" ] ||
-      die "openjdk: the build host has ${deb%%=*} ${have:-(not installed)}, the version reviewed is ${deb#*=}"
-  done
-  [ -x "${HADES_OPENJDK_BOOT_JDK}/bin/javac" ] ||
-    die "openjdk: no boot JDK in ${HADES_OPENJDK_BOOT_JDK} (the build host needs openjdk-26-jdk-headless)"
+  if [ "${HADES_OPENJDK_BOOT_JDK}" = "/usr/lib/jvm/java-26-openjdk-amd64" ]; then
+    local deb have
+    for deb in ${HADES_OPENJDK_HOST_DEBS}; do
+      have="$(dpkg-query -W -f='${Version}' "${deb%%=*}" 2>/dev/null || :)"
+      [ "${have}" = "${deb#*=}" ] ||
+        die "openjdk: the build host has ${deb%%=*} ${have:-(not installed)}, the version reviewed is ${deb#*=}"
+    done
+  fi
+  [ -x "${HADES_OPENJDK_BOOT_JDK}/bin/javac" -a -x "${HADES_OPENJDK_BOOT_JDK}/bin/java" ] ||
+    die "openjdk: no boot JDK in ${HADES_OPENJDK_BOOT_JDK} (install openjdk-26-jdk-headless or prebuilt JDK 26)"
+  case "$("${HADES_OPENJDK_BOOT_JDK}/bin/javac" -version 2>&1)" in
+    "javac 26" | "javac 26."*) ;;
+    *) die "openjdk: ${HADES_OPENJDK_BOOT_JDK}/bin/javac is not Java 26: $("${HADES_OPENJDK_BOOT_JDK}/bin/javac" -version 2>&1)" ;;
+  esac
 
   # the archive whose SHA256 scripts/get checked is the tree of the tag's commit
+  # (git 2.43 returns 1 when get-tar-commit-id runs inside a dot-prefixed build subdir)
   local archive="${SOURCES}/${PKG_NAME}/${PKG_NAME}-${PKG_VERSION}.tar.gz" commit
-  commit="$( (gzip -dc "${archive}" 2>/dev/null || :) | git get-tar-commit-id || :)"
+  commit="$(cd "${PKG_BUILD}" && (gzip -dc "${archive}" 2>/dev/null || :) | git get-tar-commit-id || :)"
   [ "${commit}" = "${HADES_OPENJDK_COMMIT}" ] ||
     die "openjdk: ${archive} is the tree of ${commit:-an unknown commit}, not of ${HADES_OPENJDK_COMMIT}"
   # (the version of the tree, as the JDK writes it: feature, interim, update, patch and the three extra

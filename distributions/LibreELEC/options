@@ -28,6 +28,8 @@
   if [ "${BUILDER_NAME}" = "Hades" ]; then
     BUILDER_VERSION="${BUILDER_VERSION-3.0.1}"
   fi
+# The version of the Hades series that this tree is, in the name of the image (scripts/image).
+  CUSTOM_VERSION="${CUSTOM_VERSION:-Hades-F3.0.1.0}"
 
 # Welcome Message for SSH Server (up to 5 Lines)
   GREETING0="##############################################"
