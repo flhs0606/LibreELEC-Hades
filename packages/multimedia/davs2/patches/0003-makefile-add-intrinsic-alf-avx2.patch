@@ -1,0 +1,52 @@
+Compile source/common/vec/intrinsic_alf_avx2.c into x86_64 builds so davs2_alf_filter_block_avx2_10bit is defined.
+
+--- a/build/linux/Makefile
++++ b/build/linux/Makefile
+@@ -86,6 +86,8 @@
+ 		  common/vec/intrinsic_pixel_avx.cc \
+ 		  common/vec/intrinsic_idct_avx2.cc
+ 
++OBJAVX_C = common/vec/intrinsic_alf_avx2.o
++
+ CFLAGS += -mmmx -msse -msse2 -msse3 -msse4 -msse4.1 -msse4.2 -msse4a -mssse3 -mavx
+ # ASMSRC   = $(X86SRC:-32.asm=-64.asm)
+ ASMSRC   = $(X86SRC)
+@@ -175,14 +177,14 @@
+ lib-static: $(LIBDAVS2)
+ lib-shared: $(SONAME)
+ 
+-$(LIBDAVS2): $(GENERATED) .depend $(OBJS) $(OBJAVX) $(OBJASM)
++$(LIBDAVS2): $(GENERATED) .depend $(OBJS) $(OBJAVX) $(OBJAVX_C) $(OBJASM)
+ 	@echo "\033[33m [linking static] $(LIBDAVS2) \033[0m"
+ 	rm -f $(LIBDAVS2)
+-	$(AR)$@ $(OBJS) $(OBJAVX) $(OBJASM)
++	$(AR)$@ $(OBJS) $(OBJAVX) $(OBJAVX_C) $(OBJASM)
+ 	$(if $(RANLIB), $(RANLIB) $@)
+ 
+-$(SONAME): $(GENERATED) .depend $(OBJS) $(OBJAVX) $(OBJASM) $(OBJSO)
++$(SONAME): $(GENERATED) .depend $(OBJS) $(OBJAVX) $(OBJAVX_C) $(OBJASM) $(OBJSO)
+ 	@echo "\033[33m [linking shared] $(SONAME) \033[0m"
+-	$(LD)$@ $(OBJS) $(OBJAVX) $(OBJASM) $(OBJSO) $(SOFLAGS) $(LDFLAGS)
++	$(LD)$@ $(OBJS) $(OBJAVX) $(OBJAVX_C) $(OBJASM) $(OBJSO) $(SOFLAGS) $(LDFLAGS)
+ 
+ ifneq ($(EXE),)
+@@ -199,7 +201,7 @@
+ 	@echo "\033[33m [linking checkasm] checkasm$(EXE) \033[0m"
+ 	$(LD)$@ $(OBJCHK) $(LIBDAVS2) $(LDFLAGS)
+ 
+-$(OBJS) $(OBJAVX) $(OBJASM) $(OBJSO) $(OBJCLI) $(OBJCHK): .depend
++$(OBJS) $(OBJAVX) $(OBJAVX_C) $(OBJASM) $(OBJSO) $(OBJCLI) $(OBJCHK): .depend
+ 
+ %.o: %.asm common/x86/x86inc.asm common/x86/x86util.asm
+ 	@echo "\033[33m [Compiling asm]: $< \033[0m"
+@@ -222,6 +224,10 @@
+ 	@echo "\033[33m [Compiling rc]: $< \033[0m"
+ 	$(RC) $(RCFLAGS)$@ $<
+ 
++$(OBJAVX_C): %.o: %.c
++	@echo "\033[33m [Compiling]: $< \033[0m"
++	$(CC) $(filter-out -std=gnu++11,$(CFLAGS)) -mavx2 -c -o $@ $<
++
+ $(OBJAVX):
+ 	@echo "\033[33m [Compiling]: $(@:.o=.cc) \033[0m"
+ 	$(CC) $(CFLAGS) -mavx2 -c -o $@ $(SRCPATH)/$(@:.o=.cc)

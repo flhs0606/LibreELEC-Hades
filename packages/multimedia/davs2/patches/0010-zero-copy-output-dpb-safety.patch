@@ -1,0 +1,92 @@
+From 787445030e44450f4a29d4a918cad2642f323a12 Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Wed, 9 Dec 2026 10:21:43 +0800
+Subject: [PATCH] davs2: track in-flight output pictures for zero-copy AVFrames
+
+---
+ source/common/common.h  |  2 +-
+ source/common/davs2.cc  | 18 ++++++++++++++++--
+ source/common/header.cc |  6 +++---
+ 3 files changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/source/common/common.h b/source/common/common.h
+index e080320..bf57fd6 100644
+--- a/source/common/common.h
++++ b/source/common/common.h
+@@ -862,7 +862,7 @@ struct davs2_outpic_t {
+  */
+ typedef struct davs2_output_t {
+     int               output;         /* output index of the next frame */
+-    int               busy;           /* whether possibly one frame is being delivered */
++    int               in_flight_pics; /* pictures handed out but not yet unreferenced (mutex_mgr) */
+     int               num_output_pic; /* number of pictures to be output */
+     davs2_outpic_t  *pics;           /* output pictures */
+ } davs2_output_t;
+diff --git a/source/common/davs2.cc b/source/common/davs2.cc
+index 1a98052..c2909a9 100644
+--- a/source/common/davs2.cc
++++ b/source/common/davs2.cc
+@@ -317,7 +317,11 @@ davs2_outpic_t *output_list_get_one_output_picture(davs2_mgr_t *mgr)
+         }
+     }
+ 
+-    mgr->outpics.busy = (pic != NULL);
++    /* Multiple frames may be held by the caller's render queue at once (zero-copy
++     * AVFrame output). Track them all under mutex_mgr instead of a single flag. */
++    if (pic != NULL) {
++        mgr->outpics.in_flight_pics++;
++    }
+ 
+     davs2_thread_mutex_unlock(&mgr->mutex_mgr);
+ 
+@@ -388,7 +392,8 @@ davs2_decoder_frame_unref(void *decoder, davs2_picture_t *out_frame)
+         return;
+     }
+ 
+-    /* release the output */
++    /* release the output. AVFrame destruction may happen on the caller's render
++     * thread, so every shared structure is touched under its own lock. */
+     if (out_frame->magic != NULL) {
+         davs2_outpic_t *pic = (davs2_outpic_t *)out_frame->magic;
+ 
+@@ -399,7 +404,16 @@ davs2_decoder_frame_unref(void *decoder, davs2_picture_t *out_frame)
+         }
+ 
+         output_list_recycle_picture(mgr, pic);
++
++        /* balance the increment in output_list_get_one_output_picture() */
++        davs2_thread_mutex_lock(&mgr->mutex_mgr);
++        if (mgr->outpics.in_flight_pics > 0) {
++            mgr->outpics.in_flight_pics--;
++        }
++        davs2_thread_cond_broadcast(&mgr->cond_outpic);
++        davs2_thread_mutex_unlock(&mgr->mutex_mgr);
+     }
++    out_frame->magic = NULL;
+ }
+ 
+ /* --------------------------------------------------------------------------
+diff --git a/source/common/header.cc b/source/common/header.cc
+index 92d9af8..7ece9e0 100644
+--- a/source/common/header.cc
++++ b/source/common/header.cc
+@@ -897,7 +897,7 @@ int create_dpb(davs2_mgr_t *mgr)
+     int i;
+ 
+     mgr->dpbsize = mgr->num_decoders + seq->picture_reorder_delay + 16;  /// !!! FIXME: decide dpb buffer size ?
+-    mgr->dpbsize += 8;  // FIXME: 需要减少
++    mgr->dpbsize += 16; /* headroom: downstream may hold several zero-copy frames */  // FIXME: 需要减少
+ 
+     mem_size = mgr->dpbsize * sizeof(davs2_frame_t *)
+         + davs2_frame_get_size(seq->i_enc_width, seq->i_enc_height, seq->head.chroma_format, 1) * mgr->dpbsize
+@@ -1219,8 +1219,8 @@ int has_blocking(davs2_mgr_t *mgr)
+     assert(outputframes + decodingframes <= mgr->dpbsize);
+ 
+     /* the expected frame is neither in the output list nor under decoding */
+-    if (mgr->outpics.busy != 0) {
+-        /* one frame being delivered, soon it maybe free ? */
++    if (mgr->outpics.in_flight_pics != 0) {
++        /* frames are being delivered; a DPB slot may free up soon */
+         return 0;
+     }
+ 

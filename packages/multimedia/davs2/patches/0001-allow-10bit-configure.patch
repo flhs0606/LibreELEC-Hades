@@ -1,0 +1,13 @@
+Allow --bit-depth=10 in build/linux/configure for 10-bit AVS2 decoding.
+
+--- a/build/linux/configure
++++ b/build/linux/configure
+@@ -466,7 +466,7 @@
+             if [ "$bit_depth" -lt "8" -o "$bit_depth" -gt "10" ]; then
+                 echo "Supplied bit depth must be in range [8,10]."
+                 exit 1
+-            elif [[ "$bit_depth" = "9" || "$bit_depth" = "10" ]]; then
++            elif [ "$bit_depth" = "9" ]; then
+                 echo "BitDepth $bit_depth not supported currently."
+                 exit 1
+             fi

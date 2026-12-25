@@ -1,0 +1,15 @@
+--- a/onnx/defs/schema.h
++++ b/onnx/defs/schema.h
+@@ -980,7 +980,11 @@
+   class OpSchemaRegisterOnce final {
+    public:
+     // Export to cpp custom register macro
+-    explicit OpSchemaRegisterOnce(
++    // `explicit` must not be used here: ONNX_OPERATOR_SCHEMA_UNIQ copy-initialises this type, and
++    // an explicit constructor makes that ill-formed. ONNX dropped the specifier upstream for
++    // exactly this reason ("DO NOT decorate the constructor as explicit" in onnx main); the
++    // v1.18.0 release predates the fix.
++    OpSchemaRegisterOnce(
+         OpSchema op_schema,
+         int opset_version_to_load = 0,
+         bool fail_duplicate_schema = true) {
