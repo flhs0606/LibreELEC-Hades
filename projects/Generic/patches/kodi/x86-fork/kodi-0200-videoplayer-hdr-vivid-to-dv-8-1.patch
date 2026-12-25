@@ -1,4 +1,4 @@
-From 16ef8f1758c07f5406a99a7b5b75327a45c3295b Mon Sep 17 00:00:00 2001
+From bd3ab6e82699b7019c7d3c15014d15d93009f023 Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
 Date: Tue, 8 Dec 2026 15:42:41 +0800
 Subject: [PATCH] videoplayer: send HDR Vivid as Dolby Vision profile 8.1 with
@@ -3289,7 +3289,7 @@ index d564123..4d7efcc 100644
    bool doviMeasured{false};
    //! Hades: ... of an HLG stream, whose picture is converted to PQ (CDemuxStreamVideo::doviFromHlg)
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 3d0252d..a1fc860 100644
+index 67828c7..ef110e4 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -7398,7 +7398,7 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)

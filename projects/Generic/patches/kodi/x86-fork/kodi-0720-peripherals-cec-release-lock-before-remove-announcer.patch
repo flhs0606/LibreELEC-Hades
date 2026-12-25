@@ -1,4 +1,4 @@
-From 72e1c08138f94d3371bc7efd0e5e628dfe87c6b9 Mon Sep 17 00:00:00 2001
+From 3f56ea9995b04787e222e39aa5650ade28ad46c0 Mon Sep 17 00:00:00 2001
 From: zhang1yun1 <zhang1yun1@gmail.com>
 Date: Sun, 20 Dec 2026 07:46:31 +0000
 Subject: [PATCH] PeripheralCecAdapter: release m_critSection before

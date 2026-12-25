@@ -1,4 +1,4 @@
-From f6f14ea224a29bd37827ea9937a8bb894aee95d0 Mon Sep 17 00:00:00 2001
+From 3e84abcc1e650094dd3bce11c10768bd9e1dd90d Mon Sep 17 00:00:00 2001
 From: zhang1yun1 <zhang1yun1@gmail.com>
 Date: Fri, 11 Dec 2026 20:18:06 +0800
 Subject: [PATCH] windowing/gbm: support DVBRIDGE_DV_CONVERTER and
@@ -26,11 +26,12 @@ byte tunnel on native HDMI and passive dual-mode DP++ connectors.
  .../VideoRenderers/DVBridgeGLES.cpp           |  5 +++-
  .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  3 +-
  .../windowing/gbm/WinSystemGbmGLESContext.cpp |  4 ++-
+ xbmc/windowing/gbm/drm/OutputHandover.cpp     |  7 +++++
  xbmc/windowing/gbm/drm/OutputHandover.h       |  2 ++
- 9 files changed, 74 insertions(+), 9 deletions(-)
+ 10 files changed, 81 insertions(+), 9 deletions(-)
 
 diff --git a/tools/dvbridge/dvbridge_gl_pack.c b/tools/dvbridge/dvbridge_gl_pack.c
-index 8b2e706..ff6ba5f 100644
+index 8b2e706..4d0e092 100644
 --- a/tools/dvbridge/dvbridge_gl_pack.c
 +++ b/tools/dvbridge/dvbridge_gl_pack.c
 @@ -949,6 +949,34 @@ bool dvbridge_gl_pack_gui(struct dvbridge_gl_packer *p, unsigned texture, unsign
@@ -44,7 +45,7 @@ index 8b2e706..ff6ba5f 100644
 +    if (!p || !texture || width != 3840 || height != 2160)
 +        return false;
 +    return pack(p, texture, framebuffer, width, height, none, DVBRIDGE_GL_PACK_PCON_RGB, flip,
-+                &p->main, 0, 0.0f, 0.0f);
++                &p->main, 0, 0.0f, 0.0f, p->lift, p->bright);
 +}
 +
 +bool dvbridge_gl_pack_pcon_rgb_gui(struct dvbridge_gl_packer *p, unsigned texture, unsigned gui,
@@ -56,7 +57,7 @@ index 8b2e706..ff6ba5f 100644
 +        !dvbridge_gl_pack_gui_curve(peak, gamma))
 +        return false;
 +    const bool ok = pack(p, texture, framebuffer, width, height, none, DVBRIDGE_GL_PACK_PCON_RGB,
-+                         flip, &p->gui, gui, peak, gamma);
++                         flip, &p->gui, gui, peak, gamma, p->lift, p->bright);
 +    if (!ok) {
 +        p->gui_failed = true;
 +        fprintf(stderr, "DV transport: the packing that composites the GUI failed; the GUI is "
@@ -88,7 +89,7 @@ index c10da9b..786c12a 100644
  bool dvbridge_gl_pack_gui_curve(float peak, float gamma);
  /* Hades: standard (TV-led) Dolby Vision: dvbridge_gl_pack() with Kodi's GUI composited over the
 diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
-index dc7256a..dbf9382 100644
+index 3258cc7..9b241a1 100644
 --- a/tools/dvbridge/dvbridge_render.c
 +++ b/tools/dvbridge/dvbridge_render.c
 @@ -363,7 +363,7 @@ struct dvbridge_renderer {
@@ -100,7 +101,7 @@ index dc7256a..dbf9382 100644
      struct dvbridge_hdr10_mapping ll_mapping;
      /* Hades: HDR10+ sent as Dolby Vision in Low-Latency (dvbridge_render_set_hdr10plus()): the HDR10+ metadata of
       * the pictures drawn now (present false: none); the render in hand maps its picture by their tone curve
-@@ -6018,6 +6018,7 @@ bool dvbridge_render_reference(struct dvbridge_renderer *ref, const struct dvbri
+@@ -6014,6 +6014,7 @@ bool dvbridge_render_reference(struct dvbridge_renderer *ref, const struct dvbri
      /* Hades: Low-Latency and its pattern change the picture on purpose: as main has them */
      ref->low_latency = main->low_latency;
      ref->ll_pattern = main->ll_pattern;
@@ -108,7 +109,7 @@ index dc7256a..dbf9382 100644
      ref->ll_mapping = main->ll_mapping;
      /* (Hades: and the HDR10+ tone curve of its picture, where it maps the picture by it, unless main found that
       * this GPU does not draw it) */
-@@ -6914,11 +6915,17 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+@@ -6910,11 +6911,17 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
          const int timer = r->ll_gui ? TIMER_PACK_LL_GUI : TIMER_PACK_CONVERTED;
          timer_begin(r, timer);
          const bool packed =
@@ -131,7 +132,7 @@ index dc7256a..dbf9382 100644
          timer_end(r, timer);
          return packed;
      }
-@@ -7103,6 +7110,12 @@ void dvbridge_render_set_ll_pattern(struct dvbridge_renderer *r, bool pattern)
+@@ -7099,6 +7106,12 @@ void dvbridge_render_set_ll_pattern(struct dvbridge_renderer *r, bool pattern)
          r->ll_pattern = pattern;
  }
  
@@ -175,7 +176,7 @@ index f67f9b2..e2de355 100644
      // The luma of each pixel is its own and the chroma of a pair is that of
      // its even pixel, because 4:2:2 over HDMI is co-sited: a receiver puts
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
-index da734f7..8853eff 100644
+index 2170bf0..ada4ccd 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
 @@ -713,6 +713,7 @@ bool CDVBridgeGLES::Initialize(bool allowSoftware)
@@ -229,7 +230,7 @@ index d58d414..df1e44e 100644
    bool m_trimsWanted = true; //!< Hades: see SendTrims()
    int m_blackStep = 0; //!< Hades: see SetBlackStep()
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index 6068faf..932a574 100644
+index 761684d..dac22b5 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 @@ -10316,7 +10316,9 @@ bool CWinSystemGbmGLESContext::BeginDVBridge(bool hdr10Tunnel, int guiTransfer)
@@ -243,6 +244,24 @@ index 6068faf..932a574 100644
      return DVBridgeBeginRejected("low-latency-renderer");
    // Hades: HDR over the tunnel: its pictures are drawn as they are (CDVBridgeGLES::SetTunnel())
    if (!m_dvBridge->SetTunnel(hdr10Tunnel))
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.cpp b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+index ae19a96..547664d 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.cpp
++++ b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+@@ -197,6 +197,13 @@ std::optional<uint64_t> COutputHandover::ConverterVerdict(CDRMConnector& connect
+   return ReadConverter(connector).value;
+ }
+ 
++bool COutputHandover::IsActivePcon(CDRMConnector& connector)
++{
++  const auto converter = ReadConverter(connector);
++  return !converter.unreadable && converter.value.has_value() &&
++         *converter.value >= 1 && *converter.value <= 3;
++}
++
+ DV_CONVERTER::Identity COutputHandover::ConverterIdentity(CDRMConnector& connector)
+ {
+   if (connector.GetType() != "DP" || !connector.SupportsProperty(DV_CONVERTER::ID_PROPERTY))
 diff --git a/xbmc/windowing/gbm/drm/OutputHandover.h b/xbmc/windowing/gbm/drm/OutputHandover.h
 index 86d4456..220eab4 100644
 --- a/xbmc/windowing/gbm/drm/OutputHandover.h

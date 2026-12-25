@@ -1,4 +1,4 @@
-From 4153fdc773ccea436a1436a174ad4c55d8106c2c Mon Sep 17 00:00:00 2001
+From 7000e37ce228b28785422713b70cba12cc2e597f Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
 Date: Tue, 8 Dec 2026 21:26:23 +0800
 Subject: [PATCH] guilib: CJK line wrapping, FileItem art lookup, Estuary

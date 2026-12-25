@@ -1,4 +1,4 @@
-From 2f702ba0ebc3c6deb6dfa1d3a238873e65ed838d Mon Sep 17 00:00:00 2001
+From fb919325bda9303169c0ba39428a787ee205137d Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
 Date: Tue, 8 Dec 2026 21:26:23 +0800
 Subject: [PATCH] videorenderers: in-place GUI compositing, RGB16 converted
@@ -30,9 +30,9 @@ r->rgb for repeat-frame blit validation.
  xbmc/settings/SubtitlesSettings.cpp           |  38 +++++-
  xbmc/settings/SubtitlesSettings.h             |  30 +++++
  xbmc/video/PlayerController.cpp               |  76 +++--------
- xbmc/video/PlayerController.h                 |  10 +-
+ xbmc/video/PlayerController.h                 |   6 +
  xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   5 +
- 24 files changed, 490 insertions(+), 70 deletions(-)
+ 24 files changed, 489 insertions(+), 67 deletions(-)
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
 index ce905d2..859cad9 100644
@@ -142,10 +142,10 @@ index c75e546..abd4070 100644
            <level>1</level>
            <default>DEFAULT</default>
 diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
-index 7490ca0..bc28099 100644
+index 5aad1ec..6a2b89e 100644
 --- a/tools/dvbridge/dvbridge_source.h
 +++ b/tools/dvbridge/dvbridge_source.h
-@@ -260,6 +260,9 @@ bool dvbridge_source_complete(struct dvbridge_source_packer *packer,
+@@ -255,6 +255,9 @@ bool dvbridge_source_complete(struct dvbridge_source_packer *packer,
   * composite (its u_guiGamma: the exponent of a pure power from 1 to 3, or 0 for the sRGB EOTF of IEC
   * 61966-2-1); another value is not asked (peak 0). */
  void dvbridge_source_gui_in_place(struct dvbridge_source_packer *packer, float peak, float gamma);
@@ -326,7 +326,7 @@ index 979a539..1a20f9e 100644
  //! filled with a level 1 block measured from the picture (CDVHdr10PlusFill): the expert switch is
  //! on (<video><dvhdr10plusfill>, m_videoDVHdr10PlusFill) and the measurement is not known to be
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index a1fc860..0b91e19 100644
+index ef110e4..ac3e2bf 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -6856,6 +6856,16 @@ void CVideoPlayer::SetSubtitleVerticalPosition(int value, bool save)
@@ -362,7 +362,7 @@ index 4d792e7..8ea2c72 100644
  
    int GetAudioStreamCount() const override;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
-index 009e71a..fe927c3 100644
+index 009e71a..a74669b 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
 @@ -35,6 +35,7 @@
@@ -481,7 +481,7 @@ index 009e71a..fe927c3 100644
    bool doMarkDirty = m_lift.Follow(controls, KODI::SUBTITLES::LIFT::CLift::Clock::now());
    if (std::exchange(m_covered, covered) != covered)
      doMarkDirty = true;
-+  bool doMarkDirty = m_forceMarkDirty.exchange(false, std::memory_order_acq_rel);
++  doMarkDirty |= m_forceMarkDirty.exchange(false, std::memory_order_acq_rel);
    bool newSubtitle = false;
    const CDVDOverlay* pip = nullptr; // (Hades: the window of a disc: no subtitle)
    m_visible.Begin();
@@ -668,56 +668,6 @@ index b6ba06c..b7a1fa6 100644
    // Functions called from GUI
    bool Supports(ERENDERFEATURE feature) const;
    bool Supports(ESCALINGMETHOD method) const;
-diff --git a/xbmc/rendering/gles/GuiCompositeShaderGLES.h b/xbmc/rendering/gles/GuiCompositeShaderGLES.h
-index bd0e281..e1a7dee 100644
---- a/xbmc/rendering/gles/GuiCompositeShaderGLES.h
-+++ b/xbmc/rendering/gles/GuiCompositeShaderGLES.h
-@@ -16,7 +16,9 @@
- class CGuiCompositeShaderGLES : public Shaders::CGLSLShaderProgram
- {
- public:
--  explicit CGuiCompositeShaderGLES(const std::string& prefix);
-+  //! Hades: limited: the composite writes limited-range codes (KODI_LIMITED_RANGE of the prefix),
-+  //! for the grey LUT to bake (GenerateGrayPQLUT())
-+  explicit CGuiCompositeShaderGLES(const std::string& prefix, bool limited = false);
-   ~CGuiCompositeShaderGLES() override;
- 
-   void SetProjection(const GLfloat* proj) { m_proj = proj; }
-@@ -71,15 +73,24 @@ private:
-   // One entry per RGBA8 input value; increase to match GUI bit depth.
-   static constexpr int LUT_SIZE = 256;
- 
--  GLuint CreateLUTTexture(const std::vector<float>& data);
-+  //! Hades: nearest: the entries are read exact, one a code of the GUI, without interpolation
-+  GLuint CreateLUTTexture(const std::vector<float>& data, bool nearest = false);
-   static std::vector<float> GenerateDegammaLUT(float scale, float gamma);
-   static std::vector<float> GeneratePQLUT(float sdrPeak);
-+  //! Hades: the signal of grey, code for code, as the exact arithmetic of the shader makes it
-+  static std::vector<float> GenerateGrayPQLUT(float pqPeak, float gamma, bool limited);
- 
-   const GLfloat* m_proj{nullptr};
-   int m_referenceWhite{100};
-+  //! Hades: what the prefix defines of the range of the composite (KODI_LIMITED_RANGE), taken at
-+  //! construction, for the grey LUT to bake
-+  bool m_limited{false};
- 
-   GLuint m_lutDegammaTexId{0};
-   GLuint m_lutTFTexId{0};
-+  //! Hades: grey by one lookup in the composite (GenerateGrayPQLUT()); 0 where it was not made,
-+  //! and the shader runs its arithmetic for grey as well
-+  GLuint m_lutGrayTexId{0};
-   float m_ootfGamma{0.0f};
-   //! Hades: what the LUTs have baked in, for the exact conversion of the shader where it has highp
-   //! (gles_gui_composite.frag, KODI_GUI_EXACT): the GUI white in PQ units (PQ), and against the
-@@ -98,6 +109,8 @@ private:
-   GLint m_hSamp{-1};
-   GLint m_hLutDegamma{-1};
-   GLint m_hLutTF{-1};
-+  GLint m_hLutGray{-1};
-+  GLint m_hGrayFast{-1};
-   GLint m_hProj{-1};
-   GLint m_hOotfGamma{-1};
-   GLint m_hPqPeak{-1};
 diff --git a/xbmc/settings/AdvancedSettings.cpp b/xbmc/settings/AdvancedSettings.cpp
 index 2688e1b..5e0bdf7 100644
 --- a/xbmc/settings/AdvancedSettings.cpp
@@ -1011,27 +961,10 @@ index 2a9358a..330cc70 100644
    }
    else if (m_sliderAction == ACTION_VOLAMP_UP ||
 diff --git a/xbmc/video/PlayerController.h b/xbmc/video/PlayerController.h
-index 731b52c..f104293 100644
+index 731b52c..0df8e7b 100644
 --- a/xbmc/video/PlayerController.h
 +++ b/xbmc/video/PlayerController.h
-@@ -10,7 +10,6 @@
- 
- #include "guilib/ISliderCallback.h"
- #include "input/actions/interfaces/IActionListener.h"
--#include "utils/MovingSpeed.h"
- 
- /*! \brief Player controller class to handle user actions.
- 
-@@ -35,7 +34,7 @@ public:
-   void OnSliderChange(void *data, CGUISliderControl *slider) override;
- 
- protected:
--  CPlayerController();
-+  CPlayerController() = default;
-   CPlayerController(const CPlayerController&) = delete;
-   CPlayerController& operator=(CPlayerController const&) = delete;
-   ~CPlayerController() override;
-@@ -57,6 +56,11 @@ private:
+@@ -57,6 +57,12 @@ private:
     */
    bool NextAudioStream();
  
@@ -1042,10 +975,10 @@ index 731b52c..f104293 100644
 +  void PersistRememberedOffsetIfEnabled(float offset);
 +
    int m_sliderAction = 0; ///< \brief set to the action id for a slider being displayed \sa ShowSlider
--  KODI::UTILS::MOVING_SPEED::CMovingSpeed m_movingSpeed;
+   KODI::UTILS::MOVING_SPEED::CMovingSpeed m_movingSpeed;
  };
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-index d47b1c1..8917138 100644
+index 3a5da90..700a823 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 @@ -2800,6 +2800,11 @@ private:

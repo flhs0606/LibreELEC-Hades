@@ -1,4 +1,4 @@
-From b5a35cc14eb6415319f7db994bf5a8deb6526f00 Mon Sep 17 00:00:00 2001
+From f60c690f776ff0351bb8a7361024ca10cc054187 Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
 Date: Tue, 8 Dec 2026 15:20:10 +0800
 Subject: [PATCH] dvbridge: projector dynamic tone mapping with quality
@@ -11,22 +11,21 @@ Subject: [PATCH] dvbridge: projector dynamic tone mapping with quality
  tools/dvbridge/dvbridge_measure.h             |   4 +
  tools/dvbridge/dvbridge_placebo.c             |   2 +
  tools/dvbridge/dvbridge_placebo.h             |   7 +-
- tools/dvbridge/dvbridge_render.c              |  96 ++--
+ tools/dvbridge/dvbridge_render.c              | 100 ++--
  tools/dvbridge/dvbridge_render.h              |   7 +-
- tools/dvbridge/dvbridge_source.h              |   5 +
  .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |   6 +-
  .../DVDCodecs/Video/DVPlaybackPolicy.h        |  26 ++
- .../VideoRenderers/DVBridgeGLES.cpp           |  55 ++-
+ .../VideoRenderers/DVBridgeGLES.cpp           |  57 ++-
  .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  20 +-
  .../HwDecRender/RendererVAAPIGLES.cpp         |  12 +-
  .../VideoRenderers/LinuxRendererGLES.cpp      |  13 +-
  xbmc/settings/DisplaySettings.cpp             |  16 +
- xbmc/settings/Settings.cpp                    | 203 +++++++++
+ xbmc/settings/Settings.cpp                    | 205 +++++++++
  xbmc/settings/Settings.h                      |  24 +
  xbmc/windowing/gbm/WinSystemGbm.cpp           |  26 +-
  .../windowing/gbm/WinSystemGbmGLESContext.cpp | 429 ++++++++++++++++--
  xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  40 +-
- 21 files changed, 1444 insertions(+), 92 deletions(-)
+ 20 files changed, 1442 insertions(+), 97 deletions(-)
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
 index 510cabb..ce905d2 100644
@@ -715,7 +714,7 @@ index 0655cf8..0011c34 100644
          (dvbridge_brighter_start_step(a->expand_start) != dvbridge_brighter_start_step(b->expand_start) ||
           dvbridge_brighter_held_step(a->expand_held) != dvbridge_brighter_held_step(b->expand_held)))
 diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
-index 7460d49..dc7256a 100644
+index 7460d49..3258cc7 100644
 --- a/tools/dvbridge/dvbridge_render.c
 +++ b/tools/dvbridge/dvbridge_render.c
 @@ -282,6 +282,9 @@ struct dvbridge_renderer {
@@ -728,20 +727,7 @@ index 7460d49..dc7256a 100644
      /* Hades: the transfer of the base layer (dvbridge_render_set_base_transfer(), DVBRIDGE_BASE_*); the
       * last render of a picture whose base layer is not in PQ was not composed (base_refused: its
       * transfer, else DVBRIDGE_BASE_PQ) */
-@@ -2414,7 +2417,11 @@ static bool render_source(struct dvbridge_renderer *r, const struct pl_frame *so
-         r->upscaled = ok && ran;
-         r->pack_w = geometry.width;
-         r->pack_h = geometry.height;
--    } else
-+    } else if (composed_luma && chroma && r->step >= 3 && !r->ipt)
-+        ok = dvbridge_source_rows_linear(r->source_packer, &r->source_params, chroma,
-+                                         geometry.source_width, geometry.source_height, geometry.x,
-+                                         geometry.y, margins, r->all_rows);
-+    else
-         ok = composed_luma && chroma &&
-              dvbridge_source_rows(r->source_packer, &r->source_params, chroma,
-                                   geometry.source_width, geometry.source_height, r->pack_x,
-@@ -2709,8 +2716,15 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+@@ -2709,8 +2712,15 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
          hlg_to_pq(&image, &target);
      // Own exact PQ-zero borders below (base_params(): PL_CLEAR_SKIP). Do not translate an sRGB clear
      // color through the output transfer function or clear a full-raster frame twice.
@@ -758,7 +744,7 @@ index 7460d49..dc7256a 100644
      params.min_fbo_precision = 32;
      /* Hades (3.0): a film made smaller for the shape of the user's screen (dvbridge_render_set_smaller()) */
      if (r->smaller)
-@@ -3486,8 +3500,9 @@ bool dvbridge_render_hdr10_mapping(struct dvbridge_renderer *r,
+@@ -3486,8 +3496,9 @@ bool dvbridge_render_hdr10_mapping(struct dvbridge_renderer *r,
          r->hdr10_mapping = *mapping;
      else
          r->hdr10_mapping = (struct dvbridge_hdr10_mapping){0};
@@ -770,7 +756,7 @@ index 7460d49..dc7256a 100644
          gamut_ahead_start(r, &r->hdr10_mapping);
      else if (!r->low_latency)
          gamut_ahead_forget(r);
-@@ -3605,6 +3620,12 @@ static void map_to_display(struct dvbridge_renderer *r, const struct dvbridge_hd
+@@ -3605,6 +3616,12 @@ static void map_to_display(struct dvbridge_renderer *r, const struct dvbridge_hd
                             const struct dvbridge_level1 *level1)
  {
      dvbridge_display_mapping(m, gamut_table_size(r), source, target, params, level1);
@@ -783,7 +769,7 @@ index 7460d49..dc7256a 100644
      /* Hades: the gamut mapping table made ahead, where it is the one this mapping needs (the same
       * table, byte for byte: libplacebo makes it otherwise, as before) */
      params->gamut_table_source = &r->gamut_source;
-@@ -4979,7 +5000,8 @@ static bool mapped_first(struct dvbridge_renderer *r, const struct pl_frame *ima
+@@ -4979,7 +4996,8 @@ static bool mapped_first(struct dvbridge_renderer *r, const struct pl_frame *ima
  static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *source,
                           const void *metadata, size_t bytes, double pts, double el_pts,
                           struct dvbridge_view view, int width, int height,
@@ -793,7 +779,7 @@ index 7460d49..dc7256a 100644
  {
      /* Hades: (why nothing is drawn, for the log: dvbridge_render_refused(), dvbridge_render_not_drawn()) */
      r->refused = NULL;
-@@ -5081,8 +5103,13 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+@@ -5081,8 +5099,13 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
       * Hades: or the codes of a 10-bit target in full range (dvbridge_render_hdr10_store()) */
      pl_fmt fmt = formed  ? form_format(r->gpu, r->form.levels)
                   : codes ? hdr10_codes_format(r->gpu)
@@ -809,7 +795,7 @@ index 7460d49..dc7256a 100644
      if (!fmt) {
          r->not_drawn = "the GPU has no format to draw the picture into (32-bit float, or that of the output)";
          return false;
-@@ -5143,9 +5170,11 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+@@ -5143,9 +5166,11 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
          sdr_map.inverse_tone_mapping = false;
          sdr_map.gamut_expansion = false;
      }
@@ -823,7 +809,7 @@ index 7460d49..dc7256a 100644
      params.min_fbo_precision = 32;
      /* Hades: at the last step-down level, a picture shown smaller than it is (an eye of a 3D video, a 3840x2160
       * picture on a smaller output) is decoded and scaled down through textures of half floats instead of floats:
-@@ -5156,9 +5185,11 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+@@ -5156,9 +5181,11 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
       * layer, mapped to SDR, into 960x1080 and 1920x1080, the largest difference does not change (30 to 170 codes
       * of 1023, the bilinear chroma of level 3), 1 to 12 % more of the pixels differ from level 0, nearly all by
       * one code, and the PSNR against level 0 goes from 68.0-69.6 to 66.7-68.9 dB. Never at another level, nor
@@ -838,7 +824,7 @@ index 7460d49..dc7256a 100644
          params.min_fbo_precision = 16;
      /* (a plain picture is no Dolby Vision one: libplacebo looks at this only for one) */
      if (plain)
-@@ -5235,7 +5266,8 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+@@ -5235,7 +5262,8 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
              r->from.picture = *plain;
          else
              r->from.picture.hlg = image.color.transfer == PL_COLOR_TRC_HLG;
@@ -848,7 +834,7 @@ index 7460d49..dc7256a 100644
          /* Hades: a plain PQ picture with HDR10+ metadata: guided by them (dvbridge_hdr10plus_map.h) */
          if (plain && !plain->hlg)
              map_hdr10plus(r, &r->hdr10_mapping, &image.color, &mapping, &plain->hdr10plus, false);
-@@ -5564,12 +5596,12 @@ bool dvbridge_render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *s
+@@ -5564,29 +5592,29 @@ bool dvbridge_render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *s
      r->lut_tried = false;
      r->lut_applied = false;
      r->hdr10_ready = render_hdr10(r, source, metadata, bytes, pts, el_pts, view, width, height,
@@ -863,7 +849,11 @@ index 7460d49..dc7256a 100644
          lut_kept(r, r->hdr10_ready);
      }
      /* Hades: without the upscaler's shaders where a render with them failed, or did not compose the picture with
-@@ -5580,13 +5612,13 @@ bool dvbridge_render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *s
+      * the composer of CCM 001 (render_hdr10()) */
+     if (upscale_retry(r, r->hdr10_ready))
+         r->hdr10_ready = render_hdr10(r, source, metadata, bytes, pts, el_pts, view, width, height,
+-                                      NULL);
++                                      NULL, NULL);
      /* Hades: with the standard gamut table where the finer one could not be made */
      if (gamut_table_retry(r, fine, r->hdr10_ready)) {
          r->hdr10_ready = render_hdr10(r, source, metadata, bytes, pts, el_pts, view, width, height,
@@ -879,7 +869,7 @@ index 7460d49..dc7256a 100644
          trim_kept(r, r->hdr10_ready);
      }
      r->hdr10_ready = direct_clean(r, r->hdr10_ready);
-@@ -5603,7 +5635,7 @@ bool dvbridge_render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *s
+@@ -5603,21 +5631,22 @@ bool dvbridge_render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *s
  }
  
  static bool render_plain(struct dvbridge_renderer *r, const struct pl_frame *source, const struct dvbridge_plain *plain,
@@ -887,8 +877,10 @@ index 7460d49..dc7256a 100644
 +                         struct dvbridge_view view, int width, int height, const struct dvbridge_level1 *measured_l1)
  {
      r->headroom_again = false;
-     const bool ok = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
-@@ -5612,12 +5644,13 @@ static bool render_plain(struct dvbridge_renderer *r, const struct pl_frame *sou
+-    const bool ok = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain);
++    const bool ok = render_hdr10(r, source, NULL, 0, 0.0, NAN, view, width, height, plain, measured_l1);
+     /* Hades: what it has above white and below black goes on otherwise where libplacebo scales the picture, which is known
+      * once it is drawn: one more render when that changes */
      if (!r->headroom_again)
          return ok;
      r->headroom_again = false;
@@ -904,7 +896,7 @@ index 7460d49..dc7256a 100644
  {
      if (!r || !plain)
          return false;
-@@ -5631,23 +5664,23 @@ bool dvbridge_render_plain(struct dvbridge_renderer *r, const struct pl_frame *s
+@@ -5631,23 +5660,23 @@ bool dvbridge_render_plain(struct dvbridge_renderer *r, const struct pl_frame *s
      r->lut_tried = false;
      r->lut_applied = false;
      r->plain_vivid_tried = false;
@@ -933,7 +925,16 @@ index 7460d49..dc7256a 100644
          gamut_table_kept(r, r->hdr10_ready);
      }
      r->hdr10_ready = direct_clean(r, r->hdr10_ready);
-@@ -5858,11 +5891,10 @@ unsigned int dvbridge_render_step_levels(const struct dvbridge_renderer *r, bool
+@@ -5693,7 +5722,7 @@ bool dvbridge_render_plain_packed(struct dvbridge_renderer *r, const struct pl_f
+     }
+     r->tunnel_into = target;
+     r->tunnel_flip = flip;
+-    const bool drawn = dvbridge_render_plain(r, source, plain, view, 3840, 2160);
++    const bool drawn = dvbridge_render_plain(r, source, plain, view, 3840, 2160, NULL);
+     r->tunnel_into = NULL;
+     if (drawn && glGetError() != GL_NO_ERROR) {
+         r->ready = false;
+@@ -5858,13 +5887,12 @@ unsigned int dvbridge_render_step_levels(const struct dvbridge_renderer *r, bool
       * (no conversion of its pixels): the last of the levels, and no loss of fidelity. Measured in
       * delta E ITP over I, P and T of every pixel of profile 7 pictures, the composer's YCbCr is as
       * close to the picture as IPT or closer, however a display fills in a pair's right pixel */
@@ -946,9 +947,12 @@ index 7460d49..dc7256a 100644
 +    /* Hades: level 3 switches source transport 4:2:2 chroma upscaling to 2-tap bilinear for
 +     * both IPT and non-IPT source transport */
      if (r && r->source)
-         return ipt ? 0x9u : 0x1u;
+-        return ipt ? 0x9u : 0x1u;
++        return r->ipt_wanted ? 0x9u : 0x1u;
      /* Hades: a picture made larger as it is mapped to a display, which level 1 maps first (mapped_first()) */
-@@ -5880,6 +5912,12 @@ void dvbridge_render_use_ccm_composer(struct dvbridge_renderer *r, bool use)
+     return (r && !r->legacy_composer ? 0x9u : 0x3u) | (r && r->enlarges ? 0x2u : 0u);
+ }
+@@ -5880,6 +5908,12 @@ void dvbridge_render_use_ccm_composer(struct dvbridge_renderer *r, bool use)
          r->legacy_composer = !use;
  }
  
@@ -961,6 +965,15 @@ index 7460d49..dc7256a 100644
  void dvbridge_render_set_base_transfer(struct dvbridge_renderer *r, int transfer)
  {
      if (r)
+@@ -6075,7 +6109,7 @@ bool dvbridge_render_aside(struct dvbridge_renderer *aside, const struct dvbridg
+         if (!dvbridge_render_hdr10_mapping(aside, mapped ? mapping : NULL))
+             return false;
+     }
+-    return plain ? dvbridge_render_plain(aside, source, plain, view, width, height)
++    return plain ? dvbridge_render_plain(aside, source, plain, view, width, height, NULL)
+                  : dvbridge_render_hdr10(aside, source, metadata, bytes, pts, el_pts, view, width, height);
+ }
+ 
 diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
 index 4c62603..f2e8914 100644
 --- a/tools/dvbridge/dvbridge_render.h
@@ -986,22 +999,6 @@ index 4c62603..f2e8914 100644
  struct dvbridge_gamut_table {
      int asked;              /* DVBRIDGE_GAMUT_TABLE_* */
      int used;               /* the one the mapping took */
-diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
-index 5aad1ec..7490ca0 100644
---- a/tools/dvbridge/dvbridge_source.h
-+++ b/tools/dvbridge/dvbridge_source.h
-@@ -179,6 +179,11 @@ void dvbridge_source_packer_destroy(struct dvbridge_source_packer *packer);
- bool dvbridge_source_rows(struct dvbridge_source_packer *packer,
-                           const struct dvbridge_source_params *params, unsigned chroma, int width,
-                           int height, int x, int y, const unsigned margins[4], bool all);
-+/* Hades: bilinear 2-tap form of dvbridge_source_rows() for fidelity step-down level 3. */
-+bool dvbridge_source_rows_linear(struct dvbridge_source_packer *packer,
-+                                 const struct dvbridge_source_params *params, unsigned chroma,
-+                                 int width, int height, int x, int y, const unsigned margins[4],
-+                                 bool all);
- /* Hades: the same for a picture that is scaled (see DVBRIDGE_SOURCE_LUMA_LANCZOS): the composed planes
-  * of a source_width x source_height picture, its part view (NULL: all of it) drawn at width x height
-  * at x, y. Makes the luma of that size in a texture of the packer (*scaled_luma: the luma that the
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
 index 26e7517..c0fcef9 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
@@ -1057,7 +1054,7 @@ index 597fe08..979a539 100644
  //! by the tone mapping method of its video (ETONEMAPMETHOD) and the output as it is now
  bool WantsPlainMapping(const VideoPicture* picture, int toneMapMethod);
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
-index 2b00bd6..da734f7 100644
+index 2b00bd6..2170bf0 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
 @@ -28,6 +28,7 @@
@@ -1079,6 +1076,15 @@ index 2b00bd6..da734f7 100644
    UseGamutSetting();
    UseMmrTableSetting();
    UseCm40DefaultSetting();
+@@ -2349,7 +2354,7 @@ bool CDVBridgeGLES::PrepareTunnel(const Layer& base,
+   }
+   // (the raster of the output: the bridge refuses any other size)
+   dvbridge_render_set_picture(m_renderer, tunnelSerial);
+-  const bool drawn = m_direct || dvbridge_render_plain(m_renderer, &bl.frame, &plain, view, 3840, 2160);
++  const bool drawn = m_direct || dvbridge_render_plain(m_renderer, &bl.frame, &plain, view, 3840, 2160, nullptr);
+   LogNotes();
+   // Hades: the same picture drawn again, taken as its frame before made it (said once)
+   if (drawn && dvbridge_render_reused(m_renderer) && !m_reusedSaid)
 @@ -2562,6 +2567,19 @@ void CDVBridgeGLES::UseComposer(bool ccm)
    UseComposerSetting();
  }
@@ -1355,7 +1361,7 @@ index 198be5f..b80ee6b 100644
      "audiooutput.hadesautopassthroughdevice",
      "audiooutput.hadesdevicedisplay",
 diff --git a/xbmc/settings/Settings.cpp b/xbmc/settings/Settings.cpp
-index 372191c..f9f5b9f 100644
+index 372191c..1cffc14 100644
 --- a/xbmc/settings/Settings.cpp
 +++ b/xbmc/settings/Settings.cpp
 @@ -23,6 +23,7 @@
@@ -1366,10 +1372,10 @@ index 372191c..f9f5b9f 100644
  #include <mutex>
  #include <vector>
  #if defined(TARGET_DARWIN_TVOS)
-@@ -185,6 +186,132 @@ bool TakeOverBarsMargin(const TiXmlElement* root, CSettingsManager& manager)
-             CSettings::SETTING_SUBTITLES_HADESBARSMARGIN, CSettings::SETTING_SUBTITLES_MARGINVERTICAL,
-             vertical->GetValue());
+@@ -187,6 +188,134 @@ bool TakeOverBarsMargin(const TiXmlElement* root, CSettingsManager& manager)
    return true;
+ }
+ 
 +// Hades: the value that guisettings.xml has for a setting that this build no longer defines (an
 +// earlier build saved it): read once, when the settings are loaded, to take the choice over
 +std::string OldSettingXmlValue(const TiXmlElement* root, const char* id)
@@ -1496,10 +1502,12 @@ index 372191c..f9f5b9f 100644
 +    return true;
 +  }
 +  return false;
- }
- 
++}
++
  // ... and while Kodi runs, a boolean follows its new setting
-@@ -217,6 +344,67 @@ public:
+ class CHadesTakeOverSync : public ISettingCallback
+ {
+@@ -217,6 +346,67 @@ public:
    }
  };
  CHadesTakeOverSync g_hadesTakeOverSync;
@@ -1567,7 +1575,7 @@ index 372191c..f9f5b9f 100644
  } // namespace
  #endif
  
-@@ -382,6 +570,10 @@ bool CSettings::Load(const TiXmlElement* root, bool& updated)
+@@ -382,6 +572,10 @@ bool CSettings::Load(const TiXmlElement* root, bool& updated)
      updated = true;
    if (TakeOverBarsMargin(root, *GetSettingsManager()))
      updated = true;
@@ -1578,7 +1586,7 @@ index 372191c..f9f5b9f 100644
  #endif
  
    return Load(static_cast<const TiXmlNode*>(root));
-@@ -868,6 +1060,14 @@ void CSettings::InitializeISettingCallbacks()
+@@ -868,6 +1062,14 @@ void CSettings::InitializeISettingCallbacks()
  #endif
  #ifdef HADES_SETTING_TAKE_OVERS
    GetSettingsManager()->RegisterCallback(&g_hadesTakeOverSync, CHadesTakeOverSync::Modes());
@@ -1593,7 +1601,7 @@ index 372191c..f9f5b9f 100644
  #endif
  }
  
-@@ -888,6 +1088,9 @@ void CSettings::UninitializeISettingCallbacks()
+@@ -888,6 +1090,9 @@ void CSettings::UninitializeISettingCallbacks()
  #endif
  #ifdef HADES_SETTING_TAKE_OVERS
    GetSettingsManager()->UnregisterCallback(&g_hadesTakeOverSync);
@@ -1690,7 +1698,7 @@ index 971c1ff..69450f0 100644
    // Hades: and Dolby Vision through the converter of the board (and what the kernel says of the
    // converter behind the port, read again with this video: CDetectedProperty)
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index c95a830..6068faf 100644
+index c95a830..761684d 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 @@ -1150,6 +1150,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
@@ -2053,7 +2061,7 @@ index c95a830..6068faf 100644
 +      }
 +      if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRCURVE))
 +        mapping.curve = dvbridge_hdr10_curve_of_setting(
-+            settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRCURVE));
++            settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRCURVE), false);
 +      mapping.dynamic_target = true;
 +      mapping.contrast_recovery =
 +          settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMSDRRECOVERY)
@@ -2097,7 +2105,7 @@ index c95a830..6068faf 100644
 +        }
 +      if (settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRCURVE))
 +        mapping.curve = dvbridge_hdr10_curve_of_setting(
-+            settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRCURVE));
++            settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRCURVE), true);
 +      mapping.dynamic_target = true;
 +      mapping.contrast_recovery =
 +          settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDTMHDRRECOVERY)
@@ -2115,7 +2123,7 @@ index c95a830..6068faf 100644
 +        default: mapping.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65; break;
 +      }
 +      mapping.curve = dvbridge_hdr10_curve_of_setting(
-+          settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE));
++          settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10CURVE), true);
      }
      // (Hades: Dolby Vision: the automatic curve, the default, is libplacebo's spline, measured closest to a
      // studio's own grade; that of SMPTE ST 2094-10 Annex B.2 where the user chose it)
@@ -2342,7 +2350,7 @@ index c95a830..6068faf 100644
  {
    const unsigned int stalls = m_dvPresentStall.Stalls();
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-index 937641d..d47b1c1 100644
+index 937641d..3a5da90 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 @@ -361,6 +361,13 @@ public:
@@ -2387,7 +2395,7 @@ index 937641d..d47b1c1 100644
    std::atomic<bool> m_dvMeasureRestart{false};
 +  //! Hades: whether the warning about a wider gamut mapped to SDR was given (DVBridge: an SDR
 +  //! output does not signal the gamut of its picture, so the display is to be locked to it)
-+  std::atomic<bool> m_sdrWideGamutTold{false};
++  mutable std::atomic<bool> m_sdrWideGamutTold{false};
    uint64_t m_dvMeasureEpoch = 0;
    std::deque<double> m_dvMeasureSubmitted;
 +  //! Hades: the fast mode of the mapping (videoscreen.hadesdtmfastmode) measures every other

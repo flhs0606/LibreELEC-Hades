@@ -1,4 +1,4 @@
-From 883c020726ed8db6cce2f8768373cce05c2f9390 Mon Sep 17 00:00:00 2001
+From 50117c8e7ef1791c60e53add7c9fb8debf24a855 Mon Sep 17 00:00:00 2001
 From: zhang1yun1 <zhang1yun1@gmail.com>
 Date: Fri, 18 Dec 2026 10:01:56 +0800
 Subject: [PATCH] avtelemetry: add real-time A/V analysis probe and Web monitor
@@ -9,7 +9,7 @@ Zero-idle-cost telemetry probe for x86_64 (Intel/AMD/NVIDIA) with dual-track vid
  tools/dvbridge/dvbridge_render.c              |   63 +
  tools/dvbridge/dvbridge_render.h              |   14 +
  xbmc/application/Application.cpp              |    4 +
- xbmc/cores/VideoPlayer/VideoPlayer.cpp        |   23 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |   21 +
  xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |   20 +
  .../VideoRenderers/DVBridgeGLES.cpp           |   11 +
  .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |    5 +
@@ -32,9 +32,9 @@ Zero-idle-cost telemetry probe for x86_64 (Intel/AMD/NVIDIA) with dual-track vid
  xbmc/utils/avtelemetry/AVTelemetryVideoGL.cpp |  918 +++++++++
  xbmc/utils/avtelemetry/AVTelemetryVideoGL.h   |  184 ++
  xbmc/utils/avtelemetry/AVTelemetryWebUI.h     | 1313 ++++++++++++
- .../windowing/gbm/WinSystemGbmGLESContext.cpp |  142 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  141 ++
  xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   12 +
- 28 files changed, 8314 insertions(+), 3 deletions(-)
+ 28 files changed, 8311 insertions(+), 3 deletions(-)
  create mode 100644 xbmc/utils/avtelemetry/AVTelemetryAudioDSP.cpp
  create mode 100644 xbmc/utils/avtelemetry/AVTelemetryAudioDSP.h
  create mode 100644 xbmc/utils/avtelemetry/AVTelemetryHttpServer.cpp
@@ -51,10 +51,10 @@ Zero-idle-cost telemetry probe for x86_64 (Intel/AMD/NVIDIA) with dual-track vid
  create mode 100644 xbmc/utils/avtelemetry/AVTelemetryWebUI.h
 
 diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
-index dbf9382..a3f3f0c 100644
+index 9b241a1..59fdc61 100644
 --- a/tools/dvbridge/dvbridge_render.c
 +++ b/tools/dvbridge/dvbridge_render.c
-@@ -6770,6 +6770,69 @@ bool dvbridge_render_sent(const struct dvbridge_renderer *r, struct dvbridge_sen
+@@ -6766,6 +6766,69 @@ bool dvbridge_render_sent(const struct dvbridge_renderer *r, struct dvbridge_sen
      return sent->luma && sent->rows;
  }
  
@@ -150,7 +150,7 @@ index 3f96160..3c01d9a 100644
   * out in the source transport (dvbridge_source_gui_level()), asked for from the next frame on: 0,
   * the default; 1, the same bytes another way; 2, the simplified rounding (a code apart in values
 diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
-index 5de5659..a9cd4ff 100644
+index 796f104..e447026 100644
 --- a/xbmc/application/Application.cpp
 +++ b/xbmc/application/Application.cpp
 @@ -28,6 +28,7 @@
@@ -179,7 +179,7 @@ index 5de5659..a9cd4ff 100644
      if (m_ServiceManager)
        m_ServiceManager->DeinitStageThree();
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index c4c6a1a..ea0a821 100644
+index 98f3b7a..3ce55ff 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -44,6 +44,7 @@
@@ -190,7 +190,7 @@ index c4c6a1a..ea0a821 100644
  #include "VideoPlayerAudio.h"
  #include "VideoPlayerRadioRDS.h"
  #include "VideoPlayerVideo.h"
-@@ -1609,6 +1610,20 @@ void CVideoPlayer::SaveInputStreamState()
+@@ -1609,6 +1610,18 @@ void CVideoPlayer::SaveInputStreamState()
    }
    else
      m_pInputStream->SaveCurrentState({});
@@ -206,12 +206,10 @@ index c4c6a1a..ea0a821 100644
 +    }
 +    KODI::UTILS::AVTELEMETRY::CAVTelemetryService::Get().OnPlaybackStarted(title);
 +  }
-+
-+  return true;
  }
  
  void CVideoPlayer::CloseDemuxer()
-@@ -2714,6 +2729,12 @@ void CVideoPlayer::PlayLoop()
+@@ -2714,6 +2727,12 @@ void CVideoPlayer::PlayLoop()
  
      // update player state
      UpdatePlayState(200);
@@ -224,7 +222,7 @@ index c4c6a1a..ea0a821 100644
      CheckPGSPreferredSubtitle();
  
      // make sure we run subtitle process here
-@@ -5146,6 +5167,7 @@ bool CVideoPlayer::UpdateClosingItem(CFileItem& item, bool& closed)
+@@ -5146,6 +5165,7 @@ bool CVideoPlayer::UpdateClosingItem(CFileItem& item, bool& closed)
  void CVideoPlayer::OnExit()
  {
    CLog::Log(LOGINFO, "CVideoPlayer::OnExit()");
@@ -232,7 +230,7 @@ index c4c6a1a..ea0a821 100644
    m_speechSync->Stop(); // (Hades: the speech sync of subtitles ends with the playback)
    m_pgsProbe.Reset(false, "");
    m_seekPending->Clear(); // (Hades)
-@@ -8273,6 +8295,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+@@ -8273,6 +8293,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
    OffsetReadAnew();
    // Hades: the sound heard by the speech sync of subtitles starts again elsewhere
    m_speechSync->Flush();
@@ -321,7 +319,7 @@ index 7971688..258dedb 100644
    return true;
  }
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
-index 8853eff..afc6cc3 100644
+index ada4ccd..5c6650d 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
 @@ -1873,6 +1873,17 @@ unsigned int CDVBridgeGLES::GetPQTexture() const
@@ -8585,7 +8583,7 @@ index 0000000..47138fe
 +
 +} // namespace KODI::UTILS::AVTELEMETRY
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index 932a574..4c0172f 100644
+index dac22b5..481e938 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 @@ -116,6 +116,7 @@ extern "C"
@@ -8616,7 +8614,7 @@ index 932a574..4c0172f 100644
      KeepDVBridgeFrame();
      SendDisplayReset();
      return;
-@@ -978,6 +985,58 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -978,6 +985,57 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
        }
        else if (m_dvPrepared.clean && m_dvVerify.WantsCopy())
          copied = m_dvBridge->VerifyKeep();
@@ -8649,8 +8647,7 @@ index 932a574..4c0172f 100644
 +            }
 +          }
 +          else if (m_dvBridge->HasWholePQTexture() &&
-+                   (!hadDrawnOver || m_dvBridge->GuiInPlace() ||
-+                    (!hadOverlaysOver && foldGuiTexture != 0)))
++                   (!m_dvDrawnOver || m_dvBridge->GuiInPlace()))
 +          {
 +            // Tier 1b: Converted / Low-Latency whole clean PQ texture (no OSD baked in)
 +            telemetry.SubmitVideoGL2D(m_dvBridge->GetPQTexture(),
@@ -8675,7 +8672,7 @@ index 932a574..4c0172f 100644
        // The way that waits: for the GPU here, and then for the flip in the commit. A frame
        // ahead (see CDVAhead): the kernel waits for the GPU, by the fence of the frame, and
        // the commit returns at once.
-@@ -1163,6 +1222,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -1163,6 +1221,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
        }
      }
      // Hades: (a check whose frame was not packed: nothing to compare)
@@ -8683,7 +8680,7 @@ index 932a574..4c0172f 100644
      if (m_dvVerifyPending)
      {
        m_dvVerifyPending = false;
-@@ -1402,6 +1462,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -1402,6 +1461,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
        }
        // Nothing was prepared this pass (before the first frame, after a flush): no buffer swap
        // paces the loop, so wait as the ordinary path does when nothing is rendered.
@@ -8691,7 +8688,7 @@ index 932a574..4c0172f 100644
        DVAheadForgetFlip(); // (the next flip does not follow the last one)
        KODI::TIME::Sleep(10ms);
      }
-@@ -1411,6 +1472,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -1411,6 +1471,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
      SendDisplayReset();
      return;
    }
@@ -8699,7 +8696,7 @@ index 932a574..4c0172f 100644
    // Hades: a change of the output that waits for the next one (CModeChangeHold): nothing is
    // committed meanwhile, and the display keeps the picture it has. VideoPlayer is told that the
    // display is back all the same: the picture whose output the change waits for comes from it.
-@@ -7913,6 +7975,28 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+@@ -7913,6 +7974,28 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
    m_dvConvertBridge->SetConversionMapping(WithFilmBlack(m_dvConvertMapping, layer.video));
    // Hades: sharpened as it is copied, where that is asked for (PictureSharpness()); and the colour set by hand (3.0)
    const bool extras = BridgeExtras(false, false, ConversionPrimaries(), true);
@@ -8728,7 +8725,7 @@ index 932a574..4c0172f 100644
    // Hades: adapted to the display (an HDR10 target): what it costs, in the line of every 10 s
    const bool adapted = m_dvConvertMapping.enabled &&
                         m_dvConvertMapping.target == DVBRIDGE_HDR10_TARGET_HDR10;
-@@ -10719,6 +10803,7 @@ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& laye
+@@ -10719,6 +10802,7 @@ int CWinSystemGbmGLESContext::RenderHdr10Tunnel(const CDVBridgeGLES::Layer& laye
    m_tunnelLight.reset();
    m_tunnelSerial = serial;
    m_dvRepeat = false;
@@ -8736,7 +8733,7 @@ index 932a574..4c0172f 100644
    m_dvPrepared = {}; // (a picture of the tunnel is never kept on the screen in place of a new one)
    m_dvFramePts = layer.pts;
    m_dvStepFrame = {};
-@@ -11792,6 +11877,12 @@ void CWinSystemGbmGLESContext::DVMeasuredMetadata(const CDVBridgeGLES::Layer& la
+@@ -11792,6 +11876,12 @@ void CWinSystemGbmGLESContext::DVMeasuredMetadata(const CDVBridgeGLES::Layer& la
        this);
    dvbridge_measured_l1 l1;
    const bool measured = dvbridge_measured_take(m_dvMeasured.get(), layer.pts, &l1);
@@ -8749,7 +8746,7 @@ index 932a574..4c0172f 100644
    ++m_dvMeasureFrames;
    m_dvMeasureLate += !measured;
    m_dvMeasureCuts += measured && l1.refresh;
-@@ -11946,6 +12037,12 @@ void CWinSystemGbmGLESContext::DVHdr10PlusMetadata(const CDVBridgeGLES::Layer& l
+@@ -11946,6 +12036,12 @@ void CWinSystemGbmGLESContext::DVHdr10PlusMetadata(const CDVBridgeGLES::Layer& l
        measured.min = l1.min_pq;
        measured.max = l1.max_pq;
        measured.avg = l1.avg_pq;
@@ -8762,7 +8759,7 @@ index 932a574..4c0172f 100644
      }
      // (the measurement failed to set up for this picture, the first one it was asked for: as above)
      if (!DVBRIDGE::Hdr10PlusFillFor(true, DVBRIDGE::MeasurementUnavailable()))
-@@ -12068,6 +12165,12 @@ void CWinSystemGbmGLESContext::DVHdrVividMetadata(const CDVBridgeGLES::Layer& la
+@@ -12068,6 +12164,12 @@ void CWinSystemGbmGLESContext::DVHdrVividMetadata(const CDVBridgeGLES::Layer& la
      measured.min = l1.min_pq;
      measured.max = l1.max_pq;
      measured.avg = l1.avg_pq;
@@ -8775,7 +8772,7 @@ index 932a574..4c0172f 100644
      if (DVBRIDGE::MeasurementUnavailable())
        return;
      out = m_dvHdrVividMeasure.After(cut, measured);
-@@ -12105,6 +12208,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+@@ -12105,6 +12207,7 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
  {
    m_dvFrame = false;
    m_dvRepeat = false;
@@ -8783,7 +8780,7 @@ index 932a574..4c0172f 100644
    m_dvPrepared = {};
    m_tunnelSerial = 0;
    m_dvFramePts = layer.pts;
-@@ -12497,6 +12601,38 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+@@ -12497,6 +12600,38 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
    }
    else
      m_dvShown = {};
@@ -8822,7 +8819,7 @@ index 932a574..4c0172f 100644
    // The load it turned out to be of: the same frame, with or without its residual.
    uint64_t load = 0;
    if (m_dvFrame && foreseen != 0)
-@@ -14183,6 +14319,7 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
+@@ -14183,6 +14318,7 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
    m_dvShown = {};
    m_dvPrepared = {};
    m_dvRepeat = false;
@@ -8830,7 +8827,7 @@ index 932a574..4c0172f 100644
    m_dvVerifyPending = false;
    m_dvVerifyShownCopied = false;
    m_dvFailedFrames = 0;
-@@ -15537,6 +15674,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
+@@ -15537,6 +15673,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
    m_dvShown = {};
    m_dvPrepared = {};
    m_dvRepeat = false;
@@ -8838,16 +8835,16 @@ index 932a574..4c0172f 100644
    m_dvVerifyPending = false;
    m_dvVerifyShownCopied = false;
    m_dvFailedFrames = 0;
-@@ -16803,6 +16941,8 @@ void CWinSystemGbmGLESContext::MiniInfoArea()
+@@ -16528,6 +16665,8 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+     m_outputSent = std::move(output);
    }
-   const float w = static_cast<float>(m_nWidth), h = static_cast<float>(m_nHeight);
-   CGUIDialogHadesMiniInfo::Inset({left / w, top / h, 1.0f - right / w, 1.0f - bottom / h});
+   AnnouncePlaybackMode(info);
 +  if (KODI::UTILS::AVTELEMETRY::CAVTelemetryService::Get().IsActive())
 +    KODI::UTILS::AVTELEMETRY::CAVTelemetryService::Get().UpdateDisplayInfoMap(info);
- }
- 
- void CWinSystemGbmGLESContext::AnnouncePlaybackMode(const std::map<std::string, std::string>& info)
-@@ -19237,6 +19377,7 @@ bool CWinSystemGbmGLESContext::DestroyWindowSystem()
+   // Hades: ... what arrives from the source and what happened to the video, page or no page
+   if (!force)
+     WatchPlayback(info, now);
+@@ -19237,6 +19376,7 @@ bool CWinSystemGbmGLESContext::DestroyWindowSystem()
    m_dvBridge.reset();
    EndDVConversion();
    ReleaseGuiComposite();
@@ -8855,7 +8852,7 @@ index 932a574..4c0172f 100644
    return CWinSystemGbmEGLContext::DestroyWindowSystem();
  }
  #else
-@@ -19257,6 +19398,7 @@ bool CWinSystemGbmGLESContext::SetStereoModeInPlace(RESOLUTION_INFO& res)
+@@ -19257,6 +19397,7 @@ bool CWinSystemGbmGLESContext::SetStereoModeInPlace(RESOLUTION_INFO& res)
  bool CWinSystemGbmGLESContext::DestroyWindowSystem()
  {
    ReleaseGuiComposite();
@@ -8864,7 +8861,7 @@ index 932a574..4c0172f 100644
  }
  #endif
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-index 8917138..16f993f 100644
+index 700a823..2f585d5 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 @@ -2898,6 +2898,18 @@ private:

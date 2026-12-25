@@ -1,4 +1,4 @@
-From e02e21f0ab69fd63ab6d75c44c77c9beef98913b Mon Sep 17 00:00:00 2001
+From 316e7ac1f639c288d9ec06e02a8455ba9d1eb1c5 Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
 Date: Wed, 23 Dec 2026 21:41:49 +0800
 Subject: [PATCH] videorenderers: fast ChromaStepDown bailout on 4K50/60 and

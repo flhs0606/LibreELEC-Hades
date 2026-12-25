@@ -1,4 +1,4 @@
-From a69b8889f15728f5a6465aa642443a60ab87c72d Mon Sep 17 00:00:00 2001
+From d6152d167efcb4980acbc6ef9bdb032bd0c3c87b Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
 Date: Thu, 24 Dec 2026 08:00:33 +0800
 Subject: [PATCH] videoplayer: AVS2/AVS3 multithread, zero-copy P016,
@@ -90,7 +90,7 @@ index 9fd4f73..ae4f83f 100644
      formats.push_back(AV_PIX_FMT_YUV420P10);
      formats.push_back(AV_PIX_FMT_YUV420P12);
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 0b91e19..c4c6a1a 100644
+index ac3e2bf..98f3b7a 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -2323,6 +2323,8 @@ void CVideoPlayer::Prepare()

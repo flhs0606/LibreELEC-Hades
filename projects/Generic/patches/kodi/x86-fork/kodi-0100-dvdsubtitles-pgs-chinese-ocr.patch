@@ -1,4 +1,4 @@
-From b271260aaf41f6e325b4b4648afc7bdabd7641a0 Mon Sep 17 00:00:00 2001
+From 0390c3af812c29340435842135e32370236eda5d Mon Sep 17 00:00:00 2001
 From: mephis <flhs0606@gmail.com>
 Date: Tue, 8 Dec 2026 15:42:41 +0800
 Subject: [PATCH] dvdsubtitles: identify Chinese PGS subtitles with a local OCR
@@ -23,13 +23,13 @@ Subject: [PATCH] dvdsubtitles: identify Chinese PGS subtitles with a local OCR
  xbmc/cores/VideoPlayer/DVDSubtitles/PGSOcr.h  |  50 +
  .../VideoPlayer/DVDSubtitles/PGSProbe.cpp     | 941 ++++++++++++++++++
  .../cores/VideoPlayer/DVDSubtitles/PGSProbe.h |  50 +
- xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 194 +++-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 196 +++-
  xbmc/cores/VideoPlayer/VideoPlayer.h          |  16 +-
  xbmc/cores/VideoSettings.h                    |   2 +
  xbmc/settings/DisplaySettings.cpp             |   3 +
  xbmc/settings/SettingConditions.cpp           |   4 +
  xbmc/settings/Settings.h                      |   3 +
- 24 files changed, 2623 insertions(+), 10 deletions(-)
+ 24 files changed, 2625 insertions(+), 10 deletions(-)
  create mode 100644 cmake/modules/FindONNXRuntime.cmake
  create mode 100644 xbmc/cores/VideoPlayer/DVDSubtitles/PGS-OCR.md
  create mode 100644 xbmc/cores/VideoPlayer/DVDSubtitles/PGSActivity.h
@@ -2619,7 +2619,7 @@ index 0000000..83aeac3
 +  const std::unique_ptr<Impl> m_impl;
 +};
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 4f41457..3d0252d 100644
+index 4f41457..67828c7 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -37,6 +37,7 @@
@@ -2751,10 +2751,10 @@ index 4f41457..3d0252d 100644
 +          ReopenSubtitleStream(st, pMsg2->IsAutomatic());
 +          if (pMsg2->IsAutomatic() && st.IsCurrent(m_CurrentSubtitle))
 +          {
-+            m_processInfo->GetVideoSettingsLocked().SetSubtitleStream(pMsg2->GetStreamId());
++            m_processInfo->GetVideoSettingsLocked().SetSubtitleStream(index);
 +            NotifySubtitleUpdate(SubtitleChange::FLAG_STREAMINFO_CHANGE);
 +            CLog::Log(LOGDEBUG, "PGS identification: automatically selected subtitle index={}",
-+                      pMsg2->GetStreamId());
++                      index);
 +          }
          }
        }
@@ -2854,7 +2854,7 @@ index 4f41457..3d0252d 100644
    if (s.type == StreamType::NONE)
      info.name += "(Invalid)";
  
-@@ -10418,8 +10512,100 @@ void CVideoPlayer::GetSubtitleStreamInfo(int index, SubtitleStreamInfo& info) co
+@@ -10418,8 +10512,102 @@ void CVideoPlayer::GetSubtitleStreamInfo(int index, SubtitleStreamInfo& info) co
                      STREAM_SOURCE_MASK(s.source) == STREAM_SOURCE_TEXT;
  }
  
@@ -2903,10 +2903,12 @@ index 4f41457..3d0252d 100644
 +      StreamType::SUBTITLE, m_CurrentSubtitle.source, m_CurrentSubtitle.demuxerId, m_CurrentSubtitle.id);
 +  m_pgsAutoSwitchDone = true;
 +  if (selected != current)
++  {
 +    const auto& selStream = m_SelectionStreams.Get(StreamType::SUBTITLE, selected);
 +    m_messenger.Put(std::make_shared<CDVDMsgPlayerSetSubtitleStream>(
 +        m_SelectionStreams.Playback(), selStream.source, selStream.demuxerId,
 +        selStream.source == STREAM_SOURCE_NONE ? selected : selStream.id, true));
++  }
 +}
 +
 +int CVideoPlayer::FindPGSPreferredSubtitle(int preference)
