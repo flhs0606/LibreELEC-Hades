@@ -9,7 +9,7 @@ drm_dvbridge_pcon.h and amdgpu PCON tunnel implementation.
 diff --git a/include/drm/drm_dvbridge_pcon.h b/include/drm/drm_dvbridge_pcon.h
 --- a/include/drm/drm_dvbridge_pcon.h
 +++ b/include/drm/drm_dvbridge_pcon.h
-@@ -240,6 +240,22 @@
+@@ -240,6 +240,30 @@
  	/* (inside the function: a file that includes this header for the identity alone has no
  	 * unused list) */
  	static const struct drm_dvbridge_pcon_converter list[] = {
@@ -29,10 +29,18 @@ diff --git a/include/drm/drm_dvbridge_pcon.h b/include/drm/drm_dvbridge_pcon.h
 +			.sw_minor_rev = 0x34,
 +			.seen = "Chrontel CH7218 DP to HDMI adapter, AMD Radeon 780M (DCN 3.1.4), 4K23.976",
 +		},
++		{
++			.oui = { 0x2b, 0x02, 0xf0 },
++			.device_id = { 'C', 'H', '7', '2', '1', '8' },
++			.hw_rev = 0x44,
++			.sw_major_rev = 0x70,
++			.sw_minor_rev = 0x28,
++			.seen = "Chrontel CH7218 DP to HDMI adapter, hw 4.4, sw 112.40",
++		},
  		{ .seen = NULL },
  	};
  
-@@ -294,8 +310,8 @@
+@@ -294,8 +318,8 @@
  		return "the converter is set to convert or compress the picture (its protocol converter control registers)";
  	if (r->dsc)
  		return "the stream is compressed (DSC)";
