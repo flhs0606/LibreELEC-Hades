@@ -19,7 +19,7 @@
 #           mutants of that.
 #   converterlayout  the sound of a Tiger Lake port through a converter to HDMI (linux-9845): the steps of issues 56 and 76
 #                 on a model of the display that stops for good when the layout changes while it sends, what is left
-#                 as it was, the display turned off and on when it stopped all the same, and 27 variants that the test catches
+#                 as it was, the display turned off and on when it stopped all the same, and 34 variants that the test catches
 #   hdmiclock  the pixel clock and the audio clock of HDMI on amdgpu (linux-9850 to 9852): the functions of the driver
 #           that make them (hdmi_clock.py), with every patch of the recipe and without those three, on every mode of
 #           CTA-861 and HDMI at its two rates, in each encoding and depth that TMDS carries: none further from the exact
@@ -202,11 +202,11 @@ stage_converterlayout() {
   tb=$(kernel_archive "$T") || { rg_item converterlayout FAILED "$tb"; return 1; }
   rg_fresh "$S"
   tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/sound/hda/codecs/hdmi/'{hdmi,intelhdmi}.c \
-    '*/drivers/gpu/drm/i915/display/intel_audio.c' ||
+    '*/drivers/gpu/drm/i915/display/'{intel_audio,intel_ddi}.c ||
     { rg_item converterlayout FAILED "unpack $tb"; return 1; }
   rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/converter_layout.py" "$S"
   if [ "$(rg_exit "$L")" = 0 ] && [ "$(rg_san "$L")" = 0 ] &&
-     [ "$(rg_last "$L")" = 'PASS: the sound of a Tiger Lake port through a converter, 27 variants caught' ]; then
+     [ "$(rg_last "$L")" = 'PASS: the sound of a Tiger Lake port through a converter, 34 variants caught' ]; then
     rg_item converterlayout PASSED "the sound of a Tiger Lake port through a converter to HDMI"
   else
     rg_item converterlayout FAILED "exit $(rg_exit "$L"), $(rg_last "$L")"
