@@ -819,8 +819,8 @@ check_is_compatible() {
   # update of another variant (e.g. official LibreELEC on Hades) would silently drop its features
   old_variant_id="$(get_variant_id "/sysroot")"
   new_variant_id="$(get_variant_id "/update")"
-  if [ -n "${old_variant_id}" -a "${old_variant_id}" != "${new_variant_id}" ] && hades_off; then
-    # (every protection off: another variant placed by hand is installed as LibreELEC does, with the boot menu and the
+  if [ -n "${old_variant_id}" -a "${old_variant_id}" != "${new_variant_id}" ] && { hades_off || ! hades_sb_on; }; then
+    # (non-Secure Boot or every protection off: another variant placed by hand is installed with the boot menu and
     # boot loader that are there, which start it by its two files: its own steps are not run here)
     HADES_BOOTLOADER=no
   elif [ -n "${old_variant_id}" -a "${old_variant_id}" != "${new_variant_id}" ]; then
@@ -3567,6 +3567,7 @@ hades_update_used() {
 # kernel log say what it lacks. With "any" (as in LibreELEC), nothing is checked. 1: not installed.
 hades_update_incoming() {
   local log="$UPDATE_ROOT/.tmp/hades-incoming.log" dir="$UPDATE_ROOT/.tmp/incoming" ch=usr/share/hades/update f rc
+  hades_sb_on || return 0
   if ! hades_sb_on && [ "$HADES_OTHER" != yes ] && [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
     return 0
   fi
@@ -3682,7 +3683,7 @@ hades_update_gate() {
   # (Hades: nothing while the trust of the update channel could not be settled in this start, hades_update_anchor: no
   # update is installed under rules older than those the channel last gave; it waits in the folder, with or without
   # Secure Boot)
-  if [ -n "$HADES_UPDATE_UNSURE" ] && ! hades_off; then
+  if [ -n "$HADES_UPDATE_UNSURE" ] && ! hades_off && hades_sb_on; then
     hades_update_fail other 0 "The update was not installed: $HADES_UPDATE_UNSURE. It is left in the update folder."
     return 1
   fi
@@ -3709,6 +3710,8 @@ hades_update_gate() {
     return 0
   fi
   hades_sb_on && return 0
+  hades_update_say "an update placed in the update folder is installed without a signature check (fork default)"
+  return 0
   if [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
     # (Hades: with a yes at the computer, as everything that lowers the protection: a program can choose "any" for
     # itself. Without it, the choice goes back to asking, and the update waits in the folder as one that was not

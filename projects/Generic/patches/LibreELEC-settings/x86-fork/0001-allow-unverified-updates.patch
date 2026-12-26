@@ -1,0 +1,45 @@
+From 6344af2b47b4a78725ce1db63f01f3c87b693fdb Mon Sep 17 00:00:00 2001
+From: mephis <flhs0606@gmail.com>
+Date: Sat, 26 Dec 2026 20:27:36 +0800
+Subject: [PATCH] LibreELEC-settings: skip manual update prompt without Secure
+ Boot
+
+---
+ resources/lib/modules/updates.py | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/resources/lib/modules/updates.py b/resources/lib/modules/updates.py
+index 02cf10c..3807131 100644
+--- a/resources/lib/modules/updates.py
++++ b/resources/lib/modules/updates.py
+@@ -364,7 +364,7 @@ class updates(modules.Module):
+         if value:
+             self.struct['update']['settings']['UpdateNotify']['value'] = value
+         # Hades: the choice for an update placed by hand, as the init reads it
+-        if self.HADES_MANUAL:
++        if self.HADES_MANUAL and hades_update.secure_boot():
+             self.struct['update']['settings']['ManualUpdates']['value'] = \
+                 '0' if self.hades_any() else '1'
+         else:
+@@ -465,7 +465,8 @@ class updates(modules.Module):
+     def hades_any(self):
+         '''Whether an update placed by hand is installed without a question: chosen here, or (3.0) with every protection
+         off (System > Seal)'''
+-        return (hades_update.manual_choice(self.HADES_MANUAL) == hades_update.MANUAL_ANY
++        return (not hades_update.secure_boot()
++                or hades_update.manual_choice(self.HADES_MANUAL) == hades_update.MANUAL_ANY
+                 or hades_protect.everything_off(self.HADES_PROTECTION))
+ 
+     def install_another_build(self, listItem=None):
+@@ -1627,6 +1628,8 @@ class updates(modules.Module):
+     def hades_look_at_placed(self, now=None):
+         '''One look at the update folder (from hadesPlacedThread). Returns what was done, or None.'''
+         now = time.monotonic() if now is None else now
++        if not hades_update.secure_boot():
++            return None
+         if self.struct['update']['settings']['ManualUpdates']['value'] != '1':
+             return None
+         if hades_update._downloading.locked() or getattr(self, 'hades_downloaded', False):
+-- 
+2.43.0
+

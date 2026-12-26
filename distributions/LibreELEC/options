@@ -29,7 +29,9 @@
     BUILDER_VERSION="${BUILDER_VERSION-3.0.1}"
   fi
 # The version of the Hades series that this tree is, in the name of the image (scripts/image).
-  CUSTOM_VERSION="${CUSTOM_VERSION:-Hades-F3.0.1.0}"
+  CUSTOM_VERSION="${CUSTOM_VERSION:-Hades-F3.0.1.1}"
+# Fork: disable upstream signed update channel detection and allow free manual updates.
+  HADES_UPDATE_CHANNEL="${HADES_UPDATE_CHANNEL:-no}"
 
 # Welcome Message for SSH Server (up to 5 Lines)
   GREETING0="##############################################"

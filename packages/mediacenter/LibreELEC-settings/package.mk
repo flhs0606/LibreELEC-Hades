@@ -16,6 +16,9 @@ if [ "${TARGET_ARCH}" = "x86_64" ]; then
 fi
 # Hades: the update channel of LibreELEC Hades, which the add-on reads (hades-update-channel)
 PKG_DEPENDS_TARGET+=" hades-update-channel"
+if [ "${PROJECT}" = "Generic" ]; then
+  PKG_PATCH_DIRS+=" x86-fork"
+fi
 PKG_LONGDESC="LibreELEC-settings: is a settings dialog for LibreELEC"
 
 PKG_MAKE_OPTS_TARGET="ADDON_VERSION=${OS_VERSION} \
