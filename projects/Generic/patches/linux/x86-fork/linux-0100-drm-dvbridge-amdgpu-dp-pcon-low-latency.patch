@@ -1,0 +1,206 @@
+From: Hades Fork <fork@libreelec.local>
+Subject: [PATCH] drm/dvbridge, amdgpu: allow Low-Latency DV and CH7218 probe on DP-to-HDMI PCONs
+
+Restore Low-Latency Dolby Vision (LLDV) and misreporting active PCON
+(Chrontel CH7218) probing/allowlisting on top of Hades 3.0.1's common
+drm_dvbridge_pcon.h and amdgpu PCON tunnel implementation.
+
+---
+diff --git a/include/drm/drm_dvbridge_pcon.h b/include/drm/drm_dvbridge_pcon.h
+--- a/include/drm/drm_dvbridge_pcon.h
++++ b/include/drm/drm_dvbridge_pcon.h
+@@ -240,6 +240,22 @@
+ 	/* (inside the function: a file that includes this header for the identity alone has no
+ 	 * unused list) */
+ 	static const struct drm_dvbridge_pcon_converter list[] = {
++		{
++			.oui = { 0x2b, 0x02, 0xf0 },
++			.device_id = { 'C', 'H', '7', '2', '1', '8' },
++			.hw_rev = 0x44,
++			.sw_major_rev = 0x88,
++			.sw_minor_rev = 0x0d,
++			.seen = "Chrontel CH7218 USB-C to HDMI, AMD Radeon 680M (DCN 3.1.2) / Intel Alder Lake-P, 4K23.976 and 4K60",
++		},
++		{
++			.oui = { 0x2b, 0x02, 0xf0 },
++			.device_id = { 'C', 'H', '7', '2', '1', '8' },
++			.hw_rev = 0x44,
++			.sw_major_rev = 0x70,
++			.sw_minor_rev = 0x34,
++			.seen = "Chrontel CH7218 DP to HDMI adapter, AMD Radeon 780M (DCN 3.1.4), 4K23.976",
++		},
+ 		{ .seen = NULL },
+ 	};
+ 
+@@ -294,8 +310,8 @@
+ 		return "the converter is set to convert or compress the picture (its protocol converter control registers)";
+ 	if (r->dsc)
+ 		return "the stream is compressed (DSC)";
+-	if (r->low_latency || r->hdmi14b)
+-		return "Low-Latency and the HDMI 1.4b signal were not seen through a converter";
++	if (r->hdmi14b)
++		return "the HDMI 1.4b signal was not seen through a converter";
+ 	if (r->hdr10t || r->hdr10plus)
+ 		return "HDR over the tunnel and HDR10+ were not seen through a converter";
+ 	return NULL;
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -69,6 +69,7 @@
+ #include <drm/drm_fixed.h>
+ #include <drm/drm_mode.h>
+ #include <drm/drm_probe_helper.h>
++#include <drm/display/drm_dp_helper.h>
+ #include <drm/display/drm_dp_mst_helper.h>
+ #include <drm/display/drm_hdmi_helper.h>
+ #include "amdgpu_dm_dvbridge.h"
+@@ -1281,7 +1282,8 @@
+ 	u8 bytes[DRM_DVBRIDGE_PCON_ID_SIZE];
+ 	struct drm_dvbridge_sink dv;
+ 	u8 control[3] = {};
+-	bool converts = false, unread = false;
++	bool converts = false, unread = false, probed_branch = false;
++	struct drm_dp_desc probed_desc = {};
+ 	char regs[96] = "";
+ 
+ 	if (!aconnector->dvbridge_pcon_property)
+@@ -1289,13 +1291,40 @@
+ 	if (link && sink && sink->sink_signal == SIGNAL_TYPE_DISPLAY_PORT &&
+ 	    !aconnector->mst_root && !aconnector->mst_mgr.mst_state &&
+ 	    (link->type == dc_connection_single || link->type == dc_connection_sst_branch)) {
++		const bool uhbr = link->dpcd_caps.channel_coding_cap.bits.DP_128b_132b_SUPPORTED;
++
+ 		drm_dvbridge_edid_read(sink->dc_edid.raw_edid, sink->dc_edid.length, &dv);
+ 		where = drm_dvbridge_pcon_route(link->dpcd_caps.is_branch_dev,
+ 						link->dpcd_caps.dongle_type ==
+ 						DISPLAY_DONGLE_DP_HDMI_CONVERTER,
+-						connector->display_info.is_hdmi, false,
+-						link->dpcd_caps.channel_coding_cap.bits.DP_128b_132b_SUPPORTED,
+-						drm_dvbridge_sink_takes(&dv, false));
++						connector->display_info.is_hdmi, false, uhbr,
++						drm_dvbridge_sink_takes(&dv, false) ||
++						drm_dvbridge_sink_takes(&dv, true));
++		/*
++		 * Some active DP-to-HDMI PCONs (e.g. Chrontel CH7218) leave
++		 * DP_DOWNSTREAMPORT_PRESENT bit 0 clear while still exposing a valid
++		 * branch descriptor (0x0500..0x050b) and/or DP CEC tunneling (0x3000).
++		 */
++		if (!link->dpcd_caps.is_branch_dev && connector->display_info.is_hdmi && !uhbr) {
++			bool has_oui = false, cec_tunnel = false;
++			u8 cec_cap = 0;
++
++			if (!drm_dp_read_desc(&aconnector->dm_dp_aux.aux, &probed_desc, true)) {
++				const u8 *o = probed_desc.ident.oui;
++
++				has_oui = (o[0] | o[1] | o[2]) != 0 &&
++					  (o[0] & o[1] & o[2]) != 0xff;
++			}
++			if (drm_dp_dpcd_read_byte(&aconnector->dm_dp_aux.aux,
++						  DP_CEC_TUNNELING_CAPABILITY,
++						  &cec_cap) == 0 &&
++			    (cec_cap & DP_CEC_TUNNELING_CAPABLE))
++				cec_tunnel = true;
++			if (has_oui || cec_tunnel) {
++				where = DRM_DVBRIDGE_PCON_WHERE_BRANCH;
++				probed_branch = true;
++			}
++		}
+ 	}
+ 	if (where != DRM_DVBRIDGE_PCON_WHERE_NONE) {
+ 		const bool branch = where == DRM_DVBRIDGE_PCON_WHERE_BRANCH;
+@@ -1303,21 +1332,29 @@
+ 
+ 		id.where = where;
+ 		id.dpcd_rev = link->dpcd_caps.dpcd_rev.raw;
+-		id.oui[0] = oui >> 16;
+-		id.oui[1] = oui >> 8;
+-		id.oui[2] = oui;
+-		memcpy(id.device_id, branch ? link->dpcd_caps.branch_dev_name :
+-					      link->dpcd_caps.sink_dev_id_str, sizeof(id.device_id));
+-		id.hw_rev = branch ? link->dpcd_caps.branch_hw_revision :
+-				     link->dpcd_caps.sink_hw_revision;
+-		id.sw_major_rev = branch ? link->dpcd_caps.branch_fw_revision[0] :
+-					   link->dpcd_caps.sink_fw_revision[0];
+-		id.sw_minor_rev = branch ? link->dpcd_caps.branch_fw_revision[1] :
+-					   link->dpcd_caps.sink_fw_revision[1];
++		if (probed_branch) {
++			memcpy(id.oui, probed_desc.ident.oui, sizeof(id.oui));
++			memcpy(id.device_id, probed_desc.ident.device_id, sizeof(id.device_id));
++			id.hw_rev = probed_desc.ident.hw_rev;
++			id.sw_major_rev = probed_desc.ident.sw_major_rev;
++			id.sw_minor_rev = probed_desc.ident.sw_minor_rev;
++		} else {
++			id.oui[0] = oui >> 16;
++			id.oui[1] = oui >> 8;
++			id.oui[2] = oui;
++			memcpy(id.device_id, branch ? link->dpcd_caps.branch_dev_name :
++						      link->dpcd_caps.sink_dev_id_str, sizeof(id.device_id));
++			id.hw_rev = branch ? link->dpcd_caps.branch_hw_revision :
++					     link->dpcd_caps.sink_hw_revision;
++			id.sw_major_rev = branch ? link->dpcd_caps.branch_fw_revision[0] :
++						   link->dpcd_caps.sink_fw_revision[0];
++			id.sw_minor_rev = branch ? link->dpcd_caps.branch_fw_revision[1] :
++						   link->dpcd_caps.sink_fw_revision[1];
++		}
+ 		/* and the capabilities that its DPCD declares, as the detect read them */
+ 		drm_dvbridge_pcon_id_caps(&id, link->dpcd_caps.raw_receiver_caps,
+ 					  link->dpcd_caps.raw_dfp_caps);
+-		if (branch && id.dpcd_rev >= DP_DPCD_REV_13) {
++		if (branch && link->dpcd_caps.is_branch_dev && id.dpcd_rev >= DP_DPCD_REV_13) {
+ 			unread = drm_dp_dpcd_read_data(&aconnector->dm_dp_aux.aux,
+ 						       DP_PROTOCOL_CONVERTER_CONTROL_0, control,
+ 						       sizeof(control)) < 0;
+@@ -2360,10 +2397,10 @@
+ 	if (!stream->sink)
+ 		return -EOPNOTSUPP;
+ 	/*
+-	 * Hades: through a converter, the Standard tunnel alone, on a stream that DC sends as it is
+-	 * (the connector check took the rest: amdgpu_dm_dvbridge_pcon_why())
++	 * Hades: through a converter, Standard or Low-Latency Dolby Vision, on a stream that DC
++	 * sends as it is (the connector check took the rest: amdgpu_dm_dvbridge_pcon_why())
+ 	 */
+-	if (pcon && (low_latency || hdmi14b || hdr10t || amdgpu_dm_dvbridge_pcon_stream_why(stream)))
++	if (pcon && (hdmi14b || hdr10t || amdgpu_dm_dvbridge_pcon_stream_why(stream)))
+ 		return -EOPNOTSUPP;
+ 	/* (Hades: the rule of drm_dvbridge.h, read once) */
+ 	drm_dvbridge_edid_read(stream->sink->dc_edid.raw_edid, stream->sink->dc_edid.length, &sink);
+@@ -2470,6 +2507,11 @@
+ 	stream->byte_tunnel_input = READ_ONCE(amdgpu_dm_dvbridge_dce_input);
+ 	/* Truncate to 8 bits: the default spatial dither would change the tunnelled bytes. */
+ 	stream->dither_option = DITHER_OPTION_TRUN8;
++	/* Suppress DP VSC SDP colorimetry on active PCON tunnels so InfoFrames do not collide */
++	if (pcon) {
++		stream->use_vsc_sdp_for_colorimetry = false;
++		memset(&stream->vsc_infopacket, 0, sizeof(stream->vsc_infopacket));
++	}
+ 	/* Hades: on DCE, DC programs what it chooses by itself for the bytes (dc_stream.h) */
+ 	stream->byte_tunnel = true;
+ 	/* Hades: ... and its formatter without the dynamic expansion (amdgpu.dvbridge_dce_expansion) */
+diff --git a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+--- a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
++++ b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+@@ -3951,6 +3951,12 @@
+ 	if (old_stream->ignore_msa_timing_param != stream->ignore_msa_timing_param)
+ 		return false;
+ 
++	if (old_stream->use_vsc_sdp_for_colorimetry != stream->use_vsc_sdp_for_colorimetry)
++		return false;
++
++	if (old_stream->byte_tunnel != stream->byte_tunnel)
++		return false;
++
+ 	/*compare audio info*/
+ 	if (memcmp(&old_stream->audio_info, &stream->audio_info, sizeof(stream->audio_info)) != 0)
+ 		return false;
+@@ -5818,6 +5824,11 @@
+ 	if (pipe_ctx_old->stream_res.dsc != pipe_ctx->stream_res.dsc)
+ 		return true;
+ 
++	/* Toggling VSC SDP colorimetry on DP PCON tunnel transitions must reprogram DP MSA */
++	if (pipe_ctx_old->stream->use_vsc_sdp_for_colorimetry !=
++		pipe_ctx->stream->use_vsc_sdp_for_colorimetry)
++		return true;
++
+ 	if (pipe_ctx_old->stream_res.hpo_frl_stream_enc != pipe_ctx->stream_res.hpo_frl_stream_enc)
+ 		return true;
+ 	if (pipe_ctx_old->stream_res.hpo_dp_stream_enc != pipe_ctx->stream_res.hpo_dp_stream_enc)

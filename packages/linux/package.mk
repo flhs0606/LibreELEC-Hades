@@ -56,6 +56,9 @@ case "${LINUX}" in
       PKG_URL="https://git.kernel.org/torvalds/t/linux-${PKG_VERSION}.tar.gz"
     fi
     PKG_PATCH_DIRS="default"
+    if [ "${PROJECT}" = "Generic" ]; then
+      PKG_PATCH_DIRS+=" x86-fork"
+    fi
     case ${DEVICE} in
       RK3288|RK3328|RK3399)
         PKG_PATCH_DIRS+=" rockchip-old"
