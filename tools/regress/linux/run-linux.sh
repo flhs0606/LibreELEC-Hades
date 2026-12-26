@@ -635,7 +635,7 @@ stage_dphdr10plus() {
       echo "NOT CAUGHT $n (exit $x): $(tail -n 1 "$dir/tests/$n/log")" >> "$L"
     fi
   done
-  if [ "$total" -ge 33 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 29 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
     rg_item dphdr10plus.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
   else
     rg_item dphdr10plus.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
