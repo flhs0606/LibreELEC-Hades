@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades Fork <fork@libreelec.local>
+Date: Sun, 27 Dec 2026 20:07:28 +0800
+Subject: [PATCH] windowing/gbm: send Dolby Vision Low-Latency through an offered converter
+
+The kernel (linux-0100) now allows Dolby Vision Low-Latency through a
+DisplayPort to HDMI converter that it takes and lists, but Kodi still
+refused every converter: COutputHandover::SupportsLowLatency() returned
+false for any DV_CONVERTER::Behind() verdict, and
+CWinSystemGbm::SupportsNativeDVOutput() refused Low-Latency (and HDMI
+1.4b) whenever a converter was behind the connector. The result was
+Dolby Vision converted to HDR10 on a display that offers Low-Latency
+only (such as a Chrontel CH7218 to a Sony X9500H).
+
+Let the converter policy (DV_CONVERTER::Decide, the one DriverFor() and
+ConverterOffer() follow) decide: an offered converter (LISTED, FORCED,
+or UNLISTED with the setting On or its test confirmed) passes, an
+unoffered converter and a failed read still refuse. HDMI 1.4b through
+a converter stays refused. The refusal text of Low-Latency through an
+unoffered converter no longer says that the kernel sends only Standard.
+---
+  xbmc/windowing/gbm/WinSystemGbm.cpp       | 14 ++++++++------
+  xbmc/windowing/gbm/drm/OutputHandover.cpp |  8 ++++++--
+  2 files changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 69450f0..201242b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -2419,16 +2419,18 @@ bool CWinSystemGbm::SupportsNativeDVOutput(bool anyMode, bool report) const
+              "converted to HDR10. A new check after a change of the system decides again";
+   }
+   else if ((lowLatency || hdmi14b) &&
+-           DV_CONVERTER::Behind(COutputHandover::ConverterVerdict(*connector)))
++           DV_CONVERTER::Behind(COutputHandover::ConverterVerdict(*connector)) &&
++           (hdmi14b || !COutputHandover::ConverterOffer(*connector).offered))
+   {
+-    // Hades: Low-Latency and the HDMI 1.4b signalling never go through a display converter: the
+-    // kernel refuses them there (DV_CONVERTER::Behind())
++    // Hades 3.0.1.1: Low-Latency goes through a converter that the converter policy offers
++    // (the kernel allows it there, linux-0100); the HDMI 1.4b signalling through a converter
++    // stays refused. An unoffered converter is refused before, where DriverOf() returned NONE
++    // on a DisplayPort connector.
+     code = "signalconverter";
+     reason = lowLatency
+                  ? "the display offers Dolby Vision Low-Latency only (a TV input in its game mode, "
+-                   "for one), and it is behind a DisplayPort to HDMI converter, through which the "
+-                   "kernel sends only the Standard form of Dolby Vision; an HDMI output of the "
+-                   "graphics card, or the TV input out of its game mode, takes Dolby Vision"
++                   "for one), and it is behind a DisplayPort to HDMI converter that does not offer "
++                   "Dolby Vision output"
+                  : "the display asks for the older Dolby Vision signalling, the HDMI 1.4b vendor "
+                    "InfoFrame, and it is behind a DisplayPort to HDMI converter, through which the "
+                    "kernel sends only the Standard form of Dolby Vision; an HDMI output of the "
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.cpp b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+index 547664d..2e2e25f 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.cpp
++++ b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+@@ -289,9 +289,13 @@ COutputHandover::Driver COutputHandover::DriverOf(CDRMConnector& connector)
+ 
+ bool COutputHandover::SupportsLowLatency(CDRMConnector& connector)
+ {
+-  // Hades: never through a display converter: the kernel refuses it there (DV_CONVERTER::Behind())
++  // Hades 3.0.1.1: the kernel sends Low-Latency through a converter it takes (linux-0100).
++  // Decide by the converter policy (DV_CONVERTER::Decide) that DriverFor() follows: an offered
++  // converter passes, an unoffered one and a failed read still refuse.
+   const auto converter = ReadConverter(connector);
+-  if (converter.unreadable || DV_CONVERTER::Behind(converter.value))
++  if (converter.unreadable)
++    return false;
++  if (DV_CONVERTER::Behind(converter.value) && !ConverterPolicy(converter).offered)
+     return false;
+   switch (DriverFor(connector, &converter))
+   {
