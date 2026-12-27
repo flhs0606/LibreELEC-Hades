@@ -98,6 +98,8 @@ def driver(files):
         functions(intel, "intel_dev_selected") if "static bool intel_dev_selected(" in intel else "",
         functions(intel, "intel_pin_hbr_setup") if "static int intel_pin_hbr_setup(" in intel else "",
         functions(intel, "tgl_layout_changes") if "static bool tgl_layout_changes(" in intel else "",
+        functions(intel, "tgl_hold_output_begin") if "static void tgl_hold_output_begin(" in intel else "",
+        functions(intel, "tgl_prepare_layout_changes") if "static bool tgl_prepare_layout_changes(" in intel else "",
         functions(intel, f"{restore} i915_pin_cvt_fixup i915_hsw_prepare i915_hsw_setup_stream "
                          "intel_hsw_common_init"),
     ]) + "\n"
@@ -153,7 +155,8 @@ def main():
             ("Accept a failed entry read", "entry < 0 || dev_id < 0", "dev_id < 0", ["entry-read"]),
             ("Skip EPT device confirmation", "!intel_dev_selected(codec, nid, dev_id)",
              "false", ["reselect", "select-lost", "entry-confirm", "failed-prepare"]),
-            ("Accept a malformed control", "if (ctl > 0xff)", "if (ctl == ~0U)",
+            ("Accept a malformed control", "if (ctl > 0xff)\n\t\t\treturn -EIO;",
+             "if (ctl == ~0U)\n\t\t\treturn -EIO;",
              ["pin-invalid", "failed-prepare"]),
             ("Ignore the pin write error", "if (err < 0)\n\t\treturn err;\n\tctl =",
              "if (err > 0)\n\t\treturn err;\n\tctl =", ["pin-write"]),

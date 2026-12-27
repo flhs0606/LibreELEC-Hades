@@ -13,12 +13,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 I915 = "drivers/gpu/drm/i915/display/intel_audio.c"
+DDI = "drivers/gpu/drm/i915/display/intel_ddi.c"
 HDMI = "sound/hda/codecs/hdmi/hdmi.c"
 INTEL = "sound/hda/codecs/hdmi/intelhdmi.c"
-FILES = (I915, HDMI, INTEL)
-I915_NAMES = ("tgl_backend_stopped", "intel_audio_component_hold_output", "intel_audio_component_output_stuck",
-              "intel_audio_component_restart_output")
-INTEL_NAMES = ("tgl_layout_changes", "tgl_before_open", "i915_hsw_setup_stream")
+FILES = (I915, DDI, HDMI, INTEL)
+I915_NAMES = ("tgl_backend_stopped", "intel_audio_component_hold_output", "intel_audio_converter_held",
+              "intel_audio_component_output_stuck", "intel_audio_component_restart_output")
+INTEL_NAMES = ("intel_dev_selected", "intel_pin_hbr_setup", "tgl_hold_output_begin",
+               "tgl_prepare_layout_changes", "i915_hsw_prepare", "tgl_layout_changes",
+               "tgl_before_open", "i915_hsw_setup_stream")
 
 
 def require(condition, reason):
@@ -46,7 +49,7 @@ def patched(tree, clean, work):
 
 
 def function(source, name):
-    hits = re.findall(r"^static (?:int|bool|void|struct intel_crtc \*|struct intel_crtc) ?\*?" + name +
+    hits = re.findall(r"^(?:static )?(?:int|bool|void|struct intel_crtc \*|struct intel_crtc) ?\*?" + name +
                       r"\([^;{]*\)\n\{.*?^\}", source, re.M | re.S)
     require(len(hits) == 1, f"{name}: {len(hits)}")
     return hits[0]
@@ -70,6 +73,12 @@ def wired(files):
             "before_open is not set, or not for Tiger Lake alone")
     for op in ("hold_output", "output_stuck", "restart_output"):
         require(files[I915].count(f"\t.{op} = intel_audio_component_{op},\n") == 1, f"{op} is not offered")
+    ddi_audio = function(files[DDI], "intel_ddi_is_audio_enabled")
+    require("intel_audio_converter_held(display, cpu_transcoder)" in ddi_audio,
+            "intel_ddi_is_audio_enabled does not check intel_audio_converter_held")
+    for fn in ("hsw_audio_codec_enable", "hsw_audio_codec_disable"):
+        require("display->audio.converter.held_mask &= ~BIT(cpu_transcoder);" in function(files[I915], fn),
+                f"{fn} does not clear held_mask")
 
 
 def run(work, name, code, expected=()):
@@ -94,35 +103,51 @@ def run(work, name, code, expected=()):
 
 # What changes, in which file, and the groups of checks that catch it
 MUTANTS = [
-    ("the port goes on sending", INTEL, "held = tgl_layout_changes(codec, cvt_nid, format) &&", "held = false &&",
-     "speakers-7.1 ac3 eac3 truehd stereo menu steps 5.1 same 7.1-after-5.1 failed-setup comes-back no-state "
-     "only-once again-later not-in-a-row passing-state no-answer power-stays"),
-    ("the port is not let go", INTEL, "\tif (held)\n", "\tif (false)\n",
-     "speakers-7.1 ac3 eac3 truehd stereo menu steps 5.1 same 7.1-after-5.1 failed-setup comes-back passing-state "
-     "no-answer"),
-    ("only up from stereo", INTEL, "((now | next) & AC_FMT_CHAN_MASK) > 1", "(next & AC_FMT_CHAN_MASK) > 1",
-     "ac3 stereo steps comes-back passing-state no-answer"),
-    ("stereo too", INTEL, "return now != next && ((now | next) & AC_FMT_CHAN_MASK) > 1;", "return now != next;",
-     "steps stereo no-state"),
+    ("the port goes on sending", INTEL, "if (!snd_hdac_acomp_hold_output(&codec->core, pin_nid, dev_id, true))",
+     "if (false)",
+     "speakers-7.1 ac3 eac3 truehd stereo menu steps 5.1 same 7.1-after-5.1 truehd-to-pcm8 stale-hbr "
+     "same-ch-fallback ept-verify failed-setup undeclared comes-back no-state only-once again-later "
+     "not-in-a-row passing-state no-answer power-stays"),
+    ("the port is not let go", INTEL, "\tif (held) {\n", "\tif (false) {\n",
+     "speakers-7.1 ac3 eac3 truehd stereo menu steps 5.1 same 7.1-after-5.1 truehd-to-pcm8 stale-hbr "
+     "same-ch-fallback ept-verify failed-setup undeclared comes-back passing-state no-answer"),
+    ("pin control read while held", INTEL, "\tif (spec->output_held) {\n\t\tctl = spec->held_pinctl;",
+     "\tif (false) {\n\t\tctl = spec->held_pinctl;",
+     "truehd stereo menu truehd-to-pcm8 undeclared comes-back passing-state no-answer"),
+    ("skip post-hold EPT verify", INTEL, "\t\tif (!res && spec->ops.pin_hbr_setup == intel_pin_hbr_setup)",
+     "\t\tif (false)", "ept-verify"),
+    ("skip prepare hold", INTEL, "\tif (tgl_prepare_layout_changes(codec, per_pin))",
+     "\tif (false)", "speakers-7.1 truehd steps 5.1 same 7.1-after-5.1 truehd-to-pcm8 stale-hbr "
+     "same-ch-fallback ept-verify undeclared comes-back passing-state no-answer"),
+    ("ignore EPT mismatch", INTEL, "\t\tif (pin_hbr != next_hbr)\n\t\t\treturn true;",
+     "\t\tif (false)\n\t\t\treturn true;", "stale-hbr"),
+    ("only up from stereo", INTEL, "(now_ch > 2 || next_ch > 2)", "(next_ch > 2)",
+     "ac3 steps"),
+    ("stereo too", INTEL, "if (now_ch != next_ch && (now_ch > 2 || next_ch > 2))", "if (now_ch != next_ch)",
+     "steps ept-verify stereo no-state"),
     ("the same format too", INTEL, "return now != next && ", "return ", "same 7.1-after-5.1"),
-    ("any codec", INTEL, "codec->core.vendor_id != 0x80862812 || !converter_layout_hold", "!converter_layout_hold",
-     "others"),
-    ("the option does nothing", INTEL, "codec->core.vendor_id != 0x80862812 || !converter_layout_hold",
-     "codec->core.vendor_id != 0x80862812", "others"),
+    ("skip setup fallback hold", INTEL, "if (!spec->output_held && tgl_layout_changes(codec, cvt_nid, format))",
+     "if (false)", "same-ch-fallback"),
+    ("any codec", INTEL, "if (codec->core.vendor_id != 0x80862812 || !converter_layout_hold ||\n\t    !per_pin->cvt_nid)",
+     "if (!converter_layout_hold || !per_pin->cvt_nid)", "others"),
+    ("the option does nothing", INTEL, "if (codec->core.vendor_id != 0x80862812 || !converter_layout_hold ||\n\t    !per_pin->cvt_nid)",
+     "if (codec->core.vendor_id != 0x80862812 || !per_pin->cvt_nid)", "others"),
     ("another stream is cut", INTEL, "READ_ONCE(spec->pcm_in_use) ||", "", "in-use no-state"),
     ("the codec stays awake", INTEL, "\tpm_runtime_put_sync_suspend(hda_codec_dev(codec));\n", "",
      "comes-back in-use no-state only-once again-later not-in-a-row power-stays"),
     ("what is on its way is cut", I915, "AUDIO_OUTPUT_ENABLE(cpu_transcoder), 0);\n\t\tmsleep(TGL_CONVERTER_FRAME_MS);",
      "AUDIO_OUTPUT_ENABLE(cpu_transcoder), 0);",
-     "speakers-7.1 truehd steps 5.1 same 7.1-after-5.1 comes-back passing-state no-answer"),
+     "speakers-7.1 truehd steps 5.1 same 7.1-after-5.1 truehd-to-pcm8 same-ch-fallback "
+     "ept-verify undeclared comes-back passing-state no-answer"),
     ("let go at once", I915, "/* The converter to HDMI sees a frame of the new layout's silence at each step */\n"
      "\t\tmsleep(TGL_CONVERTER_FRAME_MS);", "", "steps same"),
     ("no timestamps", I915, "\t\thsw_audio_config_update(encoder, crtc->config);\n\t\tintel_de_rmw(",
      "\t\tintel_de_rmw(",
-     "speakers-7.1 ac3 eac3 truehd stereo menu steps 5.1 same 7.1-after-5.1 failed-setup comes-back passing-state "
-     "no-answer"),
+     "speakers-7.1 ac3 eac3 truehd stereo menu steps 5.1 same 7.1-after-5.1 truehd-to-pcm8 stale-hbr "
+     "same-ch-fallback ept-verify failed-setup undeclared comes-back passing-state no-answer"),
     ("any display", I915, "if (!display->platform.tigerlake)", "if (false)", "others"),
-    ("any DisplayPort device", I915, "!drm_dp_is_branch(intel_dp->dpcd) ||", "", "others"),
+    ("only declared branch", I915, "(drm_dp_is_branch(intel_dp->dpcd) &&", "(!drm_dp_is_branch(intel_dp->dpcd) ||",
+     "undeclared"),
     ("any converter", I915, "(intel_dp->downstream_ports[0] & DP_DS_PORT_TYPE_MASK) != DP_DS_PORT_TYPE_HDMI", "false",
      "others"),
     ("without a sink", I915, "!intel_dp_has_hdmi_sink(intel_dp)", "false", "others"),
@@ -140,9 +165,13 @@ MUTANTS = [
     ("too short", I915, "i < TGL_CONVERTER_OFF_MS", "i < 100", "comes-back again-later not-in-a-row"),
     ("nothing saved, yet it waits", I915, "\tif (display->restore.modeset_state) {\n\t\tintel_display_power_flush",
      "\tif (true) {\n\t\tintel_display_power_flush", "no-state"),
+    ("held mask not set", I915, "\t\tdisplay->audio.converter.held_mask |= BIT(cpu_transcoder);\n", "", "hold-verify"),
+    ("held mask not cleared", I915,
+     "AUDIO_OUTPUT_ENABLE(cpu_transcoder));\n\t\tdisplay->audio.converter.held_mask &= ~BIT(cpu_transcoder);",
+     "AUDIO_OUTPUT_ENABLE(cpu_transcoder));", "hold-verify"),
     ("the lock is kept", I915, " unlock:\n\tmutex_unlock(&display->audio.mutex);\n\tintel_audio_component_put_power(kdev, "
-     "cookie);\n\treturn err;\n}\n\nstatic bool intel_audio_component_output_stuck", " unlock:\n\tintel_audio_component_"
-     "put_power(kdev, cookie);\n\treturn err;\n}\n\nstatic bool intel_audio_component_output_stuck", "aborted"),
+     "cookie);\n\treturn err;\n}\n\nbool intel_audio_converter_held", " unlock:\n\tintel_audio_component_"
+     "put_power(kdev, cookie);\n\treturn err;\n}\n\nbool intel_audio_converter_held", "aborted"),
 ]
 
 

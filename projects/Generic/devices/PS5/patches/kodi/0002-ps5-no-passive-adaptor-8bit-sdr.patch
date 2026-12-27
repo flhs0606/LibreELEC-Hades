@@ -10,14 +10,14 @@ triggers a black screen on Xiaomi Mi TV and enables amdgpu 8-bit spatial
 dither. Keep SDR at driver maximum (matching Hades F1.0); DVBridge still
 switches to 8-bit RGB for TV-led Dolby Vision.
 ---
- xbmc/windowing/gbm/WinSystemGbm.cpp | 10 ----------
- 1 file changed, 10 deletions(-)
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 11 -----------
+ 1 file changed, 11 deletions(-)
 
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
 index 1111111..2222222 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
-@@ -7384,16 +7384,6 @@ void CWinSystemGbm::ReadLinkDepthOutput(CDRMConnector& connector)
+@@ -9939,17 +9939,6 @@ void CWinSystemGbm::ReadLinkDepthOutput(CDRMConnector& connector)
      m_linkDepth.managed = true;
      m_linkDepth.sdrAt8 = true;
    }
@@ -30,6 +30,7 @@ index 1111111..2222222 100644
 -    m_linkAmdgpuDualMode = true;
 -    m_linkDepth.sdrAt8 =
 -        PassiveAdaptorSdrAt8(true, connector.ReadPropertyValue(DV_DUAL_MODE::PROPERTY));
+-    m_linkDepth.deepAt8 = PassiveAdaptorDeepAt8(m_linkDepth.sdrAt8, PassiveDeepChosen());
 -  }
    m_linkDepth.maximum = limits->second;
    // (the drivers that give a connector the top of its range of "max bpc" and keep it there: what a

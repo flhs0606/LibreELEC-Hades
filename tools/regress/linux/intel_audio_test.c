@@ -31,7 +31,7 @@ enum {
 	ELD_PCM_BITS_20 = BIT(2), ELD_PCM_BITS_24 = BIT(3),
 	AC_FMT_CHAN_MASK = 15, AC_FMT_TYPE_NON_PCM = BIT(15),
 	AC_PINCTL_EPT = 3, AC_PINCTL_EPT_HBR = 3, AC_PINCTL_EPT_NATIVE = 0,
-	AC_PINCAP_HBR = BIT(27), AC_DIG3_ICT = 15, AC_WCAP_STRIPE = BIT(5), PIN_OUT = BIT(6),
+	AC_PINCAP_HBR = BIT(27), AC_DIG3_ICT = 15, AC_DIG1_NONAUDIO = BIT(5), AC_WCAP_STRIPE = BIT(5), PIN_OUT = BIT(6),
 	AC_VERB_GET_PIN_WIDGET_CONTROL, AC_VERB_SET_PIN_WIDGET_CONTROL,
 	AC_VERB_GET_DIGI_CONVERT_1, AC_VERB_SET_DIGI_CONVERT_3, AC_VERB_SET_STRIPE_CONTROL,
 	AC_VERB_GET_STREAM_FORMAT,
@@ -78,7 +78,8 @@ struct hdmi_spec {
 	const int *port_map;
 	int port_num, dev_num;
 	int pcm_used, pcm_lock, num_pins, num_cvts, silent_stream_type;
-	bool static_pcm_mapping, intel_hsw_fixup, dyn_pin_out;
+	bool static_pcm_mapping, intel_hsw_fixup, dyn_pin_out, output_held;
+	unsigned int held_pinctl;
 	unsigned long pcm_in_use, pcm_bitmap;
 	struct hdmi_pcm slots[2];
 	struct hdmi_spec_per_pin pins[2];

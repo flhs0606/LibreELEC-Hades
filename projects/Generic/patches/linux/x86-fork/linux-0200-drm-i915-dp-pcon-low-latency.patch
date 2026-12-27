@@ -305,7 +305,7 @@ diff --git a/drivers/gpu/drm/i915/display/intel_dp_link_training.h b/drivers/gpu
 diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
 --- a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
 +++ b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
-@@ -138,6 +138,22 @@
+@@ -138,6 +138,30 @@
  			       u8 sw_minor_rev)
  {
  	static const struct intel_dv_pcon_converter intel_dv_pcon_converters[] = {
@@ -325,10 +325,18 @@ diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/d
 +			.sw_minor_rev = 0x34,
 +			.seen = "Chrontel CH7218 DP to HDMI adapter, AMD Radeon 780M (DCN 3.1.4), 4K23.976",
 +		},
++		{
++			.oui = { 0x2b, 0x02, 0xf0 },
++			.device_id = { 'C', 'H', '7', '2', '1', '8' },
++			.hw_rev = 0x44,
++			.sw_major_rev = 0x70,
++			.sw_minor_rev = 0x28,
++			.seen = "Chrontel CH7218 DP to HDMI adapter, hw 4.4, sw 112.40",
++		},
  		{ .seen = NULL },
  	};
  
-@@ -327,10 +343,26 @@
+@@ -327,10 +351,26 @@
  	return v != INTEL_DV_PCON_NONE;
  }
  

@@ -19,9 +19,23 @@
 typedef uint32_t u32;
 typedef uint16_t hda_nid_t;
 
-enum transcoder { TRANSCODER_A };
+#define BIT(n) (1u << (n))
+enum transcoder { INVALID_TRANSCODER = -1, TRANSCODER_A = 0, I915_MAX_TRANSCODERS = 4 };
 enum { POWER_DOMAIN_AUDIO_PLAYBACK };
-enum { AC_FMT_CHAN_MASK = 15, AC_VERB_GET_STREAM_FORMAT = 0xa00 };
+enum {
+	AC_FMT_CHAN_MASK = 15,
+	AC_FMT_TYPE_NON_PCM = (1u << 15),
+	AC_PINCTL_EPT = 3,
+	AC_PINCTL_EPT_HBR = 3,
+	AC_PINCTL_EPT_NATIVE = 0,
+	AC_PINCAP_HBR = (1u << 27),
+	PIN_OUT = (1u << 6),
+	AC_DIG1_NONAUDIO = (1u << 5),
+	AC_VERB_GET_STREAM_FORMAT = 0xa00,
+	AC_VERB_GET_PIN_WIDGET_CONTROL = 0xf07,
+	AC_VERB_SET_PIN_WIDGET_CONTROL = 0x707,
+	AC_VERB_GET_DIGI_CONVERT_1 = 0xf0d,
+};
 enum { SILENT_STREAM_KAE = 2 };
 enum { DP_DS_PORT_TYPE_MASK = 7, DP_DS_PORT_TYPE_VGA = 1, DP_DS_PORT_TYPE_HDMI = 3 };
 enum { REG_STATUS = 1, REG_VLD, REG_CFG };
@@ -50,7 +64,7 @@ struct intel_display {
 	struct {
 		struct mutex mutex;
 		int power_refcount;
-		struct { bool used, stays; unsigned long restarted; } converter;
+		struct { bool used, stays; unsigned long restarted; u32 held_mask; } converter;
 	} audio;
 };
 struct hdac_device { unsigned int vendor_id; };
@@ -58,6 +72,8 @@ struct hdmi_pcm { bool prepare_failed; };
 struct hdmi_spec_per_pin {
 	struct hdmi_pcm *pcm;
 	struct mutex lock;
+	hda_nid_t pin_nid, cvt_nid;
+	int dev_id;
 	int channels;
 	bool setup, non_pcm, silent_stream;
 };
@@ -65,6 +81,8 @@ struct hda_codec;
 struct hdmi_spec {
 	unsigned long pcm_in_use;
 	int silent_stream_type;
+	bool output_held;
+	unsigned int held_pinctl;
 	struct hdmi_spec_per_pin pin;
 	struct { int (*pin_hbr_setup)(struct hda_codec *, hda_nid_t, int, bool); } ops;
 };
@@ -74,10 +92,10 @@ struct hda_codec { struct hdmi_spec *spec; struct hdac_device core; };
 static struct {
 	unsigned long now;		/* ms */
 	bool lit, sending, stopped, stuck_for_ever, other_power, no_state;
-	bool codec_awake, index, reads_fail;
-	unsigned int format, tag, seen_layout;
+	bool codec_awake, index, reads_fail, non_pcm, drop_pin_write;
+	unsigned int format, tag, pinctl, seen_layout, seen_infoframe_layout;
 	unsigned long output_off, dark;	/* since when; dark: display and audio part without power */
-	unsigned int reads, holds, lets, restarts, waited, early, blind, codec_refs, said;
+	unsigned int reads, holds, lets, restarts, waited, early, blind, codec_refs, said, pin_writes;
 	unsigned long transient;	/* until when a passing state shows */
 	bool pcm_lock;
 } hw;
@@ -94,6 +112,11 @@ static bool converter_layout_hold;
 static unsigned int layout(unsigned int format)
 {
 	return (format & AC_FMT_CHAN_MASK) > 1;
+}
+
+static unsigned int ch_layout(int channels)
+{
+	return channels > 2;
 }
 
 static void power_changes(void)
@@ -124,9 +147,24 @@ static void look_at_the_layout(void)
 	hw.seen_layout = layout(hw.format);
 }
 
+static void look_at_infoframe_layout(int channels)
+{
+	unsigned int next = ch_layout(channels);
+
+	if (next == hw.seen_infoframe_layout)
+		return;
+	if (hw.lit && hw.codec_awake && (hw.sending || hw.now - hw.output_off < 42))
+		hw.stopped = true;
+	hw.seen_infoframe_layout = next;
+}
+
 static bool heard(void)
 {
-	return hw.lit && hw.codec_awake && hw.sending && hw.index && hw.tag && !hw.stopped;
+	bool hbr = (hw.format & AC_FMT_TYPE_NON_PCM) && (hw.format & AC_FMT_CHAN_MASK) == 7;
+	unsigned int want_ctl = hbr ? (PIN_OUT | AC_PINCTL_EPT_HBR) : PIN_OUT;
+
+	return hw.lit && hw.codec_awake && hw.sending && hw.index && hw.tag &&
+	       hw.pinctl == want_ctl && !hw.stopped;
 }
 
 #define jiffies (hw.now)
@@ -151,7 +189,6 @@ static bool heard(void)
 #define get_pin(s, i) ((void)(i), &(s)->pin)
 #define haswell_verify_D0(...) ((void)0)
 #define silent_stream_set_kae(...) ((void)0)
-#define intel_pin_hbr_setup pin_hbr
 #define hda_codec_dev(c) ((void)(c), &codec_device)
 static struct device codec_device, gpu;
 
@@ -192,6 +229,8 @@ static void intel_audio_component_put_power(struct device *kdev, unsigned long c
 
 static u32 intel_de_read(struct intel_display *display, int reg)
 {
+	if (reg == REG_VLD)
+		return hw.sending ? AUDIO_OUTPUT_ENABLE(TRANSCODER_A) : 0;
 	if (reg != REG_STATUS || !dev.audio.power_refcount)
 		abort();
 	hw.reads++;
@@ -267,7 +306,9 @@ static int pm_runtime_put_sync_suspend(struct device *d)
 		return -EAGAIN;
 	hw.codec_awake = false;
 	hw.format = hw.tag = 0;
-	hw.seen_layout = 0;	/* the codec forgets it and nothing goes out */
+	hw.non_pcm = false;
+	hw.pinctl = PIN_OUT;
+	hw.seen_layout = hw.seen_infoframe_layout = 0;	/* the codec forgets it and nothing goes out */
 	intel_audio_component_put_power(&gpu, 1);
 	return 0;
 }
@@ -281,15 +322,56 @@ static int pm_runtime_get_sync(struct device *d)
 	return 0;
 }
 
-static unsigned int snd_hda_codec_read(struct hda_codec *c, int nid, int flags, int verb, int value)
+static unsigned int snd_hda_query_pin_caps(struct hda_codec *c, hda_nid_t nid)
 {
-	if (nid != 3 || verb != AC_VERB_GET_STREAM_FORMAT)
+	if (nid != 6)
 		abort();
-	return hw.format;
+	return AC_PINCAP_HBR;
 }
 
-static int pin_hbr(struct hda_codec *c, hda_nid_t nid, int dev_id, bool hbr)
+static int snd_hda_get_dev_select(struct hda_codec *c, hda_nid_t nid)
 {
+	if (nid != 6)
+		abort();
+	return 0;
+}
+
+static int snd_hda_set_dev_select(struct hda_codec *c, hda_nid_t nid, int dev_id)
+{
+	if (nid != 6 || dev_id != 0)
+		abort();
+	return 0;
+}
+
+static unsigned int snd_hda_get_num_devices(struct hda_codec *c, hda_nid_t nid)
+{
+	if (nid != 6)
+		abort();
+	return 0;
+}
+
+static unsigned int snd_hda_codec_read(struct hda_codec *c, int nid, int flags, int verb, int value)
+{
+	if (nid == 3 && verb == AC_VERB_GET_STREAM_FORMAT)
+		return hw.format;
+	if (nid == 3 && verb == AC_VERB_GET_DIGI_CONVERT_1)
+		return hw.non_pcm ? AC_DIG1_NONAUDIO : 0;
+	if (nid == 6 && verb == AC_VERB_GET_PIN_WIDGET_CONTROL)
+		/* On Tiger Lake, reads return 0 while AUDIO_OUTPUT_ENABLE is clear */
+		return hw.sending ? hw.pinctl : 0;
+	abort();
+}
+
+static int snd_hda_codec_write(struct hda_codec *c, int nid, int flags, int verb, unsigned int value)
+{
+	if (nid != 6 || verb != AC_VERB_SET_PIN_WIDGET_CONTROL)
+		abort();
+	hw.pin_writes++;
+	if (hw.drop_pin_write) {
+		hw.drop_pin_write = false;
+		return 0;
+	}
+	hw.pinctl = value & 0xff;
 	return 0;
 }
 
@@ -297,8 +379,13 @@ static int fail_setup;
 static int snd_hda_hdmi_setup_stream(struct hda_codec *c, hda_nid_t cvt, hda_nid_t pin, int dev_id,
 				     u32 tag, int format)
 {
+	int err;
+
 	if (fail_setup)
 		return fail_setup;
+	err = c->spec->ops.pin_hbr_setup(c, pin, dev_id, is_hbr_format(format));
+	if (err)
+		return err;
 	hw.tag = tag;
 	hw.format = format;
 	look_at_the_layout();
@@ -362,11 +449,15 @@ static void reset(void)
 	config.dp = true;
 	codec.core.vendor_id = TGL;
 	spec.pin.pcm = &pcm;
+	spec.pin.pin_nid = 6;
+	spec.pin.cvt_nid = 3;
+	spec.pin.dev_id = 0;
 	spec.ops.pin_hbr_setup = intel_pin_hbr_setup;
 	converter_layout_hold = true;
 	fail_setup = 0;
 	hw.now = 100000;
 	hw.lit = hw.sending = hw.index = true;
+	hw.pinctl = PIN_OUT;
 	pm_runtime_get_sync(&codec_device);
 	hw.codec_refs = 0;
 }
@@ -386,6 +477,10 @@ static int prepare(unsigned int format)
 	static unsigned int tag;
 
 	hw.pcm_lock = true;
+	hw.non_pcm = !!(format & AC_FMT_TYPE_NON_PCM);
+	spec.pin.channels = (format & AC_FMT_CHAN_MASK) + 1;
+	i915_hsw_prepare(&codec, &spec.pin);
+	look_at_infoframe_layout(spec.pin.channels);
 	int rc = i915_hsw_setup_stream(&codec, 3, 6, 0, 1 + (++tag & 7), format);
 	hw.pcm_lock = false;
 	return rc;
@@ -421,7 +516,7 @@ static void test_steps(void)
 	for (unsigned int i = 0; i < 7; i++)
 		check(steps[i].what, plays(steps[i].format));
 	check("steps", !hw.stopped && !hw.restarts && hw.holds == hw.lets && hw.holds == 4 &&
-	      !hw.early && !hw.blind && !dev.audio.mutex.held);
+	      !hw.early && !hw.blind && !dev.audio.mutex.held && !spec.output_held);
 
 	/* Five channels and one change like any other of the kind, and a stream like the last does not */
 	reset();
@@ -429,12 +524,47 @@ static void test_steps(void)
 	check("same", plays(0x0015) && hw.holds == 1 && hw.waited == 2 * 5200 + 135);
 	check("7.1-after-5.1", plays(0x0017) && hw.holds == 2);
 
+	/* Eight-channel TrueHD <-> eight-channel PCM changes EPT and must hold */
+	reset();
+	check("truehd-to-pcm8", plays(0x9817) && plays(0x0017) && !hw.stopped &&
+	      hw.holds == 2 && hw.lets == 2 && hw.pinctl == PIN_OUT);
+
+	/* Stale EPT_HBR on a 2ch converter still triggers hold and clears back to native */
+	reset();
+	hw.format = 0x0011;
+	hw.pinctl = PIN_OUT | AC_PINCTL_EPT_HBR;
+	check("stale-hbr", plays(0x0011) && !hw.stopped &&
+	      hw.holds == 1 && hw.lets == 1 && hw.pinctl == PIN_OUT);
+
+	/* Same-channel >2ch format change triggers setup_stream fallback hold */
+	reset();
+	check("same-ch-fallback", plays(0x0017) && !hw.stopped && hw.holds == 1);
+	open_pcm();
+	hw.pcm_lock = true;
+	check("same-ch-fallback", !i915_hsw_setup_stream(&codec, 3, 6, 0, 5, 0x0057) &&
+	      hw.holds == 2 && hw.lets == 2 && !spec.output_held);
+	hw.pcm_lock = false;
+	close_pcm();
+
+	/* A dropped pin write during hold is caught and repaired after output resumes */
+	reset();
+	check("ept-verify", plays(0x0011));
+	hw.drop_pin_write = true;
+	check("ept-verify", plays(0x9817) && hw.pinctl == (PIN_OUT | AC_PINCTL_EPT_HBR) &&
+	      !hw.stopped && hw.holds == 1 && hw.lets == 1);
+
 	/* What fails to be set up is let go of all the same */
 	reset();
 	fail_setup = -EIO;
 	open_pcm();
 	check("failed-setup", prepare(0x9817) == -EIO && hw.holds == 1 && hw.lets == 1 && hw.index &&
-	      hw.sending && spec.pin.pcm->prepare_failed);
+	      hw.sending && !spec.output_held && spec.pin.pcm->prepare_failed);
+
+	/* An undeclared converter behind a DisplayPort port with an HDMI sink */
+	reset();
+	dp.dpcd[5] = 0;
+	dp.downstream_ports[0] = 0;
+	check("undeclared", plays(0x9817) && plays(0x0011) && !hw.stopped && hw.holds == 2 && hw.lets == 2);
 }
 
 /* Up to two channels: the same as before, without a wait or a look at anything */
@@ -456,7 +586,7 @@ static void test_others(void)
 		switch (other) {
 		case 0: codec.core.vendor_id = ADLP; break;
 		case 1: dev.platform.tigerlake = false; break;
-		case 2: dp.dpcd[5] = 0; break;
+		case 2: dp.dpcd[5] = 0; dp.hdmi_sink = false; break;
 		case 3: dp.downstream_ports[0] = 8 | DP_DS_PORT_TYPE_VGA; break;
 		case 4: dp.hdmi_sink = false; break;
 		case 5: config.dp = false; break;
@@ -541,6 +671,18 @@ static void test_restart(void)
 	hw.stopped = hw.other_power = true;
 	plays(0x0011);
 	check("power-stays", hw.restarts == 1 && dev.audio.converter.stays && hw.lit && hw.codec_awake);
+	/* Hold state keeps modeset verification from reporting has_audio=false while held */
+	reset();
+	check("hold-verify", intel_audio_converter_held(&dev, TRANSCODER_A));
+	check("hold-verify", !intel_audio_component_hold_output(&gpu, 3, 0, true));
+	check("hold-verify", !hw.sending && intel_audio_converter_held(&dev, TRANSCODER_A));
+	check("hold-verify", !intel_audio_component_hold_output(&gpu, 3, 0, false));
+	check("hold-verify", hw.sending && !dev.audio.converter.held_mask);
+	hw.sending = false;
+	check("hold-verify", !intel_audio_converter_held(&dev, TRANSCODER_A));
+	check("hold-verify", !intel_audio_converter_held(&dev, I915_MAX_TRANSCODERS));
+	check("hold-verify", !intel_audio_converter_held(&dev, INVALID_TRANSCODER));
+	check("hold-verify", !dev.audio.mutex.held);
 }
 
 int main(void)
