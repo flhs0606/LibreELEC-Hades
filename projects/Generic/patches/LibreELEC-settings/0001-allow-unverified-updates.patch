@@ -1,0 +1,83 @@
+From d056763f290f7e9fb5c713f1a6c967d84d8bacd1 Mon Sep 17 00:00:00 2001
+From: mephis <mephis@local>
+Date: Wed, 30 Dec 2026 23:06:47 +0800
+Subject: [PATCH] LibreELEC-settings: disable manual update verification and
+ prompts
+
+---
+ resources/lib/modules/updates.py | 45 +++++---------------------------
+ 1 file changed, 6 insertions(+), 39 deletions(-)
+
+diff --git a/resources/lib/modules/updates.py b/resources/lib/modules/updates.py
+index 02cf10c..2f6e190 100644
+--- a/resources/lib/modules/updates.py
++++ b/resources/lib/modules/updates.py
+@@ -363,12 +363,8 @@ class updates(modules.Module):
+         value = oe.read_setting('updates', 'UpdateNotify')
+         if value:
+             self.struct['update']['settings']['UpdateNotify']['value'] = value
+-        # Hades: the choice for an update placed by hand, as the init reads it
+-        if self.HADES_MANUAL:
+-            self.struct['update']['settings']['ManualUpdates']['value'] = \
+-                '0' if self.hades_any() else '1'
+-        else:
+-            self.struct['update']['settings']['ManualUpdates']['hidden'] = 'true'
++        # Fork: manual updates are installed without signature or prompt checks.
++        self.struct['update']['settings']['ManualUpdates']['hidden'] = 'true'
+         # Hades: the choice of a copy of the settings before an update, as the init reads it
+         if self.HADES_MANUAL and self.HADES_TRUST:
+             self.struct['update']['settings']['BackupBeforeUpdate']['value'] = \
+@@ -463,10 +459,8 @@ class updates(modules.Module):
+                                               else 'installed after a yes on the screen unless signed'), log.INFO)
+ 
+     def hades_any(self):
+-        '''Whether an update placed by hand is installed without a question: chosen here, or (3.0) with every protection
+-        off (System > Seal)'''
+-        return (hades_update.manual_choice(self.HADES_MANUAL) == hades_update.MANUAL_ANY
+-                or hades_protect.everything_off(self.HADES_PROTECTION))
++        '''Fork: manual updates are always installed without a prompt or signature check.'''
++        return True
+ 
+     def install_another_build(self, listItem=None):
+         """Stage one choice. Only init can ask for permission to install it."""
+@@ -1625,35 +1619,8 @@ class updates(modules.Module):
+ 
+     @log.log_function()
+     def hades_look_at_placed(self, now=None):
+-        '''One look at the update folder (from hadesPlacedThread). Returns what was done, or None.'''
+-        now = time.monotonic() if now is None else now
+-        if self.struct['update']['settings']['ManualUpdates']['value'] != '1':
+-            return None
+-        if hades_update._downloading.locked() or getattr(self, 'hades_downloaded', False):
+-            # (the channel's own file, being kept with its signed manifest)
+-            return None
+-        paths = hades_update.placed(self.LOCAL_UPDATE_DIR)
+-        if not paths:
+-            self.hades_placed = None
+-            return None
+-        try:
+-            key = tuple((p, os.stat(p).st_size, os.stat(p).st_mtime_ns) for p in paths)
+-        except OSError:
+-            return None
+-        seen = getattr(self, 'hades_placed', None)
+-        if seen is None or seen['key'] != key:
+-            self.hades_placed = {'key': key, 'since': now, 'done': False, 'retry': None, 'first_try': None}
+-            return None
+-        if seen['done'] or now - seen['since'] < self.HADES_PLACED_STEADY:
+-            return None
+-        if seen['retry'] is not None and now < seen['retry']:
+-            return None
+-        if xbmc.Player().isPlaying():
+-            return None
+-        done = self.hades_ask_placed(paths, key, now)
+-        if done is not None:
+-            seen['done'] = True
+-        return done
++        '''Fork: manual update folder verification and prompting are disabled.'''
++        return None
+ 
+     def hades_ask_placed(self, paths, key, now):
+         names = ', '.join(os.path.basename(p) for p in paths)
+-- 
+2.43.0
+
